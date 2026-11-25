@@ -117,17 +117,39 @@ func assembleChatResponse(state *State) ([]byte, error) {
 	msg := map[string]any{
 		"role": "assistant",
 	}
-	if len(state.ToolCalls) > 0 && state.Text == "" {
+	if (len(state.ToolCalls) > 0 || state.Refusal != "") && state.Text == "" {
 		msg["content"] = nil
 	} else {
 		msg["content"] = state.Text
+	}
+	if state.Refusal != "" {
+		msg["refusal"] = state.Refusal
+	} else {
+		msg["refusal"] = nil
 	}
 	if state.Reasoning != "" {
 		msg["reasoning"] = state.Reasoning
 		msg["reasoning_content"] = state.Reasoning
 	}
 	if len(state.ToolCalls) > 0 {
-		msg["tool_calls"] = state.ToolCalls
+		// Non-streaming ChatCompletionMessageToolCall omits the streaming-only
+		// "index" field and requires id, type, and function.{name,arguments}.
+		toolCalls := make([]map[string]any, 0, len(state.ToolCalls))
+		for _, tc := range state.ToolCalls {
+			tcType := tc.Type
+			if tcType == "" {
+				tcType = "function"
+			}
+			toolCalls = append(toolCalls, map[string]any{
+				"id":   tc.ID,
+				"type": tcType,
+				"function": map[string]any{
+					"name":      tc.Function.Name,
+					"arguments": tc.Function.Arguments,
+				},
+			})
+		}
+		msg["tool_calls"] = toolCalls
 	}
 
 	resp := map[string]any{
@@ -210,11 +232,12 @@ func assembleResponsesResponse(state *State) ([]byte, error) {
 		"input_tokens":  state.Usage.OriginalPromptTokens,
 		"output_tokens": state.Usage.GeneratedTokens,
 		"total_tokens":  state.Usage.OriginalPromptTokens + state.Usage.GeneratedTokens,
-	}
-	if state.Usage.ReasoningTokens > 0 {
-		usage["output_tokens_details"] = map[string]any{
+		"input_tokens_details": map[string]any{
+			"cached_tokens": 0,
+		},
+		"output_tokens_details": map[string]any{
 			"reasoning_tokens": state.Usage.ReasoningTokens,
-		}
+		},
 	}
 
 	resp := map[string]any{
@@ -222,6 +245,7 @@ func assembleResponsesResponse(state *State) ([]byte, error) {
 		"object":     "response",
 		"created_at": state.Created,
 		"status":     status,
+		"error":      nil,
 		"model":      state.Model,
 		"output":     outputItems,
 		"usage":      usage,
@@ -255,19 +279,22 @@ func marshalResponsesOutputItem(it *ResponseItem, status string) (json.RawMessag
 		}
 		parts := make([]map[string]any, 0, len(it.Content))
 		for _, p := range it.Content {
+			if p.Type == "refusal" {
+				parts = append(parts, map[string]any{
+					"type":    "refusal",
+					"refusal": p.Refusal,
+				})
+				continue
+			}
 			annotations := p.Annotations
 			if len(annotations) == 0 {
 				annotations = json.RawMessage("[]")
 			}
-			partMap := map[string]any{
+			parts = append(parts, map[string]any{
 				"type":        p.Type,
 				"text":        p.Text,
 				"annotations": annotations,
-			}
-			if p.Refusal != "" {
-				partMap["refusal"] = p.Refusal
-			}
-			parts = append(parts, partMap)
+			})
 		}
 		b, err := json.Marshal(map[string]any{
 			"id":      id,

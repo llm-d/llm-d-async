@@ -228,6 +228,7 @@ type State struct {
 	IncompleteReason string `json:"incomplete_reason,omitempty"`
 
 	Text                   string         `json:"text,omitempty"`
+	Refusal                string         `json:"refusal,omitempty"`
 	Reasoning              string         `json:"reasoning,omitempty"`
 	ToolCalls              []ChatToolCall `json:"tool_calls,omitempty"`
 	DroppedPartialToolCall bool           `json:"dropped_partial_tool_call,omitempty"`
@@ -250,7 +251,7 @@ func (s *State) HasProgress() bool {
 	if s == nil {
 		return false
 	}
-	if s.Text != "" || s.Reasoning != "" || len(s.CompletedItems) > 0 || len(s.GeneratedTokenIDs) > 0 {
+	if s.Text != "" || s.Refusal != "" || s.Reasoning != "" || len(s.CompletedItems) > 0 || len(s.GeneratedTokenIDs) > 0 {
 		return true
 	}
 	return s.PartialItem.HasProgress()

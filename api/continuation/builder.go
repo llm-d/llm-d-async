@@ -69,6 +69,24 @@ func checkEligibilityDoc(endpoint Endpoint, doc map[string]json.RawMessage, opts
 
 	switch endpoint {
 	case EndpointCompletions:
+		if rawEcho, ok := doc["echo"]; ok && !isJSONNull(rawEcho) {
+			var echo bool
+			if err := json.Unmarshal(rawEcho, &echo); err != nil {
+				return fmt.Errorf("%w: invalid field \"echo\": %w", ErrInvalidRequestJSON, err)
+			}
+			if echo {
+				return fmt.Errorf("%w: echo is not supported for streaming continuation", ErrUnsupportedEndpoint)
+			}
+		}
+		if rawLP, ok := doc["logprobs"]; ok && !isJSONNull(rawLP) {
+			var lp int
+			if err := json.Unmarshal(rawLP, &lp); err != nil {
+				return fmt.Errorf("%w: invalid field \"logprobs\": %w", ErrInvalidRequestJSON, err)
+			}
+			if lp > 0 {
+				return fmt.Errorf("%w: logprobs is not supported for streaming continuation", ErrUnsupportedEndpoint)
+			}
+		}
 		rawPrompt, ok := doc["prompt"]
 		if !ok || isJSONNull(rawPrompt) {
 			return fmt.Errorf("%w: missing prompt", ErrInvalidRequestJSON)
@@ -96,6 +114,15 @@ func checkEligibilityDoc(endpoint Endpoint, doc map[string]json.RawMessage, opts
 		}
 
 	case EndpointChatCompletions:
+		if rawLP, ok := doc["logprobs"]; ok && !isJSONNull(rawLP) {
+			var lp bool
+			if err := json.Unmarshal(rawLP, &lp); err != nil {
+				return fmt.Errorf("%w: invalid field \"logprobs\": %w", ErrInvalidRequestJSON, err)
+			}
+			if lp {
+				return fmt.Errorf("%w: logprobs is not supported for streaming continuation", ErrUnsupportedEndpoint)
+			}
+		}
 		rawMsgs, ok := doc["messages"]
 		if !ok || isJSONNull(rawMsgs) {
 			return fmt.Errorf("%w: missing messages", ErrInvalidRequestJSON)

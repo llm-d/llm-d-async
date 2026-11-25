@@ -55,8 +55,9 @@ type Accumulator struct {
 	live       *State
 	cappedSnap *State
 
-	// Amortized O(1) byte buffers for growing text/reasoning across chunks.
+	// Amortized O(1) byte buffers for growing text/refusal/reasoning across chunks.
 	textBuf      []byte
+	refusalBuf   []byte
 	reasoningBuf []byte
 
 	// Per-attempt tool call map (index -> openToolCall) for chat completions.
@@ -91,7 +92,7 @@ func (tc *openToolCall) toChatToolCall() ChatToolCall {
 type openRespPart struct {
 	partType    string
 	textBuf     []byte
-	refusal     string
+	refusalBuf  []byte
 	annotations json.RawMessage
 }
 
@@ -132,7 +133,7 @@ func newOpenRespItem(it *ResponseItem) *openRespItem {
 			open.summary[i] = openRespPart{
 				partType:    p.Type,
 				textBuf:     []byte(p.Text),
-				refusal:     p.Refusal,
+				refusalBuf:  []byte(p.Refusal),
 				annotations: append(json.RawMessage(nil), p.Annotations...),
 			}
 		}
@@ -143,7 +144,7 @@ func newOpenRespItem(it *ResponseItem) *openRespItem {
 			open.content[i] = openRespPart{
 				partType:    p.Type,
 				textBuf:     []byte(p.Text),
-				refusal:     p.Refusal,
+				refusalBuf:  []byte(p.Refusal),
 				annotations: append(json.RawMessage(nil), p.Annotations...),
 			}
 		}
@@ -157,6 +158,19 @@ func (o *openRespItem) appendSummary(partType, delta string) {
 
 func (o *openRespItem) appendContent(partType, delta string) {
 	appendOpenPart(&o.content, partType, delta)
+}
+
+func (o *openRespItem) appendRefusal(delta string) {
+	for i := range o.content {
+		if o.content[i].partType == "refusal" {
+			o.content[i].refusalBuf = append(o.content[i].refusalBuf, delta...)
+			return
+		}
+	}
+	o.content = append(o.content, openRespPart{
+		partType:   "refusal",
+		refusalBuf: []byte(delta),
+	})
 }
 
 func appendOpenPart(parts *[]openRespPart, partType, delta string) {
@@ -194,7 +208,7 @@ func (o *openRespItem) toResponseItem() *ResponseItem {
 			it.Summary[i] = ResponseContentPart{
 				Type:        p.partType,
 				Text:        string(p.textBuf),
-				Refusal:     p.refusal,
+				Refusal:     string(p.refusalBuf),
 				Annotations: append(json.RawMessage(nil), p.annotations...),
 			}
 		}
@@ -205,7 +219,7 @@ func (o *openRespItem) toResponseItem() *ResponseItem {
 			it.Content[i] = ResponseContentPart{
 				Type:        p.partType,
 				Text:        string(p.textBuf),
-				Refusal:     p.refusal,
+				Refusal:     string(p.refusalBuf),
 				Annotations: append(json.RawMessage(nil), p.annotations...),
 			}
 		}
@@ -228,9 +242,12 @@ func NewAccumulator(endpoint Endpoint, prior *State, opts Options) *Accumulator 
 
 	priorInReasoning := base.InReasoning
 	thinkOffset := len(base.Text)
-	var textBuf, reasoningBuf []byte
+	var textBuf, refusalBuf, reasoningBuf []byte
 	if base.Text != "" {
 		textBuf = []byte(base.Text)
+	}
+	if base.Refusal != "" {
+		refusalBuf = []byte(base.Refusal)
 	}
 	if base.Reasoning != "" {
 		reasoningBuf = []byte(base.Reasoning)
@@ -257,6 +274,7 @@ func NewAccumulator(endpoint Endpoint, prior *State, opts Options) *Accumulator 
 		thinkSplitOffset:      thinkOffset,
 		live:                  base,
 		textBuf:               textBuf,
+		refusalBuf:            refusalBuf,
 		reasoningBuf:          reasoningBuf,
 		chatToolCalls:         make(map[int]*openToolCall),
 		openRespItems:         make(map[int]*openRespItem),
@@ -313,6 +331,7 @@ func (a *Accumulator) FinalState() *State {
 	}
 	st := a.live.Clone()
 	st.Text = string(a.textBuf)
+	st.Refusal = string(a.refusalBuf)
 	st.Reasoning = string(a.reasoningBuf)
 	if st.Endpoint == EndpointChatCompletions &&
 		a.priorInReasoning && !a.attemptSawReasoning && !a.thinkSplitResolved {
@@ -351,6 +370,7 @@ func (a *Accumulator) CheckpointSnapshot() *State {
 func (a *Accumulator) buildInterruptedState() *State {
 	snap := a.live.Clone()
 	snap.Text = string(a.textBuf)
+	snap.Refusal = string(a.refusalBuf)
 	snap.Reasoning = string(a.reasoningBuf)
 	snap.Completed = false
 	snap.ToolCalls = nil
@@ -650,6 +670,7 @@ type chatChunk struct {
 		Delta struct {
 			Role             string         `json:"role"`
 			Content          string         `json:"content"`
+			Refusal          string         `json:"refusal"`
 			Reasoning        string         `json:"reasoning"`
 			ReasoningContent string         `json:"reasoning_content"`
 			ToolCalls        []ChatToolCall `json:"tool_calls"`
@@ -719,6 +740,11 @@ func (a *Accumulator) feedChatCompletions(ev SSEEvent) error {
 		}
 		if c.Delta.Content != "" {
 			a.appendChatContent(c.Delta.Content, len(c.TokenIDs))
+			emittedAny = true
+		}
+		if c.Delta.Refusal != "" {
+			a.refusalBuf = append(a.refusalBuf, c.Delta.Refusal...)
+			a.live.InReasoning = false
 			emittedAny = true
 		}
 		for _, tc := range c.Delta.ToolCalls {
@@ -921,6 +947,14 @@ func (a *Accumulator) feedResponses(ev SSEEvent) error {
 			chunkDeltas++
 		}
 		a.handleRespOutputTextDelta(frame.OutputIndex, frame.ItemID, frame.Delta)
+
+	case "response.refusal.delta":
+		open := a.ensureOpenRespItem(frame.OutputIndex, "message", frame.ItemID)
+		open.appendRefusal(frame.Delta)
+		a.live.InReasoning = false
+		if frame.Delta != "" {
+			chunkDeltas++
+		}
 
 	case "response.function_call_arguments.delta":
 		open := a.ensureOpenRespItem(frame.OutputIndex, "function_call", frame.ItemID)
