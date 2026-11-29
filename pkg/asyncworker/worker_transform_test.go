@@ -192,8 +192,8 @@ func TestWorker_SpanOnTransformError(t *testing.T) {
 
 // TestWorker_TransformErrorKeepsRawCauseOut checks that the raw cause a
 // transform error carries (a storage SDK error with response text and URLs)
-// reaches neither the error result nor the span, while the span keeps the
-// error's own category rather than the result's INVALID_REQUEST.
+// reaches neither the error result nor the span, while both identify it as
+// an authentication failure.
 func TestWorker_TransformErrorKeepsRawCauseOut(t *testing.T) {
 	exporter := setupTestTracer(t)
 	const secret = "https://store/b/k?X-Amz-Signature=deadbeef"
@@ -218,8 +218,11 @@ func TestWorker_TransformErrorKeepsRawCauseOut(t *testing.T) {
 
 	select {
 	case result := <-resultChannel:
-		if result.ErrorCode != asyncapi.ErrCodeInvalidRequest {
-			t.Errorf("error code = %q, want %q", result.ErrorCode, asyncapi.ErrCodeInvalidRequest)
+		if result.ErrorCode != "AUTH_ERROR" {
+			t.Errorf("error code = %q, want AUTH_ERROR", result.ErrorCode)
+		}
+		if strings.Contains(result.ErrorMessage, secret) {
+			t.Error("raw cause reached the error message")
 		}
 		if strings.Contains(result.Payload, secret) || !strings.Contains(result.Payload, "read s3://b/k: AccessDenied") {
 			t.Errorf("result payload = %q, want the message without the raw cause", result.Payload)
@@ -261,7 +264,7 @@ func TestWorker_TransformValidateFatal(t *testing.T) {
 	inferenceClient := NewHTTPInferenceClient(httpClient)
 
 	chain := transform.NewChain([]transform.RequestTransform{&testTransform{
-		validateErr: errors.New("signed URL expires before request deadline"),
+		validateErr: &asyncapi.ClientError{ErrorCategory: asyncapi.ErrCategoryAuth, Message: "invalid signed URL"},
 	}})
 
 	requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
@@ -281,6 +284,9 @@ func TestWorker_TransformValidateFatal(t *testing.T) {
 
 	select {
 	case res := <-resultChannel:
+		if res.ErrorCode != asyncapi.ErrCodeInvalidRequest {
+			t.Errorf("error code = %q, want %q", res.ErrorCode, asyncapi.ErrCodeInvalidRequest)
+		}
 		if !strings.Contains(res.Payload, "validate") {
 			t.Errorf("result payload = %q, want it to mention validate failure", res.Payload)
 		}
@@ -295,14 +301,22 @@ func TestWorker_TransformValidateFatal(t *testing.T) {
 	}
 }
 
+// A plugin can report a category without using api.ClientError.
+type pluginTransformError asyncapi.ErrorCategory
+
+var _ asyncapi.InferenceError = pluginTransformError("")
+
+func (e pluginTransformError) Error() string                    { return string(e) }
+func (e pluginTransformError) Category() asyncapi.ErrorCategory { return asyncapi.ErrorCategory(e) }
+
 // TestWorker_TransformErrorClassification verifies that a transform error is
 // retried only when its chain carries a retryable InferenceError category, and
 // otherwise fails the request without dispatching it.
 func TestWorker_TransformErrorClassification(t *testing.T) {
 	tests := []struct {
-		name      string
-		err       error
-		wantRetry bool
+		name     string
+		err      error
+		wantCode string // empty when the request should be retried
 		// wantMinBackoff, when set, is the smallest backoff the retry may
 		// carry: a transform's Retry-After must override the ~2-4s first
 		// exponential step.
@@ -312,32 +326,56 @@ func TestWorker_TransformErrorClassification(t *testing.T) {
 		wantShed bool
 	}{
 		{
-			name:      "wrapped server error is retried",
-			err:       fmt.Errorf("fetch s3://b/k: %w", &asyncapi.ClientError{ErrorCategory: asyncapi.ErrCategoryServer, Message: "storage unavailable"}),
-			wantRetry: true,
+			name: "wrapped server error is retried",
+			err:  fmt.Errorf("fetch s3://b/k: %w", &asyncapi.ClientError{ErrorCategory: asyncapi.ErrCategoryServer, Message: "storage unavailable"}),
 		},
 		{
-			name:      "rate limit is retried",
-			err:       &asyncapi.ClientError{ErrorCategory: asyncapi.ErrCategoryRateLimit, Message: "slow down"},
-			wantRetry: true,
-			wantShed:  true,
+			name:     "rate limit is retried",
+			err:      &asyncapi.ClientError{ErrorCategory: asyncapi.ErrCategoryRateLimit, Message: "slow down"},
+			wantShed: true,
 		},
 		{
 			// Retry-After 40s against a ~100s deadline: retryMessage clamps it
 			// to half the remaining time (still 40s) and jitters it up by <25%.
 			name:           "retry after from the transform is honored",
 			err:            fmt.Errorf("fetch s3://b/k: %w", &asyncapi.ClientError{ErrorCategory: asyncapi.ErrCategoryRateLimit, Message: "slow down", RetryAfter: 40 * time.Second}),
-			wantRetry:      true,
 			wantMinBackoff: 40,
 			wantShed:       true,
 		},
 		{
-			name: "auth error is fatal",
-			err:  &asyncapi.ClientError{ErrorCategory: asyncapi.ErrCategoryAuth, Message: "access denied"},
+			name:     "wrapped auth error",
+			err:      fmt.Errorf("fetch object: %w", &asyncapi.ClientError{ErrorCategory: asyncapi.ErrCategoryAuth, Message: "access denied"}),
+			wantCode: "AUTH_ERROR",
 		},
 		{
-			name: "plain error is fatal",
-			err:  errors.New("bucket not allowed"),
+			name:     "parse error",
+			err:      pluginTransformError(asyncapi.ErrCategoryParse),
+			wantCode: "PARSE_ERROR",
+		},
+		{
+			name:     "invalid request",
+			err:      &asyncapi.ClientError{ErrorCategory: asyncapi.ErrCategoryInvalidReq},
+			wantCode: "INVALID_REQUEST",
+		},
+		{
+			name:     "unknown error",
+			err:      &asyncapi.ClientError{ErrorCategory: asyncapi.ErrCategoryUnknown},
+			wantCode: "INFERENCE_ERROR",
+		},
+		{
+			name:     "unrecognized plugin category",
+			err:      pluginTransformError("PLUGIN_ERROR"),
+			wantCode: "INFERENCE_ERROR",
+		},
+		{
+			name:     "unset client error category",
+			err:      &asyncapi.ClientError{Message: "bucket not allowed"},
+			wantCode: "INVALID_REQUEST",
+		},
+		{
+			name:     "uncategorized transform error",
+			err:      errors.New("bucket not allowed"),
+			wantCode: "INVALID_REQUEST",
 		},
 	}
 	for _, tc := range tests {
@@ -366,8 +404,8 @@ func TestWorker_TransformErrorClassification(t *testing.T) {
 
 			select {
 			case retry := <-retryChannel:
-				if !tc.wantRetry {
-					t.Fatalf("got retry, want a terminal result")
+				if tc.wantCode != "" {
+					t.Fatalf("got retry, want a terminal result with code %q", tc.wantCode)
 				}
 				if retry.RetryCount != 1 {
 					t.Errorf("retry count = %d, want 1", retry.RetryCount)
@@ -376,11 +414,11 @@ func TestWorker_TransformErrorClassification(t *testing.T) {
 					t.Errorf("backoff = %.1fs, want at least %.0fs from Retry-After", retry.BackoffDurationSeconds, tc.wantMinBackoff)
 				}
 			case result := <-resultChannel:
-				if tc.wantRetry {
+				if tc.wantCode == "" {
 					t.Fatalf("got result %q, want a retry", result.ErrorCode)
 				}
-				if result.ErrorCode != asyncapi.ErrCodeInvalidRequest {
-					t.Errorf("error code = %q, want %q", result.ErrorCode, asyncapi.ErrCodeInvalidRequest)
+				if result.ErrorCode != tc.wantCode {
+					t.Errorf("error code = %q, want %q", result.ErrorCode, tc.wantCode)
 				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("timed out waiting for retry or result")
