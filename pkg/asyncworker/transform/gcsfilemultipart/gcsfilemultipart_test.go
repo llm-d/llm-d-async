@@ -62,7 +62,7 @@ func testProviderMetadata() map[string]string {
 }
 
 func transformWithContext(p *Plugin, ctx context.Context, payload []byte, metadata map[string]string, requestURL string) ([]byte, string, bool, error) {
-	return p.TransformContext(ctx, payload, metadata, requestURL, 0)
+	return p.TransformContextWithDeadline(ctx, payload, metadata, requestURL, 0)
 }
 
 func v4SignedURL(expiry time.Time) string {
@@ -306,7 +306,7 @@ func TestChainApplyContext_SelectsGCSPluginByProvider(t *testing.T) {
 	payload := []byte(fmt.Sprintf(`{"model":"whisper","gcs_uri":%q}`, signedURL))
 	endpoint := "https://gateway.example/v1/audio/transcriptions"
 
-	body, contentType, handled, err := chain.ApplyContext(context.Background(), payload, metadata, endpoint, deadline.Unix())
+	body, contentType, handled, err := chain.ApplyContextWithDeadline(context.Background(), payload, metadata, endpoint, deadline.Unix())
 	if err != nil || !handled {
 		t.Fatalf("ApplyContext: handled=%v err=%v, want handled=true", handled, err)
 	}
@@ -367,7 +367,7 @@ func TestTransformContext_UsesOriginalRequestDeadline(t *testing.T) {
 	requestDeadline := time.Now().Add(2 * time.Hour).Unix()
 	payload := []byte(fmt.Sprintf(`{"gcs_uri":%q}`, v4SignedURL(time.Now().Add(time.Hour))))
 
-	_, _, handled, err := p.TransformContext(ctx, payload, testProviderMetadata(), "https://gateway.example/v1/audio/transcriptions", requestDeadline)
+	_, _, handled, err := p.TransformContextWithDeadline(ctx, payload, testProviderMetadata(), "https://gateway.example/v1/audio/transcriptions", requestDeadline)
 	if handled {
 		t.Error("handled = true, want false on rejection")
 	}

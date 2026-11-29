@@ -48,7 +48,7 @@ An error from any plugin, at either step, stops the chain, even when that plugin
 
 ## Failures
 
-Transforms run on every dispatch attempt, including retries. A plugin that also implements the optional `ContextTransform` interface gets a context and the dispatch URL through `TransformContext`; other plugins keep using `Transform` unchanged. The context ends at the attempt's deadline, the earlier of `--request-timeout` and the request's own deadline, and is cancelled on shutdown. How a transform failure ends depends on the error it returns:
+Transforms run on every dispatch attempt, including retries. A plugin that implements the optional `ContextTransform` interface gets the attempt context and dispatch URL through `TransformContext`. A plugin that implements `ContextDeadlineTransform` also gets the original request deadline through `TransformContextWithDeadline`. Other plugins keep using `Transform` unchanged. The context ends at the attempt's deadline, the earlier of `--request-timeout` and the request's own deadline, and is cancelled on shutdown. How a transform failure ends depends on the error it returns:
 
 - An error carrying the `RATE_LIMIT` or `SERVER_ERROR` category (an `api.InferenceError` anywhere in its `%w` chain, such as storage being temporarily unavailable) is retried with backoff until the request deadline.
 - If the request's own deadline expires while the transform runs, the result is `DEADLINE_EXCEEDED`.
@@ -71,8 +71,8 @@ Rewrites a JSON body into `multipart/form-data` for endpoints that take a signed
 Rewrites an audio JSON request into `multipart/form-data` with the actual GCS object bytes in the `file` part. The queued `payload` carries a signed HTTPS GCS URL in `gcs_uri`.
 
 - **`New`:** requires non-empty `providers` and `allowedHosts`, plus a positive `maxFileBytes`. `allowedHosts` can be a hostname array or a JSON string holding one, and `maxFileBytes` can be an integer or an integer string, as in the example below. It builds an HTTP client whose redirect policy checks each redirect target.
-- **`Validate`:** is a no-op because the legacy method has no request URL. `TransformContext` performs request matching and URL validation.
-- **`TransformContext`:**
+- **`Validate`:** is a no-op because the legacy method has no request URL. `TransformContextWithDeadline` performs request matching and URL validation.
+- **`TransformContextWithDeadline`:**
   - **Request matching:** handles requests whose `metadata.provider` is in `providers`, whose URL path is `/v1/audio/transcriptions` or `/v1/audio/translations`, and whose payload has a non-empty `gcs_uri`. Other requests return `handled=false`.
   - **URL validation:** requires a V4-signed HTTPS URL on an `allowedHosts` hostname, with expiry later than the original request deadline (or the attempt deadline when the request has none). A present `gcs_uri` must be a string. RSA signatures must be non-empty hex; HMAC-SHA256 signatures must be 32-byte hex. Path-style URLs (`storage.googleapis.com/BUCKET/OBJECT`) and virtual-hosted URLs (`BUCKET.storage.googleapis.com/OBJECT`) are accepted; list the exact hostname the URL uses in `allowedHosts`. Only hosts ending in `.storage.googleapis.com` are recognized as virtual-hosted; custom CNAME hosts are treated as path-style and need `/BUCKET/OBJECT`. Unsigned URLs, `gs://` URIs, unapproved hosts, and bad signature formats fail as invalid requests.
   - **Download:** performs a context-aware `GET` and streams at most `maxFileBytes` directly into the multipart `file` part. A request that also contains `file` or a non-empty `file_base64` is rejected; a present `file_base64` must be a string. The signed URL and GCS credentials aren't copied into the multipart body.

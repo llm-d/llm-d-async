@@ -137,7 +137,7 @@ func (f *ctxFakeTransform) Transform(_ []byte, _ map[string]string) ([]byte, str
 	return nil, "", false, errors.New("Transform called instead of TransformContext")
 }
 
-func (f *ctxFakeTransform) TransformContext(ctx context.Context, _ []byte, _ map[string]string, requestURL string, _ int64) ([]byte, string, bool, error) {
+func (f *ctxFakeTransform) TransformContext(ctx context.Context, _ []byte, _ map[string]string, requestURL string) ([]byte, string, bool, error) {
 	f.gotURL = requestURL
 	_, f.gotDeadline = ctx.Deadline()
 	return f.body, f.contentType, f.handled, nil
@@ -151,7 +151,7 @@ func TestChain_ApplyContext_MixesContextAndPlainTransforms(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	body, ct, handled, err := c.ApplyContext(ctx, []byte(`{}`), nil, "http://gw/v1/audio/transcriptions", 0)
+	body, ct, handled, err := c.ApplyContext(ctx, []byte(`{}`), nil, "http://gw/v1/audio/transcriptions")
 	if err != nil || !handled || string(body) != "B" || ct != "ct" {
 		t.Fatalf("ApplyContext = (%q,%q,%v,%v), want (B,ct,true,nil)", body, ct, handled, err)
 	}
@@ -163,6 +163,53 @@ func TestChain_ApplyContext_MixesContextAndPlainTransforms(t *testing.T) {
 	}
 	if !withCtx.gotDeadline {
 		t.Error("TransformContext did not receive the request context deadline")
+	}
+}
+
+type deadlineCtxFakeTransform struct {
+	fakeTransform
+	gotURL             string
+	gotRequestDeadline int64
+	legacyCalled       bool
+}
+
+var _ ContextDeadlineTransform = (*deadlineCtxFakeTransform)(nil)
+var _ ContextTransform = (*deadlineCtxFakeTransform)(nil)
+
+func (f *deadlineCtxFakeTransform) Transform([]byte, map[string]string) ([]byte, string, bool, error) {
+	return nil, "", false, errors.New("Transform called instead of TransformContextWithDeadline")
+}
+
+func (f *deadlineCtxFakeTransform) TransformContext(context.Context, []byte, map[string]string, string) ([]byte, string, bool, error) {
+	f.legacyCalled = true
+	return nil, "", false, errors.New("legacy TransformContext called instead of TransformContextWithDeadline")
+}
+
+func (f *deadlineCtxFakeTransform) TransformContextWithDeadline(_ context.Context, _ []byte, _ map[string]string, requestURL string, requestDeadline int64) ([]byte, string, bool, error) {
+	f.gotURL = requestURL
+	f.gotRequestDeadline = requestDeadline
+	return f.body, f.contentType, f.handled, nil
+}
+
+func TestChain_ApplyContext_PrefersDeadlineTransform(t *testing.T) {
+	const requestDeadline = int64(1700000000)
+	withDeadline := &deadlineCtxFakeTransform{
+		fakeTransform: fakeTransform{name: "deadline", handled: true, body: []byte("B"), contentType: "ct"},
+	}
+	chain := NewChain([]RequestTransform{withDeadline})
+
+	body, contentType, handled, err := chain.ApplyContextWithDeadline(context.Background(), []byte(`{}`), nil, "https://gw/v1/audio/transcriptions", requestDeadline)
+	if err != nil || !handled || string(body) != "B" || contentType != "ct" {
+		t.Fatalf("ApplyContext = (%q,%q,%v,%v), want (B,ct,true,nil)", body, contentType, handled, err)
+	}
+	if withDeadline.legacyCalled {
+		t.Error("legacy TransformContext called, want TransformContextWithDeadline")
+	}
+	if withDeadline.gotURL != "https://gw/v1/audio/transcriptions" {
+		t.Errorf("requestURL = %q, want the dispatch URL", withDeadline.gotURL)
+	}
+	if withDeadline.gotRequestDeadline != requestDeadline {
+		t.Errorf("requestDeadline = %d, want %d", withDeadline.gotRequestDeadline, requestDeadline)
 	}
 }
 

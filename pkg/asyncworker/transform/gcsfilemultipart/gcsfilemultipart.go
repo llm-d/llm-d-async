@@ -40,8 +40,8 @@ const (
 )
 
 var (
-	_ transform.RequestTransform = (*Plugin)(nil)
-	_ transform.ContextTransform = (*Plugin)(nil)
+	_ transform.RequestTransform         = (*Plugin)(nil)
+	_ transform.ContextDeadlineTransform = (*Plugin)(nil)
 
 	errUnsupportedRedirect = errors.New("redirect target is not an allowed GCS host")
 	errTooManyRedirects    = errors.New("too many redirects")
@@ -135,10 +135,11 @@ func (p *Plugin) Transform([]byte, map[string]string) ([]byte, string, bool, err
 	return nil, "", false, nil
 }
 
-// TransformContext checks the signed URL and downloads the audio object. It puts
-// the object bytes in the multipart "file" part and copies the other JSON fields
-// as form fields. It returns handled=false for requests it does not handle.
-func (p *Plugin) TransformContext(ctx context.Context, payload []byte, metadata map[string]string, requestURL string, requestDeadline int64) ([]byte, string, bool, error) {
+// TransformContextWithDeadline checks the signed URL and downloads the audio
+// object. It puts the object bytes in the multipart "file" part and copies the
+// other JSON fields as form fields. It returns handled=false for requests it
+// does not handle.
+func (p *Plugin) TransformContextWithDeadline(ctx context.Context, payload []byte, metadata map[string]string, requestURL string, requestDeadline int64) ([]byte, string, bool, error) {
 	if !p.owns(metadata) || !supportedAudioEndpoint(requestURL) {
 		return nil, "", false, nil
 	}
@@ -435,7 +436,7 @@ func stringField(fields map[string]json.RawMessage, name string) (string, error)
 	}
 	var value string
 	if err := json.Unmarshal(raw, &value); err != nil {
-		return "", err
+		return "", fmt.Errorf("decode JSON string: %w", err)
 	}
 	return value, nil
 }

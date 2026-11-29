@@ -63,8 +63,13 @@ type ContextTransform interface {
 	// information. ctx ends at the attempt's deadline, the earlier of
 	// request-timeout and the request's own deadline, and is cancelled on
 	// shutdown or request cancellation. Any I/O must honor it. requestURL is
-	// the full dispatch URL. requestDeadline is the original request deadline
-	// in Unix seconds, or zero when there is no deadline; it can be later than
-	// ctx's deadline.
-	TransformContext(ctx context.Context, payload []byte, metadata map[string]string, requestURL string, requestDeadline int64) (body []byte, contentType string, handled bool, err error)
+	// the full dispatch URL.
+	TransformContext(ctx context.Context, payload []byte, metadata map[string]string, requestURL string) (body []byte, contentType string, handled bool, err error)
+}
+
+// ContextDeadlineTransform is an optional extension for transforms that need
+// the original request deadline as well as the attempt context and dispatch URL.
+// The chain prefers this interface over ContextTransform.
+type ContextDeadlineTransform interface {
+	TransformContextWithDeadline(ctx context.Context, payload []byte, metadata map[string]string, requestURL string, requestDeadline int64) (body []byte, contentType string, handled bool, err error)
 }

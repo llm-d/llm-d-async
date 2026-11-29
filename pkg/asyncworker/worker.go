@@ -332,7 +332,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 					if transforms.Len() > 0 {
 						transformCtx, stopTransformCancellationWatch = watchInflightCancellation(reqCtx, logger, msg)
 					}
-					body, contentType, handled, terr := transforms.ApplyContext(transformCtx, payloadBytes, msg.PublicRequest.ReqMetadata(), msg.RequestURL, msg.PublicRequest.ReqDeadline())
+					body, contentType, handled, terr := transforms.ApplyContextWithDeadline(transformCtx, payloadBytes, msg.PublicRequest.ReqMetadata(), msg.RequestURL, msg.PublicRequest.ReqDeadline())
 					cancelledDuringTransform := stopTransformCancellationWatch()
 					if requestCtx.Err() != nil {
 						// Shutdown interrupted the transform: re-enqueue without
