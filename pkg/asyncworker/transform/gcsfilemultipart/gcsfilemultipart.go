@@ -36,6 +36,7 @@ const (
 	gcsV4HMACSHA256          = "GOOG4-HMAC-SHA256"
 	hmacSHA256SignatureBytes = 32
 	virtualHostedSuffix      = ".storage.googleapis.com"
+	gcsV4ActivationSkew      = 15 * time.Minute
 )
 
 var (
@@ -329,6 +330,9 @@ func (p *Plugin) parseSignedURL(signedURL string, deadline time.Time) (*url.URL,
 	start, err := time.Parse("20060102T150405Z", singleQueryValue(query, "X-Goog-Date"))
 	if err != nil {
 		return nil, invalidRequestErrorf("gcs_uri has an invalid signing date")
+	}
+	if start.After(time.Now().UTC().Add(gcsV4ActivationSkew)) {
+		return nil, invalidRequestErrorf("gcs_uri is not active yet")
 	}
 	seconds, err := strconv.ParseInt(singleQueryValue(query, "X-Goog-Expires"), 10, 64)
 	if err != nil || seconds <= 0 || seconds > math.MaxInt64/int64(time.Second) {

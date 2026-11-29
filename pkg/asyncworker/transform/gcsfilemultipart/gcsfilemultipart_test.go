@@ -70,11 +70,35 @@ func v4SignedURL(expiry time.Time) string {
 }
 
 func v4SignedURLWithSignature(expiry time.Time, algorithm, signature string) string {
-	start := expiry.Add(-time.Hour).UTC()
+	start := time.Now().UTC().Add(-time.Minute)
 	return fmt.Sprintf(
 		"https://storage.googleapis.com/bucket/audio.wav?X-Goog-Algorithm=%s&X-Goog-Credential=test%%2F20260618%%2Fauto%%2Fstorage%%2Fgoog4_request&X-Goog-Date=%s&X-Goog-Expires=%d&X-Goog-Signature=%s",
 		algorithm, start.Format("20060102T150405Z"), int(expiry.Sub(start).Seconds()), signature,
 	)
+}
+
+func v4SignedURLWithActiveAt(expiry, activeAt time.Time) string {
+	uri := v4SignedURL(expiry)
+	parsed, err := url.ParseRequestURI(uri)
+	if err != nil {
+		panic(err)
+	}
+	query := parsed.Query()
+	query.Set("X-Goog-Date", activeAt.UTC().Format("20060102T150405Z"))
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
+func v4SignedURLWithExpires(expiry time.Time, expires string) string {
+	uri := v4SignedURL(expiry)
+	parsed, err := url.ParseRequestURI(uri)
+	if err != nil {
+		panic(err)
+	}
+	query := parsed.Query()
+	query.Set("X-Goog-Expires", expires)
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
 }
 
 func parseParts(t *testing.T, contentType string, body []byte) (map[string][]string, map[string][]byte, map[string]string) {
@@ -175,8 +199,8 @@ func TestTransformContext_RejectsInvalidURLsBeforeDownload(t *testing.T) {
 		url  string
 	}{
 		{"expired", v4SignedURL(time.Now().Add(-time.Minute))},
-		{"overflow expiry", strings.Replace(v4SignedURL(time.Now().Add(time.Hour)), "X-Goog-Expires=3600", "X-Goog-Expires=9223372037", 1)},
-		{"percent-encoded expires", strings.Replace(v4SignedURL(time.Now().Add(time.Hour)), "X-Goog-Expires=3600", "X-Goog-Expires=%ZZ", 1)},
+		{"overflow expiry", v4SignedURLWithExpires(time.Now().Add(time.Hour), "9223372037")},
+		{"percent-encoded expires", v4SignedURLWithExpires(time.Now().Add(time.Hour), "%ZZ")},
 		{"invalid signature format", strings.Replace(v4SignedURL(time.Now().Add(time.Hour)), strings.Repeat("ab", 32), "not-hex!", 1)},
 		{"unsupported host", strings.Replace(v4SignedURL(time.Now().Add(time.Hour)), "storage.googleapis.com", "evil.example", 1)},
 		{"http scheme", strings.Replace(v4SignedURL(time.Now().Add(time.Hour)), "https://", "http://", 1)},
@@ -348,6 +372,33 @@ func TestTransformContext_UsesOriginalRequestDeadline(t *testing.T) {
 		t.Error("handled = true, want false on rejection")
 	}
 	assertInvalidRequest(t, err)
+}
+
+func TestSignedURL_ActiveTimeWindow(t *testing.T) {
+	p := newPlugin(t, `{"allowedHosts":["storage.googleapis.com"],"maxFileBytes":1024}`, nil)
+	deadline := time.Now().Add(time.Hour)
+	expiry := time.Now().Add(2 * time.Hour)
+
+	tests := []struct {
+		name      string
+		activeAt  time.Time
+		wantError bool
+	}{
+		{name: "active within the fifteen minute window", activeAt: time.Now().Add(14 * time.Minute)},
+		{name: "active after the fifteen minute window", activeAt: time.Now().Add(16 * time.Minute), wantError: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := p.parseSignedURL(v4SignedURLWithActiveAt(expiry, tc.activeAt), deadline)
+			if tc.wantError {
+				assertInvalidRequest(t, err)
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseSignedURL: %v", err)
+			}
+		})
+	}
 }
 
 func TestTransformContext_DownloadsVirtualHostedURL(t *testing.T) {
