@@ -62,7 +62,7 @@ func testProviderMetadata() map[string]string {
 }
 
 func transformWithContext(p *Plugin, ctx context.Context, payload []byte, metadata map[string]string, requestURL string) ([]byte, string, bool, error) {
-	return p.TransformContextWithDeadline(ctx, payload, metadata, requestURL, 0)
+	return p.TransformContext(ctx, payload, metadata, requestURL)
 }
 
 func v4SignedURL(expiry time.Time) string {
@@ -306,7 +306,10 @@ func TestChainApplyContext_SelectsGCSPluginByProvider(t *testing.T) {
 	payload := []byte(fmt.Sprintf(`{"model":"whisper","gcs_uri":%q}`, signedURL))
 	endpoint := "https://gateway.example/v1/audio/transcriptions"
 
-	body, contentType, handled, err := chain.ApplyContextWithDeadline(context.Background(), payload, metadata, endpoint, deadline.Unix())
+	if err := chain.Validate(payload, metadata, deadline.Unix()); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	body, contentType, handled, err := chain.ApplyContext(context.Background(), payload, metadata, endpoint)
 	if err != nil || !handled {
 		t.Fatalf("ApplyContext: handled=%v err=%v, want handled=true", handled, err)
 	}
@@ -357,20 +360,15 @@ func TestSignedURL_ObjectPath(t *testing.T) {
 	}
 }
 
-func TestTransformContext_UsesOriginalRequestDeadline(t *testing.T) {
+func TestValidate_UsesOriginalRequestDeadline(t *testing.T) {
 	p := newPlugin(t, `{"allowedHosts":["storage.googleapis.com"],"maxFileBytes":1024}`, roundTripFunc(func(*http.Request) (*http.Response, error) {
 		t.Fatal("URL expiring before the request deadline must be rejected before download")
 		return nil, nil
 	}))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
 	requestDeadline := time.Now().Add(2 * time.Hour).Unix()
 	payload := []byte(fmt.Sprintf(`{"gcs_uri":%q}`, v4SignedURL(time.Now().Add(time.Hour))))
 
-	_, _, handled, err := p.TransformContextWithDeadline(ctx, payload, testProviderMetadata(), "https://gateway.example/v1/audio/transcriptions", requestDeadline)
-	if handled {
-		t.Error("handled = true, want false on rejection")
-	}
+	err := p.Validate(payload, testProviderMetadata(), requestDeadline)
 	assertInvalidRequest(t, err)
 }
 
@@ -464,6 +462,23 @@ func TestTransformContext_NotHandledForUnrelatedEndpoint(t *testing.T) {
 	body, _, handled, err := transformWithContext(p, context.Background(), payload, testProviderMetadata(), "https://gateway.example/v1/chat/completions")
 	if err != nil || handled || body != nil {
 		t.Fatalf("TransformContext = (%q,%v,%v), want nil/false/nil", body, handled, err)
+	}
+}
+
+func TestSupportedAudioEndpoint(t *testing.T) {
+	tests := []struct {
+		name string
+		url  string
+	}{
+		{name: "base path prefix", url: "https://gateway.example/prefix/v1/audio/transcriptions"},
+		{name: "trailing slash", url: "https://gateway.example/v1/audio/translations/"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if !supportedAudioEndpoint(tt.url) {
+				t.Errorf("supportedAudioEndpoint(%q) = false, want true", tt.url)
+			}
+		})
 	}
 }
 

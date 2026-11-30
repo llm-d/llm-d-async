@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
-	"net/url"
 	"reflect"
 	"testing"
 	"time"
@@ -85,91 +84,6 @@ func TestParseRetryAfter(t *testing.T) {
 	}
 }
 
-func TestIsAbsoluteHTTPSURL(t *testing.T) {
-	tests := []struct {
-		name string
-		url  *url.URL
-		want bool
-	}{
-		{name: "nil"},
-		{name: "absolute HTTPS", url: &url.URL{Scheme: "https", Host: "example.com"}, want: true},
-		{name: "missing host", url: &url.URL{Scheme: "https"}},
-		{name: "HTTP", url: &url.URL{Scheme: "http", Host: "example.com"}},
-		{name: "relative", url: &url.URL{Path: "/audio.wav"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := IsAbsoluteHTTPSURL(tt.url); got != tt.want {
-				t.Errorf("IsAbsoluteHTTPSURL(%v) = %v, want %v", tt.url, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestDecodeJSONDisallowUnknownFields(t *testing.T) {
-	tests := []struct {
-		name    string
-		data    string
-		want    string
-		wantErr bool
-	}{
-		{name: "valid fields", data: `{"name":"audio"}`, want: "audio"},
-		{name: "unknown field", data: `{"name":"audio","other":true}`, wantErr: true},
-		{name: "invalid JSON", data: `{"name":`, wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var dst struct {
-				Name string `json:"name"`
-			}
-			err := DecodeJSONDisallowUnknownFields([]byte(tt.data), &dst)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatal("DecodeJSONDisallowUnknownFields returned nil error, want error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("DecodeJSONDisallowUnknownFields: %v", err)
-			}
-			if dst.Name != tt.want {
-				t.Errorf("decoded name = %q, want %q", dst.Name, tt.want)
-			}
-		})
-	}
-}
-
-func TestNewProviderSet(t *testing.T) {
-	tests := []struct {
-		name      string
-		providers []string
-		want      map[string]struct{}
-		wantErr   bool
-	}{
-		{name: "empty list", wantErr: true},
-		{name: "empty entry", providers: []string{"gcs", ""}, wantErr: true},
-		{name: "providers", providers: []string{"gcs", "whisper"}, want: map[string]struct{}{"gcs": {}, "whisper": {}}},
-		{name: "duplicate provider", providers: []string{"gcs", "gcs"}, want: map[string]struct{}{"gcs": {}}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := NewProviderSet(tt.providers)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatal("NewProviderSet returned nil error, want error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("NewProviderSet: %v", err)
-			}
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("NewProviderSet(%v) = %v, want %v", tt.providers, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestWriteJSONField(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -182,6 +96,7 @@ func TestWriteJSONField(t *testing.T) {
 		{name: "object", value: json.RawMessage(`{"enabled":true}`), want: map[string][]string{"field": {`{"enabled":true}`}}},
 		{name: "array", value: json.RawMessage(`["word","segment"]`), want: map[string][]string{"field[]": {"word", "segment"}}},
 		{name: "empty array", value: json.RawMessage(`[]`), want: map[string][]string{}},
+		{name: "null", value: json.RawMessage(`null`), want: map[string][]string{}},
 		{name: "invalid array", value: json.RawMessage(`[`), wantErr: true},
 	}
 	for _, tt := range tests {

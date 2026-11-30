@@ -327,19 +327,9 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 					// failure; any other error is fatal.
 					sendPayload := payloadBytes
 					sendHeaders := msg.HttpHeaders
-					transformCtx := reqCtx
-					stopTransformCancellationWatch := func() bool { return false }
-					if transforms.Len() > 0 {
-						transformCtx, stopTransformCancellationWatch = watchInflightCancellation(reqCtx, logger, msg)
-					}
-					body, contentType, handled, terr := transforms.ApplyContextWithDeadline(transformCtx, payloadBytes, msg.PublicRequest.ReqMetadata(), msg.RequestURL, msg.PublicRequest.ReqDeadline())
+					transformCtx, stopTransformCancellationWatch := watchInflightCancellation(reqCtx, logger, msg)
+					body, contentType, handled, terr := transforms.ApplyContext(transformCtx, payloadBytes, msg.PublicRequest.ReqMetadata(), msg.RequestURL)
 					cancelledDuringTransform := stopTransformCancellationWatch()
-					if requestCtx.Err() != nil {
-						// Shutdown interrupted the transform: re-enqueue without
-						// counting an attempt, as for an interrupted send.
-						retryChannel <- pipeline.RetryMessage{EmbelishedRequestMessage: msg}
-						return
-					}
 					if cancelledDuringTransform {
 						select {
 						case resultChannel <- asyncapi.NewCancelledResult(msg.PublicRequest, msg.InternalRouting):
@@ -348,6 +338,12 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 						return
 					}
 					if terr != nil {
+						if requestCtx.Err() != nil {
+							// Shutdown interrupted the transform: re-enqueue without
+							// counting an attempt, as for an interrupted send.
+							retryChannel <- pipeline.RetryMessage{EmbelishedRequestMessage: msg}
+							return
+						}
 						if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
 							// reqCtx ends at the earlier of request-timeout (one
 							// attempt) and the request's own deadline. Only the
@@ -732,12 +728,21 @@ func emitCancelledResultIfNeeded(
 		*nextCheck = now.Add(cancellationCheckPollInterval)
 	}
 	if err != nil {
-		logger.Error(err, "Failed to check request cancellation", "id", msg.PublicRequest.ReqID())
-		select {
-		case retryChannel <- pipeline.RetryMessage{
+		retry := pipeline.RetryMessage{
 			EmbelishedRequestMessage: msg,
 			BackoffDurationSeconds:   cancellationCheckRetryAfterSecond,
-		}:
+		}
+		if ctx.Err() != nil {
+			// Shutdown cancelled ctx, so the check failed for that reason. Send the
+			// retry directly; selecting on ctx.Done() here could drop the request.
+			// The retry worker outlives this worker.
+			retry.BackoffDurationSeconds = 0
+			retryChannel <- retry
+			return true
+		}
+		logger.Error(err, "Failed to check request cancellation", "id", msg.PublicRequest.ReqID())
+		select {
+		case retryChannel <- retry:
 		case <-ctx.Done():
 		}
 		return true

@@ -40,8 +40,8 @@ const (
 )
 
 var (
-	_ transform.RequestTransform         = (*Plugin)(nil)
-	_ transform.ContextDeadlineTransform = (*Plugin)(nil)
+	_ transform.RequestTransform = (*Plugin)(nil)
+	_ transform.ContextTransform = (*Plugin)(nil)
 
 	errUnsupportedRedirect = errors.New("redirect target is not an allowed GCS host")
 	errTooManyRedirects    = errors.New("too many redirects")
@@ -72,13 +72,21 @@ func init() {
 func New(name string, parameters json.RawMessage, _ plugins.Handle) (plugins.Plugin, error) {
 	var p params
 	if len(parameters) > 0 {
-		if err := util.DecodeJSONDisallowUnknownFields(parameters, &p); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(parameters))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&p); err != nil {
 			return nil, fmt.Errorf("invalid parameters: %w", err)
 		}
 	}
-	providers, err := util.NewProviderSet(p.Providers)
-	if err != nil {
-		return nil, fmt.Errorf("invalid parameters: %w", err)
+	if len(p.Providers) == 0 {
+		return nil, fmt.Errorf("at least one entry in %q is required", "providers")
+	}
+	providers := make(map[string]struct{}, len(p.Providers))
+	for _, provider := range p.Providers {
+		if provider == "" {
+			return nil, fmt.Errorf("%q entries must be non-empty", "providers")
+		}
+		providers[provider] = struct{}{}
 	}
 
 	maxFileBytes, err := parseMaxFileBytes(p.MaxFileBytes)
@@ -105,7 +113,7 @@ func New(name string, parameters json.RawMessage, _ plugins.Handle) (plugins.Plu
 			if len(via) >= 10 {
 				return errTooManyRedirects
 			}
-			if !util.IsAbsoluteHTTPSURL(req.URL) {
+			if !isAbsoluteHTTPSURL(req.URL) {
 				return errUnsupportedRedirect
 			}
 			if err := plugin.validateAllowedHost(req.URL); err != nil {
@@ -125,9 +133,27 @@ func (p *Plugin) owns(metadata map[string]string) bool {
 	return ok
 }
 
-// Validate is intentionally a no-op because endpoint selection needs the
-// request URL, which this legacy method does not receive.
-func (p *Plugin) Validate([]byte, map[string]string, int64) error { return nil }
+// Validate checks the signed URL against the request deadline. The dispatch URL
+// is not available here, so this check applies to owned requests carrying gcs_uri.
+func (p *Plugin) Validate(payload []byte, metadata map[string]string, requestDeadline int64) error {
+	if !p.owns(metadata) {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		return nil
+	}
+	signedURL, err := stringField(fields, gcsURIField)
+	if err != nil || signedURL == "" {
+		return nil
+	}
+	deadline := time.Now()
+	if requestDeadline > 0 {
+		deadline = time.Unix(requestDeadline, 0)
+	}
+	_, err = p.parseSignedURL(signedURL, deadline)
+	return err
+}
 
 // Transform is intentionally a no-op: this plugin requires the worker's
 // context-aware transform path.
@@ -135,11 +161,11 @@ func (p *Plugin) Transform([]byte, map[string]string) ([]byte, string, bool, err
 	return nil, "", false, nil
 }
 
-// TransformContextWithDeadline checks the signed URL and downloads the audio
+// TransformContext checks the signed URL and downloads the audio
 // object. It puts the object bytes in the multipart "file" part and copies the
 // other JSON fields as form fields. It returns handled=false for requests it
 // does not handle.
-func (p *Plugin) TransformContextWithDeadline(ctx context.Context, payload []byte, metadata map[string]string, requestURL string, requestDeadline int64) ([]byte, string, bool, error) {
+func (p *Plugin) TransformContext(ctx context.Context, payload []byte, metadata map[string]string, requestURL string) ([]byte, string, bool, error) {
 	if !p.owns(metadata) || !supportedAudioEndpoint(requestURL) {
 		return nil, "", false, nil
 	}
@@ -166,7 +192,7 @@ func (p *Plugin) TransformContextWithDeadline(ctx context.Context, payload []byt
 		return nil, "", false, invalidRequestErrorf("%q is not supported on the GCS download path", fileBase64Field)
 	}
 
-	parsedURL, err := p.parseSignedURL(signedURL, effectiveDeadline(ctx, requestDeadline))
+	parsedURL, err := p.parseSignedURL(signedURL, effectiveDeadline(ctx))
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -272,15 +298,15 @@ func downloadFailureError(ctx context.Context, err error) error {
 	return retryableDownloadError("audio download failed", safeDownloadCause(err))
 }
 
-func effectiveDeadline(ctx context.Context, requestDeadline int64) time.Time {
-	// The original request deadline can be later than this attempt's context deadline.
-	if requestDeadline > 0 {
-		return time.Unix(requestDeadline, 0)
-	}
+func effectiveDeadline(ctx context.Context) time.Time {
 	if ctxDeadline, ok := ctx.Deadline(); ok {
 		return ctxDeadline
 	}
 	return time.Now()
+}
+
+func isAbsoluteHTTPSURL(u *url.URL) bool {
+	return u != nil && u.Scheme == "https" && u.Host != ""
 }
 
 func (p *Plugin) validateAllowedHost(parsedURL *url.URL) error {
@@ -298,7 +324,7 @@ func (p *Plugin) parseSignedURL(signedURL string, deadline time.Time) (*url.URL,
 	if err != nil {
 		return nil, invalidRequestErrorf("gcs_uri is not a valid URL")
 	}
-	if !util.IsAbsoluteHTTPSURL(parsedURL) {
+	if !isAbsoluteHTTPSURL(parsedURL) {
 		return nil, invalidRequestErrorf("gcs_uri must use HTTPS")
 	}
 	if err := p.validateAllowedHost(parsedURL); err != nil {
@@ -367,7 +393,8 @@ func supportedAudioEndpoint(requestURL string) bool {
 	if err != nil {
 		return false
 	}
-	return parsedURL.Path == "/v1/audio/transcriptions" || parsedURL.Path == "/v1/audio/translations"
+	path := strings.TrimSuffix(parsedURL.Path, "/")
+	return strings.HasSuffix(path, "/v1/audio/transcriptions") || strings.HasSuffix(path, "/v1/audio/translations")
 }
 
 func parseAllowedHosts(raw json.RawMessage) ([]string, error) {
