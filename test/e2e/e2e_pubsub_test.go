@@ -2,11 +2,18 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/llm-d/llm-d-async/api"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+)
+
+const (
+	pubsubDeployment = "pubsub-llm-d-async"
+	pubsubInstance   = "pubsub"
+	pubsubWorkers    = 2
 )
 
 var _ = ginkgo.Describe("GCP PubSub Integration", func() {
@@ -101,3 +108,94 @@ var _ = ginkgo.Describe("GCP PubSub Integration", func() {
 		gomega.Expect(result.ID).To(gomega.Equal("pubsub-retry-msg"))
 	})
 })
+
+var _ = ginkgo.Describe("GCP PubSub multi-replica E2E", ginkgo.Ordered, func() {
+	var ctx context.Context
+
+	ginkgo.BeforeAll(func() {
+		ctx = context.Background()
+		scaleAsyncDeployment(pubsubDeployment, 3)
+	})
+
+	ginkgo.BeforeEach(func() {
+		ctx = context.Background()
+		setEnvoyFaultDelay(envoyAdminURL, 0)
+		setSimulatorLatency(0)
+		recreatePubSubSubscription(ctx, pubsubClient, pubsubProjectID, pubsubResultSub, pubsubResultTopic)
+		scaleAsyncDeployment(pubsubDeployment, 3)
+	})
+
+	ginkgo.AfterEach(func() {
+		setEnvoyFaultDelay(envoyAdminURL, 0)
+		setSimulatorLatency(0)
+	})
+
+	ginkgo.AfterAll(func() {
+		scaleAsyncDeployment(pubsubDeployment, 1)
+	})
+
+	ginkgo.It("completes a shared batch with three subscribers", func() {
+		const requests = 18
+		pods := asyncPodNames(pubsubInstance)
+		gomega.Expect(pods).To(gomega.HaveLen(3))
+		// Hold dispatched requests so the three subscribers share one live batch
+		// before terminal results are allowed through.
+		setEnvoyFaultDelay(envoyAdminURL, 100)
+
+		messages := make([]api.RequestMessage, 0, requests)
+		for i := range requests {
+			messages = append(messages, makeTrackedRequestMessage(fmt.Sprintf("pubsub-multi-%02d", i), 5*time.Minute))
+		}
+		enqueuePubSubMessages(ctx, pubsubClient, pubsubRequestTopic, messages...)
+
+		gomega.Consistently(func() *api.ResultMessage {
+			return popPubSubResult(ctx, pubsubClient, pubsubResultSub)
+		}, 3*time.Second, time.Second).Should(gomega.BeNil())
+
+		setEnvoyFaultDelay(envoyAdminURL, 0)
+		assertExactPubSubResults(ctx, "pubsub-multi-", requests, 90*time.Second)
+		assertSimulatorDispatchesExactlyOnce("pubsub-multi-", requests)
+	})
+
+	ginkgo.It("redelivers an unacked request when its subscriber terminates", func() {
+		scaleAsyncDeployment(pubsubDeployment, 1)
+		claimant := asyncPodNames(pubsubInstance)
+		gomega.Expect(claimant).To(gomega.HaveLen(1))
+		setEnvoyFaultDelay(envoyAdminURL, 100)
+
+		enqueuePubSubMessage(ctx, pubsubClient, pubsubRequestTopic,
+			makeTrackedRequestMessage("pubsub-takeover-00", 5*time.Minute))
+		gomega.Consistently(func() *api.ResultMessage {
+			return popPubSubResult(ctx, pubsubClient, pubsubResultSub)
+		}, 3*time.Second, time.Second).Should(gomega.BeNil())
+
+		// Add a live subscriber before forcibly removing the only possible owner.
+		scaleAsyncDeployment(pubsubDeployment, 2)
+		deleteAsyncPod(claimant[0])
+		setEnvoyFaultDelay(envoyAdminURL, 0)
+
+		assertExactPubSubResults(ctx, "pubsub-takeover-", 1, 90*time.Second)
+		assertSimulatorDispatchesExactlyOnce("pubsub-takeover-", 1)
+	})
+})
+
+func assertExactPubSubResults(ctx context.Context, prefix string, want int, timeout time.Duration) {
+	seen := make(map[string]int, want)
+	deadline := time.Now().Add(timeout)
+	for len(seen) < want && time.Now().Before(deadline) {
+		result := popPubSubResult(ctx, pubsubClient, pubsubResultSub)
+		if result == nil {
+			continue
+		}
+		gomega.Expect(result.ID).To(gomega.HavePrefix(prefix))
+		seen[result.ID]++
+		gomega.Expect(seen[result.ID]).To(gomega.Equal(1), "duplicate terminal result for %s", result.ID)
+	}
+	gomega.Expect(seen).To(gomega.HaveLen(want))
+
+	// Continue past the normal ack/redelivery interval so a duplicate cannot
+	// hide immediately behind the final expected result.
+	gomega.Consistently(func() *api.ResultMessage {
+		return popPubSubResult(ctx, pubsubClient, pubsubResultSub)
+	}, 12*time.Second, time.Second).Should(gomega.BeNil())
+}
