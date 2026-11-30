@@ -14,7 +14,11 @@ participating in validation and can tolerate the limitations below.
 | `sql` | Unvalidated/experimental | Partition rebalance, handoff, and concurrent startup are not covered yet. |
 | `redis-pubsub` | Unsupported | The transport is deprecated and is intentionally excluded from multi-replica validation. |
 | `prometheus-saturation` | Validation in progress | A representative metric-gate E2E verifies that three replicas leave the full batch pending and unclaimed, then complete it when saturation clears. |
-| Other shared and metric gates | Unvalidated | Do not infer support from the representative saturation test. |
+| `redis` budget | Validation in progress | Every replica observes the same budget key. The value is a normalized per-replica dispatch budget, not an absolute deployment-wide request limit. |
+| `redis-leased-rate` | Validation in progress | Three replicas share one Redis token bucket; the E2E checks a deployment-wide rate, bounded burst, and an explicit deployment-wide pause. |
+| `redis-quota` | Validation in progress | Three replicas share concurrency slots and rate-window admissions for the same attribute value. Scaling replicas does not multiply either limit. |
+| `local-max-concurrency` | Validation in progress | The E2E checks the intentionally local limit at two and three replicas; deployment capacity is `replicas × limit`. |
+| Other metric gates | Unvalidated | Do not infer an overshoot bound from the representative saturation test. |
 
 The chart intentionally keeps the Deployment at one replica while this matrix
 is incomplete. The E2E suite scales its dedicated test Deployment directly; it
@@ -30,9 +34,14 @@ The multi-replica E2E verifies the aggregate
 That multiplication does not make every gate global:
 
 - `local-max-concurrency` is per replica, so its effective deployment limit is
-  `N × max_concurrency`.
-- Redis-backed shared gates coordinate through Redis, but each gate's precise
-  aggregate semantics still need an explicit matrix result.
+  `N × max_concurrency`. Scaling a deployment changes that effective limit.
+- `redis-leased-rate` and `redis-quota` keep their counters in Redis. Replicas
+  using the same control/state or quota keys therefore share one absolute
+  rate, burst, concurrency, or rate-window limit. Scaling replicas does not
+  reset or multiply those limits.
+- The plain `redis` gate distributes a normalized budget read from one key.
+  Each replica applies that budget to its own dequeue capacity, so it must not
+  be interpreted as an absolute deployment-wide request limit.
 - Metric gates read the same signal independently. Cache timing can let several
   replicas act on one observation, and `endpoint-scrape` multiplies scrape load
   by the replica count. The representative saturation test proves coordinated

@@ -533,6 +533,7 @@ func applyManifests() {
 	if multiReplicaOnly {
 		releases = []struct{ name, values string }{
 			{"multi-replica", helmValuesDir + "/multi-replica.yaml"},
+			{"multi-replica-gates", helmValuesDir + "/multi-replica-gates.yaml"},
 			{"saturation", helmValuesDir + "/saturation.yaml"},
 		}
 	}
