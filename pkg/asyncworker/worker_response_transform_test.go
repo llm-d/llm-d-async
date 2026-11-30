@@ -190,3 +190,44 @@ func TestWorker_ResponseTransformErrorIsFatal(t *testing.T) {
 		t.Error("expected error status on response transform failure span")
 	}
 }
+
+// TestWorker_ResponseTransformErrorRedactsRawError verifies that a response
+// transform's ClientError raw cause is omitted from the result and span.
+func TestWorker_ResponseTransformErrorRedactsRawError(t *testing.T) {
+	exporter := setupTestTracer(t)
+	const secret = "https://store/b/k?X-Amz-Signature=deadbeef"
+	rt := &testResponseTransform{err: &asyncapi.ClientError{
+		ErrorCategory: asyncapi.ErrCategoryAuth,
+		Message:       "read s3://b/k: AccessDenied",
+		RawError:      errors.New(secret),
+	}}
+	res := runResponseTransformWorker(t, rt, http.StatusOK, `{"original":true}`)
+
+	if res.ErrorCode != asyncapi.ErrCodeInferenceError {
+		t.Errorf("error code = %q, want %q", res.ErrorCode, asyncapi.ErrCodeInferenceError)
+	}
+	if !strings.Contains(res.ErrorMessage, string(asyncapi.ErrCategoryAuth)) || !strings.Contains(res.ErrorMessage, "read s3://b/k: AccessDenied") {
+		t.Errorf("error message = %q, want the category and ClientError message", res.ErrorMessage)
+	}
+	if strings.Contains(res.ErrorMessage, secret) {
+		t.Errorf("error message = %q, leaks the raw cause", res.ErrorMessage)
+	}
+
+	s := findSpan(getSpansEventually(t, exporter, 1), "process-request")
+	if s == nil {
+		t.Fatal("expected 'process-request' span")
+	}
+	if strings.Contains(s.Status.Description, secret) {
+		t.Errorf("span status = %q, leaks the raw cause", s.Status.Description)
+	}
+	if len(s.Events) == 0 {
+		t.Fatal("expected a recorded error event on the span")
+	}
+	for _, ev := range s.Events {
+		for _, kv := range ev.Attributes {
+			if strings.Contains(kv.Value.String(), secret) {
+				t.Errorf("span event %q attribute %s = %q, leaks the raw cause", ev.Name, kv.Key, kv.Value.String())
+			}
+		}
+	}
+}

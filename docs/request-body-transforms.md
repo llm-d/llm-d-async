@@ -78,7 +78,7 @@ Response body-transform plugins rewrite a successful response body before it is 
 - **Ordering:** plugins run in order and the first one that handles the response wins. When no plugin handles it, the body is published byte-for-byte.
 - **Content type:** a plugin may return a content type along with the new body; it replaces the result's `content_type`. An empty value keeps the response's. The status code and forwarded headers are always published unchanged.
 - **Context:** each plugin receives the dispatch attempt's context, the same one request transforms get: it ends at the earlier of `--request-timeout` and the request's own deadline, so the inference call has already used part of that time, and it is cancelled on shutdown.
-- **Errors:** a transform error publishes an `INFERENCE_ERROR` result and is not retried, since the inference call already succeeded.
+- **Errors:** a transform error publishes an `INFERENCE_ERROR` result and is not retried, since the inference call already succeeded. As for request transforms, an `api.ClientError`'s `RawError` is left out of the result and the span.
 - **Names:** plugin names must be unique across `requestTransforms` and `responseTransforms`.
 
 ## `gcs_uri_multipart` plugin

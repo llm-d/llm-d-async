@@ -442,7 +442,8 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 							// call already succeeded, so retrying would repeat it.
 							body, contentType, handled, terr := transforms.ApplyResponse(reqCtx, resp.Body, msg.PublicRequest.ReqMetadata())
 							if terr != nil {
-								span.RecordError(terr)
+								summary := transformErrorSummary(terr)
+								span.RecordError(errors.New(summary))
 								span.SetStatus(codes.Error, "response transform failed")
 								span.SetAttributes(
 									attribute.String(uotel.AttrErrorCategory, string(asyncapi.ErrCategoryParse)),
@@ -450,7 +451,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 								)
 								metrics.RecordFailedReq(queueID, queueName, msg.WorkerPoolID)
 								select {
-								case resultChannel <- asyncapi.NewErrorResult(msg.PublicRequest, msg.InternalRouting, asyncapi.ErrCodeInferenceError, fmt.Sprintf("Failed to transform response body: %s", terr.Error())):
+								case resultChannel <- asyncapi.NewErrorResult(msg.PublicRequest, msg.InternalRouting, asyncapi.ErrCodeInferenceError, fmt.Sprintf("Failed to transform response body: %s", summary)):
 								case <-requestCtx.Done():
 								}
 								return
