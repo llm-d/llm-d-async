@@ -112,31 +112,31 @@ var (
 	}, queueLabels)
 	QueueDepth = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_queue_depth",
-		Help: "Number of requests received from the broker and buffered in-process awaiting an available worker.",
+		Help: "Number of requests received from the broker and buffered in this process awaiting an available worker. Sum across Async Processor pods for a deployment total.",
 	}, queueLabels)
 	GateWaitingRequests = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_gate_waiting_requests",
-		Help: "Number of requests currently held by workers waiting for the pool dispatch gate to admit them (blocked in gate-wait).",
+		Help: "Number of requests in this process currently held by workers waiting for the pool dispatch gate to admit them (blocked in gate-wait). Sum across Async Processor pods for a deployment total.",
 	}, queueLabels)
 	InflightRequests = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_inflight_requests",
-		Help: "Number of requests currently being processed by workers (dispatched to inference, awaiting a response).",
+		Help: "Number of requests in this process currently being processed by workers (dispatched to inference, awaiting a response). Sum across Async Processor pods for a deployment total.",
 	}, queueLabels)
 	BrokerBacklog = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_broker_backlog",
-		Help: "Number of undelivered/pending messages held by the broker queue.",
+		Help: "Number of undelivered/pending messages held by the broker queue. Every replica reports the same shared queue observation; use max by queue to deduplicate replicas, not sum.",
 	}, queueLabels)
 	BrokerBacklogSourceAvailable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_broker_backlog_source_available",
-		Help: "1 when the most recent broker-backlog read for the queue succeeded; 0 when the source was unavailable or returned an error.",
+		Help: "1 when this replica's most recent broker-backlog read for the queue succeeded; 0 when the source was unavailable or returned an error.",
 	}, queueLabels)
 	DispatchBudget = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_dispatch_budget",
-		Help: "Current dispatch budget [0.0-1.0] returned by the queue's gate; the fraction of system capacity available for new requests (0.0 = gate fully closed).",
+		Help: "Current per-replica dispatch budget [0.0-1.0] returned by the queue's gate; do not sum across pods. The fraction of this process's capacity available for new requests (0.0 = gate fully closed).",
 	}, queueLabels)
 	PoolWorkerLimit = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_pool_worker_limit",
-		Help: "Configured number of concurrent workers (the concurrency limit) for a pool. Compare against async_inflight_requests for worker utilization.",
+		Help: "Configured number of concurrent workers in this process for a pool. Sum across Async Processor pods for deployment capacity and compare with summed async_inflight_requests.",
 	}, []string{LabelPoolName})
 	QueueConfigReloads = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_queue_config_reloads_total",
