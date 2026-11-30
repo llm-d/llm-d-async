@@ -19,6 +19,9 @@ participating in validation and can tolerate the limitations below.
 | `redis-quota` | Validation in progress | Three replicas share concurrency slots and rate-window admissions for the same attribute value. Scaling replicas does not multiply either limit. |
 | `local-max-concurrency` | Validation in progress | The E2E checks the intentionally local limit at two and three replicas; deployment capacity is `replicas × limit`. |
 | Other metric gates | Unvalidated | Do not infer an overshoot bound from the representative saturation test. |
+| Metric-gate cache behavior | Validation in progress | A 1/2/3-replica matrix at two cache TTLs closes one shared signal after priming independent caches and counts admissions made from stale open readings until expiry. A separate endpoint-scrape test quantifies replica-multiplied source load and the cache bound. |
+| Cross-replica merge fairness | Validation in progress | Balanced workloads verify early progress with three independent random-robin policies and strong early reserved-tier progress with three independent tier-priority policies. Neither is a global ordering guarantee. |
+| Other shared gates | Unvalidated | Do not infer support from the representative saturation and cache tests. |
 
 The chart intentionally keeps the Deployment at one replica while this matrix
 is incomplete. The E2E suite scales its dedicated test Deployment directly; it
@@ -44,8 +47,11 @@ That multiplication does not make every gate global:
   be interpreted as an absolute deployment-wide request limit.
 - Metric gates read the same signal independently. Cache timing can let several
   replicas act on one observation, and `endpoint-scrape` multiplies scrape load
-  by the replica count. The representative saturation test proves coordinated
-  stop/resume behavior, not a bound on overshoot for every metric gate.
+  by the replica count. The cache test demonstrates that an uncached gate stops
+  after the source closes while replicas with a cached open reading continue
+  admitting work until their individual cache entries expire. Overshoot grows
+  with replica count, downstream throughput, and cache TTL; it is not bounded
+  by the configured worker count alone.
 - Gate-wait state and merge-policy state live in each process. Fairness is
   therefore per replica unless a shared mechanism explicitly provides a global
   guarantee.
@@ -62,6 +68,17 @@ Consequently, earlier-deadline work is selected first from the broker, but
 strict result ordering is not guaranteed across replicas. Requests with equal
 deadlines may complete in any order. Applications that require ordered output
 must reorder results using application-level sequence data.
+
+Random-robin selection is also local to each processor. Under a continuously
+backlogged, balanced two-queue workload, the multi-replica E2E requires both
+queues to make progress in the early half of completions. It intentionally does
+not assert an exact global ratio or ordering: independent replicas, request
+latency, and scheduler timing can change the combined completion order.
+
+The same limitation applies to `tier-priority`: each processor prioritizes its
+own buffered lanes. The E2E therefore checks aggregate early progress for
+reserved traffic and exact completion, not a strict deployment-wide ordering
+between reserved and overflow traffic.
 
 ## Failure and scaling behavior under test
 
