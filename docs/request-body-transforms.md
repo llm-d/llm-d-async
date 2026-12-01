@@ -74,7 +74,7 @@ Response body-transform plugins rewrite a successful response body before it is 
 }
 ```
 
-- **Activation:** only 2xx responses are passed to the chain; 3xx and error responses are published unchanged. Each plugin receives the response body and the message's `metadata`.
+- **Activation:** only 2xx responses are passed to the chain; 3xx and error responses are published unchanged. Each plugin's `TransformResponse` method receives a `transform.ResponseInput` with the response body, content type, status code, request URL, and message metadata. One plugin type may implement both `RequestTransform` and `ResponseTransform` (for example, a model override).
 - **Ordering:** plugins run in order and the first one that handles the response wins. When no plugin handles it, the body is published byte-for-byte.
 - **Content type:** a plugin may return a content type along with the new body; it replaces the result's `content_type`. An empty value keeps the response's. The status code and forwarded headers are always published unchanged.
 - **Context:** each plugin receives the dispatch attempt's context, the same one request transforms get: it ends at the earlier of `--request-timeout` and the request's own deadline, so the inference call has already used part of that time, and it is cancelled on shutdown.

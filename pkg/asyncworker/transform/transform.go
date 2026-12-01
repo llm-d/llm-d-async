@@ -70,6 +70,16 @@ type ContextTransform interface {
 	TransformContext(ctx context.Context, payload []byte, metadata map[string]string, requestURL string) (body []byte, contentType string, handled bool, err error)
 }
 
+// ResponseInput is what a ResponseTransform sees of a response. It is a struct
+// so fields can be added without changing the interface.
+type ResponseInput struct {
+	Body        []byte            // response body
+	ContentType string            // response Content-Type
+	StatusCode  int               // always 2xx
+	RequestURL  string            // full URL the request was sent to
+	Metadata    map[string]string // the message's metadata
+}
+
 // ResponseTransform is a post-dispatch body-transform plugin. The worker invokes
 // the configured chain on a 2xx response body before the result is published. A
 // plugin that does not recognize a response returns handled=false, preserving
@@ -77,17 +87,19 @@ type ContextTransform interface {
 type ResponseTransform interface {
 	plugins.Plugin
 
-	// Transform optionally rewrites the response body. When it recognizes the
-	// response it returns the new body and handled=true; a non-empty
-	// contentType replaces the result's content type, and an empty one keeps
-	// the response's. Otherwise it returns handled=false and the original body
-	// is published unchanged. ctx is the dispatch attempt's context: it ends at
-	// the earlier of request-timeout and the request's own deadline, so the
-	// inference call has already used part of that time, and it is cancelled on
-	// shutdown. A plugin error is fatal: the worker publishes an error result and
-	// does not retry, since the inference call already succeeded. If ctx ends
-	// mid-transform, the worker handles it like request transforms: shutdown
-	// re-enqueues the request, the request deadline publishes DEADLINE_EXCEEDED,
-	// and request-timeout retries the request.
-	Transform(ctx context.Context, responseBody []byte, metadata map[string]string) (body []byte, contentType string, handled bool, err error)
+	// TransformResponse optionally rewrites the response body. When it
+	// recognizes the response it returns the new body and handled=true; a
+	// non-empty contentType replaces the result's content type, and an empty one
+	// keeps the response's. Otherwise it returns handled=false and the original
+	// body is published unchanged. It is named differently from
+	// RequestTransform.Transform so one type can implement both interfaces.
+	// ctx is the dispatch attempt's context: it ends at the earlier of
+	// request-timeout and the request's own deadline, so the inference call has
+	// already used part of that time, and it is cancelled on shutdown. A plugin
+	// error is fatal: the worker publishes an error result and does not retry,
+	// since the inference call already succeeded. If ctx ends mid-transform, the
+	// worker handles it like request transforms: shutdown re-enqueues the
+	// request, the request deadline publishes DEADLINE_EXCEEDED, and
+	// request-timeout retries the request.
+	TransformResponse(ctx context.Context, in ResponseInput) (body []byte, contentType string, handled bool, err error)
 }

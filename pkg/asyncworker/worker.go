@@ -441,7 +441,13 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 							// A response plugin error is fatal: the inference call
 							// already succeeded. A done context is handled like the
 							// send and request-transform paths.
-							body, contentType, handled, terr := transforms.ApplyResponse(reqCtx, resp.Body, msg.PublicRequest.ReqMetadata())
+							body, contentType, handled, terr := transforms.ApplyResponse(reqCtx, transform.ResponseInput{
+								Body:        resp.Body,
+								ContentType: resp.ContentType,
+								StatusCode:  resp.StatusCode,
+								RequestURL:  msg.RequestURL,
+								Metadata:    msg.PublicRequest.ReqMetadata(),
+							})
 							if terr != nil {
 								if requestCtx.Err() != nil {
 									retryChannel <- pipeline.RetryMessage{EmbelishedRequestMessage: msg}

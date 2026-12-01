@@ -95,12 +95,12 @@ func (c *Chain) ApplyContext(ctx context.Context, payload []byte, metadata map[s
 // first-handled-wins, short-circuit semantics as Apply. If no transform handles
 // the response, handled is false and the caller should publish the original body
 // unchanged. A nil/empty chain returns handled=false.
-func (c *Chain) ApplyResponse(ctx context.Context, responseBody []byte, metadata map[string]string) (body []byte, contentType string, handled bool, err error) {
+func (c *Chain) ApplyResponse(ctx context.Context, in ResponseInput) (body []byte, contentType string, handled bool, err error) {
 	if c == nil {
 		return nil, "", false, nil
 	}
 	for _, t := range c.responseTransforms {
-		body, contentType, handled, err = t.Transform(ctx, responseBody, metadata)
+		body, contentType, handled, err = t.TransformResponse(ctx, in)
 		if err != nil {
 			return nil, "", false, fmt.Errorf("response transform %s: %w", t.TypedName(), err)
 		}

@@ -21,15 +21,19 @@ type fakeResponseTransform struct {
 	contentType  string
 	err          error
 	transformLog *[]string
+	gotInput     *ResponseInput
 }
 
 func (f *fakeResponseTransform) TypedName() plugins.TypedName {
 	return plugins.TypedName{Type: "fake-response", Name: f.name}
 }
 
-func (f *fakeResponseTransform) Transform(_ context.Context, _ []byte, _ map[string]string) ([]byte, string, bool, error) {
+func (f *fakeResponseTransform) TransformResponse(_ context.Context, in ResponseInput) ([]byte, string, bool, error) {
 	if f.transformLog != nil {
 		*f.transformLog = append(*f.transformLog, f.name)
+	}
+	if f.gotInput != nil {
+		*f.gotInput = in
 	}
 	if f.err != nil {
 		return nil, "", false, f.err
@@ -45,7 +49,7 @@ func TestChain_ApplyResponse_NilIsNoOp(t *testing.T) {
 	if c.ResponseLen() != 0 {
 		t.Errorf("nil chain ResponseLen = %d, want 0", c.ResponseLen())
 	}
-	body, contentType, handled, err := c.ApplyResponse(context.Background(), []byte(`{}`), nil)
+	body, contentType, handled, err := c.ApplyResponse(context.Background(), ResponseInput{Body: []byte(`{}`)})
 	if handled || err != nil || body != nil || contentType != "" {
 		t.Errorf("nil chain ApplyResponse = (%q,%q,%v,%v), want nil/\"\"/false/nil", body, contentType, handled, err)
 	}
@@ -58,7 +62,7 @@ func TestChain_ApplyResponse_FirstHandledWinsAndShortCircuits(t *testing.T) {
 		&fakeResponseTransform{name: "win", handled: true, body: []byte("WIN"), contentType: "text/plain", transformLog: &log},
 		&fakeResponseTransform{name: "never", handled: true, body: []byte("NEVER"), transformLog: &log},
 	)
-	body, contentType, handled, err := c.ApplyResponse(context.Background(), []byte(`{}`), nil)
+	body, contentType, handled, err := c.ApplyResponse(context.Background(), ResponseInput{Body: []byte(`{}`)})
 	if err != nil || !handled {
 		t.Fatalf("ApplyResponse = handled %v err %v, want handled true err nil", handled, err)
 	}
@@ -74,9 +78,41 @@ func TestChain_ApplyResponse_FirstHandledWinsAndShortCircuits(t *testing.T) {
 	}
 }
 
+func TestChain_ApplyResponse_PassesResponseInput(t *testing.T) {
+	want := ResponseInput{
+		Body:        []byte(`{"original":true}`),
+		ContentType: "application/json",
+		StatusCode:  201,
+		RequestURL:  "https://inference.example/v1/completions",
+		Metadata:    map[string]string{"provider": "acme"},
+	}
+	var got ResponseInput
+	c := NewChain(nil, &fakeResponseTransform{handled: true, body: []byte("rewritten"), gotInput: &got})
+
+	_, _, handled, err := c.ApplyResponse(context.Background(), want)
+	if err != nil || !handled {
+		t.Fatalf("ApplyResponse = handled %v err %v, want handled true err nil", handled, err)
+	}
+	if string(got.Body) != string(want.Body) {
+		t.Errorf("plugin saw body %q, want %q", got.Body, want.Body)
+	}
+	if got.ContentType != want.ContentType {
+		t.Errorf("plugin saw content type %q, want %q", got.ContentType, want.ContentType)
+	}
+	if got.StatusCode != want.StatusCode {
+		t.Errorf("plugin saw status code %d, want %d", got.StatusCode, want.StatusCode)
+	}
+	if got.RequestURL != want.RequestURL {
+		t.Errorf("plugin saw request URL %q, want %q", got.RequestURL, want.RequestURL)
+	}
+	if got.Metadata["provider"] != want.Metadata["provider"] {
+		t.Errorf("plugin saw metadata %v, want %v", got.Metadata, want.Metadata)
+	}
+}
+
 func TestChain_ApplyResponse_NoneHandled(t *testing.T) {
 	c := NewChain(nil, &fakeResponseTransform{name: "a"}, &fakeResponseTransform{name: "b"})
-	_, _, handled, err := c.ApplyResponse(context.Background(), []byte(`{}`), nil)
+	_, _, handled, err := c.ApplyResponse(context.Background(), ResponseInput{Body: []byte(`{}`)})
 	if handled || err != nil {
 		t.Errorf("ApplyResponse = handled %v err %v, want false/nil", handled, err)
 	}
@@ -89,7 +125,7 @@ func TestChain_ApplyResponse_ErrorShortCircuits(t *testing.T) {
 		&fakeResponseTransform{name: "a", err: wantErr, transformLog: &log},
 		&fakeResponseTransform{name: "b", handled: true, transformLog: &log},
 	)
-	_, _, handled, err := c.ApplyResponse(context.Background(), []byte(`{}`), nil)
+	_, _, handled, err := c.ApplyResponse(context.Background(), ResponseInput{Body: []byte(`{}`)})
 	if handled {
 		t.Error("handled should be false on error")
 	}
@@ -111,6 +147,58 @@ func registerFakeResponse(t *testing.T, typ string) {
 		t.Fatalf("Register returned error: %v", err)
 	}
 	t.Cleanup(func() { plugins.Unregister(typ) })
+}
+
+var (
+	_ RequestTransform  = (*fakeBothTransform)(nil)
+	_ ResponseTransform = (*fakeBothTransform)(nil)
+)
+
+type fakeBothTransform struct {
+	typedName plugins.TypedName
+}
+
+func (f *fakeBothTransform) TypedName() plugins.TypedName {
+	return f.typedName
+}
+
+func (*fakeBothTransform) Validate([]byte, map[string]string, int64) error {
+	return nil
+}
+
+func (*fakeBothTransform) Transform([]byte, map[string]string) ([]byte, string, bool, error) {
+	return []byte("request"), "application/json", true, nil
+}
+
+func (*fakeBothTransform) TransformResponse(context.Context, ResponseInput) ([]byte, string, bool, error) {
+	return []byte("response"), "application/json", true, nil
+}
+
+func TestBuildChainFromConfig_SameTypeBothDirections(t *testing.T) {
+	const typ = "transform_test.both-directions"
+	if err := plugins.Register(typ, func(name string, _ json.RawMessage, _ plugins.Handle) (plugins.Plugin, error) {
+		return &fakeBothTransform{typedName: plugins.TypedName{Type: typ, Name: name}}, nil
+	}); err != nil {
+		t.Fatalf("Register returned error: %v", err)
+	}
+	t.Cleanup(func() { plugins.Unregister(typ) })
+
+	chain, err := BuildChainFromConfig(Config{
+		RequestTransforms:  []PluginSpec{{Name: "request", Type: typ}},
+		ResponseTransforms: []PluginSpec{{Name: "response", Type: typ}},
+	}, plugins.NewHandle(context.Background()))
+	if err != nil {
+		t.Fatalf("BuildChainFromConfig: %v", err)
+	}
+
+	requestBody, _, requestHandled, err := chain.ApplyContext(context.Background(), []byte(`{}`), nil, "https://inference.example/v1/completions")
+	if err != nil || !requestHandled || string(requestBody) != "request" {
+		t.Errorf("ApplyContext = (%q,%v,%v), want request/handled/nil", requestBody, requestHandled, err)
+	}
+	responseBody, _, responseHandled, err := chain.ApplyResponse(context.Background(), ResponseInput{Body: []byte(`{}`)})
+	if err != nil || !responseHandled || string(responseBody) != "response" {
+		t.Errorf("ApplyResponse = (%q,%v,%v), want response/handled/nil", responseBody, responseHandled, err)
+	}
 }
 
 func TestLoadConfigAndBuildChain_BothDirections(t *testing.T) {

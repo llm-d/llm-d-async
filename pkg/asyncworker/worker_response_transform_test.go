@@ -31,8 +31,7 @@ type testResponseTransform struct {
 	waitForCtx  bool
 
 	calls       int
-	gotBody     string
-	gotMetadata map[string]string
+	gotInput    transform.ResponseInput
 	gotDeadline bool
 }
 
@@ -40,10 +39,9 @@ func (t *testResponseTransform) TypedName() plugins.TypedName {
 	return plugins.TypedName{Type: "test-response", Name: "test-response"}
 }
 
-func (t *testResponseTransform) Transform(ctx context.Context, responseBody []byte, metadata map[string]string) ([]byte, string, bool, error) {
+func (t *testResponseTransform) TransformResponse(ctx context.Context, in transform.ResponseInput) ([]byte, string, bool, error) {
 	t.calls++
-	t.gotBody = string(responseBody)
-	t.gotMetadata = metadata
+	t.gotInput = in
 	_, t.gotDeadline = ctx.Deadline()
 	if t.started != nil {
 		close(t.started)
@@ -119,11 +117,32 @@ func TestWorker_ResponseTransformRewritesResult(t *testing.T) {
 	if !rt.gotDeadline {
 		t.Error("transform ctx has no deadline, want the dispatch attempt's deadline")
 	}
-	if rt.gotBody != `{"original":true}` {
-		t.Errorf("transform saw body %q, want the backend body", rt.gotBody)
+	if string(rt.gotInput.Body) != `{"original":true}` {
+		t.Errorf("transform saw body %q, want the backend body", rt.gotInput.Body)
 	}
-	if rt.gotMetadata["provider"] != "p" {
-		t.Errorf("transform saw metadata %v, want provider=p", rt.gotMetadata)
+	if rt.gotInput.Metadata["provider"] != "p" {
+		t.Errorf("transform saw metadata %v, want provider=p", rt.gotInput.Metadata)
+	}
+}
+
+func TestWorker_ResponseTransformReceivesInput(t *testing.T) {
+	rt := &testResponseTransform{}
+	runResponseTransformWorker(t, rt, http.StatusCreated, `{"original":true}`)
+
+	if string(rt.gotInput.Body) != `{"original":true}` {
+		t.Errorf("transform saw body %q, want the backend body", rt.gotInput.Body)
+	}
+	if rt.gotInput.ContentType != "application/json" {
+		t.Errorf("transform saw content type %q, want application/json", rt.gotInput.ContentType)
+	}
+	if rt.gotInput.StatusCode != http.StatusCreated {
+		t.Errorf("transform saw status code %d, want %d", rt.gotInput.StatusCode, http.StatusCreated)
+	}
+	if !strings.Contains(rt.gotInput.RequestURL, "/v1/completions") {
+		t.Errorf("transform saw request URL %q, want it to contain the backend path", rt.gotInput.RequestURL)
+	}
+	if rt.gotInput.Metadata["provider"] != "p" {
+		t.Errorf("transform saw metadata %v, want provider=p", rt.gotInput.Metadata)
 	}
 }
 
