@@ -15,9 +15,14 @@ type Chain struct {
 	responseTransforms []ResponseTransform
 }
 
-// NewChain returns a Chain over the given request and response transforms, each
-// in priority order.
-func NewChain(transforms []RequestTransform, responseTransforms ...ResponseTransform) *Chain {
+// NewChain returns a Chain over the given request transforms, in priority order.
+func NewChain(transforms []RequestTransform) *Chain {
+	return &Chain{transforms: transforms}
+}
+
+// NewChainWithResponses returns a Chain over the given request and response
+// transforms, each in priority order.
+func NewChainWithResponses(transforms []RequestTransform, responseTransforms []ResponseTransform) *Chain {
 	return &Chain{transforms: transforms, responseTransforms: responseTransforms}
 }
 

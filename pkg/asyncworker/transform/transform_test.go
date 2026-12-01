@@ -13,6 +13,7 @@ import (
 )
 
 var _ RequestTransform = (*fakeTransform)(nil)
+var _ func([]RequestTransform) *Chain = NewChain
 
 // fakeTransform is a configurable RequestTransform for tests.
 type fakeTransform struct {

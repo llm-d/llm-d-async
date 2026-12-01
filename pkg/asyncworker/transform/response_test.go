@@ -57,11 +57,11 @@ func TestChain_ApplyResponse_NilIsNoOp(t *testing.T) {
 
 func TestChain_ApplyResponse_FirstHandledWinsAndShortCircuits(t *testing.T) {
 	var log []string
-	c := NewChain(nil,
+	c := NewChainWithResponses(nil, []ResponseTransform{
 		&fakeResponseTransform{name: "skip", transformLog: &log},
 		&fakeResponseTransform{name: "win", handled: true, body: []byte("WIN"), contentType: "text/plain", transformLog: &log},
 		&fakeResponseTransform{name: "never", handled: true, body: []byte("NEVER"), transformLog: &log},
-	)
+	})
 	body, contentType, handled, err := c.ApplyResponse(context.Background(), ResponseInput{Body: []byte(`{}`)})
 	if err != nil || !handled {
 		t.Fatalf("ApplyResponse = handled %v err %v, want handled true err nil", handled, err)
@@ -87,7 +87,9 @@ func TestChain_ApplyResponse_PassesResponseInput(t *testing.T) {
 		Metadata:    map[string]string{"provider": "acme"},
 	}
 	var got ResponseInput
-	c := NewChain(nil, &fakeResponseTransform{handled: true, body: []byte("rewritten"), gotInput: &got})
+	c := NewChainWithResponses(nil, []ResponseTransform{
+		&fakeResponseTransform{handled: true, body: []byte("rewritten"), gotInput: &got},
+	})
 
 	_, _, handled, err := c.ApplyResponse(context.Background(), want)
 	if err != nil || !handled {
@@ -111,7 +113,10 @@ func TestChain_ApplyResponse_PassesResponseInput(t *testing.T) {
 }
 
 func TestChain_ApplyResponse_NoneHandled(t *testing.T) {
-	c := NewChain(nil, &fakeResponseTransform{name: "a"}, &fakeResponseTransform{name: "b"})
+	c := NewChainWithResponses(nil, []ResponseTransform{
+		&fakeResponseTransform{name: "a"},
+		&fakeResponseTransform{name: "b"},
+	})
 	_, _, handled, err := c.ApplyResponse(context.Background(), ResponseInput{Body: []byte(`{}`)})
 	if handled || err != nil {
 		t.Errorf("ApplyResponse = handled %v err %v, want false/nil", handled, err)
@@ -121,10 +126,10 @@ func TestChain_ApplyResponse_NoneHandled(t *testing.T) {
 func TestChain_ApplyResponse_ErrorShortCircuits(t *testing.T) {
 	wantErr := errors.New("response transform failed")
 	var log []string
-	c := NewChain(nil,
+	c := NewChainWithResponses(nil, []ResponseTransform{
 		&fakeResponseTransform{name: "a", err: wantErr, transformLog: &log},
 		&fakeResponseTransform{name: "b", handled: true, transformLog: &log},
-	)
+	})
 	_, _, handled, err := c.ApplyResponse(context.Background(), ResponseInput{Body: []byte(`{}`)})
 	if handled {
 		t.Error("handled should be false on error")

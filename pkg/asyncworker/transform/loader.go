@@ -92,7 +92,7 @@ func BuildChainFromConfig(cfg Config, handle plugins.Handle) (*Chain, error) {
 		return nil, err
 	}
 
-	return NewChain(requests, responses...), nil
+	return NewChainWithResponses(requests, responses), nil
 }
 
 // buildPlugins instantiates specs in order and registers each plugin on handle.

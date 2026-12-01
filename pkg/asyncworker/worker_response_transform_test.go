@@ -74,7 +74,7 @@ func runResponseTransformWorker(t *testing.T, rt *testResponseTransform, statusC
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	go Worker(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, transform.NewChain(nil, rt))
+	go Worker(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, transform.NewChainWithResponses(nil, []transform.ResponseTransform{rt}))
 
 	requestChannel <- newEmb(asyncapi.RequestMessage{
 		ID:       "resp-1",
@@ -239,7 +239,9 @@ func TestWorker_ResponseTransformTimesOut(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("OK")), Header: make(http.Header)}, nil
 			}))
 			started := make(chan struct{})
-			chain := transform.NewChain(nil, &testResponseTransform{waitForCtx: true, started: started})
+			chain := transform.NewChainWithResponses(nil, []transform.ResponseTransform{
+				&testResponseTransform{waitForCtx: true, started: started},
+			})
 			requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
 			retryChannel := make(chan pipeline.RetryMessage, 1)
 			resultChannel := make(chan asyncapi.ResultMessage, 1)
@@ -294,7 +296,9 @@ func TestWorker_ResponseTransformInterruptedByShutdownReenqueues(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("OK")), Header: make(http.Header)}, nil
 	}))
 	started := make(chan struct{})
-	chain := transform.NewChain(nil, &testResponseTransform{waitForCtx: true, started: started})
+	chain := transform.NewChainWithResponses(nil, []transform.ResponseTransform{
+		&testResponseTransform{waitForCtx: true, started: started},
+	})
 	requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
 	retryChannel := make(chan pipeline.RetryMessage, 1)
 	resultChannel := make(chan asyncapi.ResultMessage, 1)
