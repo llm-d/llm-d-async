@@ -53,6 +53,8 @@ func LoadConfig(path string) (Config, error) {
 //
 // An empty spec list returns an empty (no-op) Chain. Use BuildChainFromConfig
 // to also build response transforms.
+//
+// Deprecated: use BuildChainFromConfig, which also builds response transforms.
 func BuildChain(specs []PluginSpec, handle plugins.Handle) (*Chain, error) {
 	return BuildChainFromConfig(Config{RequestTransforms: specs}, handle)
 }
