@@ -320,9 +320,9 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 					// Apply the request body-transform chain. If a transform handles
 					// the message we send its body and Content-Type; otherwise the
 					// default JSON payload is sent unchanged. Transforms run under
-					// reqCtx, so their I/O ends at the attempt deadline. When transforms
-					// are configured, the context is also cancelled if the producer
-					// cancels the request. A transform error carrying a retryable
+					// reqCtx, so their I/O ends at the attempt deadline. If a cancellation
+					// checker is available, the worker also cancels the transform context
+					// when the producer cancels the request. A transform error carrying a
 					// InferenceError category is retried like a retryable send
 					// failure; any other error is fatal.
 					sendPayload := payloadBytes
