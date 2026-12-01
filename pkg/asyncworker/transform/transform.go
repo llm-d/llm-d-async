@@ -84,7 +84,10 @@ type ResponseTransform interface {
 	// is published unchanged. ctx is the dispatch attempt's context: it ends at
 	// the earlier of request-timeout and the request's own deadline, so the
 	// inference call has already used part of that time, and it is cancelled on
-	// shutdown. An error is fatal: the worker publishes an error result and does
-	// not retry, since the inference call already succeeded.
+	// shutdown. A plugin error is fatal: the worker publishes an error result and
+	// does not retry, since the inference call already succeeded. If ctx ends
+	// mid-transform, the worker handles it like request transforms: shutdown
+	// re-enqueues the request, the request deadline publishes DEADLINE_EXCEEDED,
+	// and request-timeout retries the request.
 	Transform(ctx context.Context, responseBody []byte, metadata map[string]string) (body []byte, contentType string, handled bool, err error)
 }

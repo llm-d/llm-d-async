@@ -438,16 +438,49 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 							if input, output, ok := ParseUsage(resp.Body, msg.RequestURL); ok {
 								metrics.RecordTokens(input, output, queueID, queueName, msg.WorkerPoolID)
 							}
-							// A response transform error is fatal: the inference
-							// call already succeeded, so retrying would repeat it.
+							// A response plugin error is fatal: the inference call
+							// already succeeded. A done context is handled like the
+							// send and request-transform paths.
 							body, contentType, handled, terr := transforms.ApplyResponse(reqCtx, resp.Body, msg.PublicRequest.ReqMetadata())
 							if terr != nil {
+								if requestCtx.Err() != nil {
+									retryChannel <- pipeline.RetryMessage{EmbelishedRequestMessage: msg}
+									return
+								}
+								if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+									// As for request transforms, terr is not recorded: once
+									// ctx is done, a plugin may return a raw SDK error.
+									if requestDeadlineReached(msg.PublicRequest, time.Now()) {
+										span.RecordError(errors.New("response transform did not finish before the request deadline"))
+										span.SetStatus(codes.Error, "response transform hit the request deadline")
+										metrics.RecordExceededDeadlineReq(queueID, queueName, msg.WorkerPoolID)
+										select {
+										case resultChannel <- asyncapi.NewDeadlineExceededResult(msg.PublicRequest, msg.InternalRouting):
+										case <-requestCtx.Done():
+										}
+										return
+									}
+									span.RecordError(errors.New("response transform did not finish before request-timeout"))
+									span.SetStatus(codes.Error, "response transform hit request-timeout; retrying")
+									span.SetAttributes(
+										attribute.String(uotel.AttrErrorCategory, string(asyncapi.ErrCategoryServer)),
+										attribute.String(uotel.LegacyAttrErrorCategory, string(asyncapi.ErrCategoryServer)),
+									)
+									logger.V(logutil.DEBUG).Info("Retrying request after the response transform hit request-timeout", "id", msg.PublicRequest.ReqID())
+									retryMessage(requestCtx, msg, retryChannel, resultChannel, 0, asyncapi.InferenceResponse{})
+									return
+								}
 								summary := transformErrorSummary(terr)
+								category := asyncapi.ErrCategoryParse
+								var inferenceErr asyncapi.InferenceError
+								if errors.As(terr, &inferenceErr) {
+									category = inferenceErr.Category()
+								}
 								span.RecordError(errors.New(summary))
 								span.SetStatus(codes.Error, "response transform failed")
 								span.SetAttributes(
-									attribute.String(uotel.AttrErrorCategory, string(asyncapi.ErrCategoryParse)),
-									attribute.String(uotel.LegacyAttrErrorCategory, string(asyncapi.ErrCategoryParse)),
+									attribute.String(uotel.AttrErrorCategory, string(category)),
+									attribute.String(uotel.LegacyAttrErrorCategory, string(category)),
 								)
 								metrics.RecordFailedReq(queueID, queueName, msg.WorkerPoolID)
 								select {

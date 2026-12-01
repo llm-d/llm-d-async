@@ -3,6 +3,7 @@ package asyncworker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -26,6 +27,8 @@ type testResponseTransform struct {
 	handled     bool
 	body        []byte
 	contentType string
+	started     chan struct{}
+	waitForCtx  bool
 
 	calls       int
 	gotBody     string
@@ -42,6 +45,13 @@ func (t *testResponseTransform) Transform(ctx context.Context, responseBody []by
 	t.gotBody = string(responseBody)
 	t.gotMetadata = metadata
 	_, t.gotDeadline = ctx.Deadline()
+	if t.started != nil {
+		close(t.started)
+	}
+	if t.waitForCtx {
+		<-ctx.Done()
+		return nil, "", false, fmt.Errorf("fetch: %w", ctx.Err())
+	}
 	if t.err != nil {
 		return nil, "", false, t.err
 	}
@@ -191,6 +201,113 @@ func TestWorker_ResponseTransformErrorIsFatal(t *testing.T) {
 	}
 }
 
+// TestWorker_ResponseTransformTimesOut covers the request deadline and
+// request-timeout while a response transform is running.
+func TestWorker_ResponseTransformTimesOut(t *testing.T) {
+	tests := []struct {
+		name           string
+		requestTimeout time.Duration
+		deadline       time.Duration
+		wantRetry      bool
+	}{
+		{name: "request deadline reached", requestTimeout: 10 * time.Second, deadline: time.Second},
+		{name: "attempt timeout with time left", requestTimeout: 200 * time.Millisecond, deadline: 100 * time.Second, wantRetry: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			exporter := setupTestTracer(t)
+			inferenceClient := NewHTTPInferenceClient(NewTestClient(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("OK")), Header: make(http.Header)}, nil
+			}))
+			started := make(chan struct{})
+			chain := transform.NewChain(nil, &testResponseTransform{waitForCtx: true, started: started})
+			requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+			retryChannel := make(chan pipeline.RetryMessage, 1)
+			resultChannel := make(chan asyncapi.ResultMessage, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go Worker(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, tc.requestTimeout, chain)
+
+			requestChannel <- newEmb(asyncapi.RequestMessage{
+				ID: "slow-response-transform", Created: time.Now().Unix(), Deadline: time.Now().Add(tc.deadline).Unix(),
+				Payload: testPayload(map[string]any{"model": "m"}),
+			}, "http://localhost/v1/completions", nil)
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("response transform never started")
+			}
+
+			select {
+			case result := <-resultChannel:
+				if tc.wantRetry {
+					t.Fatalf("got result %q, want a retry while the request still had time", result.ErrorCode)
+				}
+				if result.ErrorCode != asyncapi.ErrCodeDeadlineExceeded {
+					t.Errorf("error code = %q, want %q", result.ErrorCode, asyncapi.ErrCodeDeadlineExceeded)
+				}
+			case retry := <-retryChannel:
+				if !tc.wantRetry {
+					t.Fatal("a response transform cut off by the request deadline must not be retried")
+				}
+				if retry.RetryCount != 1 {
+					t.Errorf("retry count = %d, want 1", retry.RetryCount)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for a result or a retry")
+			}
+
+			s := findSpan(getSpansEventually(t, exporter, 1), "process-request")
+			if s == nil {
+				t.Fatal("expected 'process-request' span")
+			}
+			if s.Status.Code != codes.Error || len(s.Events) == 0 {
+				t.Errorf("span status %v with %d events, want an error status and a recorded transform error", s.Status.Code, len(s.Events))
+			}
+		})
+	}
+}
+
+// TestWorker_ResponseTransformInterruptedByShutdownReenqueues verifies that
+// shutdown re-enqueues a message without counting an attempt.
+func TestWorker_ResponseTransformInterruptedByShutdownReenqueues(t *testing.T) {
+	inferenceClient := NewHTTPInferenceClient(NewTestClient(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("OK")), Header: make(http.Header)}, nil
+	}))
+	started := make(chan struct{})
+	chain := transform.NewChain(nil, &testResponseTransform{waitForCtx: true, started: started})
+	requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+	retryChannel := make(chan pipeline.RetryMessage, 1)
+	resultChannel := make(chan asyncapi.ResultMessage, 1)
+	consumeCtx, stopConsume := context.WithCancel(context.Background())
+	defer stopConsume()
+	requestCtx, shutdown := context.WithCancel(context.Background())
+	defer shutdown()
+	go Worker(consumeCtx, requestCtx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, chain)
+
+	requestChannel <- newEmb(asyncapi.RequestMessage{
+		ID: "shutdown-response-transform", Created: time.Now().Unix(), Deadline: time.Now().Add(100 * time.Second).Unix(),
+		Payload: testPayload(map[string]any{"model": "m"}),
+	}, "http://localhost/v1/completions", nil)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("response transform never started")
+	}
+	shutdown()
+
+	select {
+	case retry := <-retryChannel:
+		if retry.RetryCount != 0 {
+			t.Errorf("retry count = %d, want 0: shutdown must not count an attempt", retry.RetryCount)
+		}
+	case result := <-resultChannel:
+		t.Fatalf("shutdown must re-enqueue, got result %q", result.ErrorCode)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for re-enqueue")
+	}
+}
+
 // TestWorker_ResponseTransformErrorRedactsRawError verifies that a response
 // transform's ClientError raw cause is omitted from the result and span.
 func TestWorker_ResponseTransformErrorRedactsRawError(t *testing.T) {
@@ -217,6 +334,10 @@ func TestWorker_ResponseTransformErrorRedactsRawError(t *testing.T) {
 	if s == nil {
 		t.Fatal("expected 'process-request' span")
 	}
+	assertSpanAttributes(t, s,
+		attribute.String("llm_d.async.error.category", string(asyncapi.ErrCategoryAuth)),
+		attribute.String("error.category", string(asyncapi.ErrCategoryAuth)),
+	)
 	if strings.Contains(s.Status.Description, secret) {
 		t.Errorf("span status = %q, leaks the raw cause", s.Status.Description)
 	}
