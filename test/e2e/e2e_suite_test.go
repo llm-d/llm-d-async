@@ -636,36 +636,32 @@ func setupClients() {
 
 	ginkgo.By("Waiting for Prometheus to be ready")
 	gomega.Eventually(func(g gomega.Gomega) {
-		resp, err := http.Get(promURL + "/-/ready")
+		statusCode, err := probeHTTPGet(promURL+"/-/ready", 3*time.Second)
 		g.Expect(err).NotTo(gomega.HaveOccurred())
-		defer resp.Body.Close() //nolint:errcheck
-		g.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK))
+		g.Expect(statusCode).To(gomega.Equal(http.StatusOK))
 	}, 60*time.Second, 2*time.Second).Should(gomega.Succeed())
 
 	ginkgo.By("Waiting for sim to be ready")
 	gomega.Eventually(func(g gomega.Gomega) {
-		resp, err := http.Get(simAdminURL + "/metrics")
+		statusCode, err := probeHTTPGet(simAdminURL+"/metrics", 3*time.Second)
 		g.Expect(err).NotTo(gomega.HaveOccurred())
-		defer resp.Body.Close() //nolint:errcheck
-		g.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK))
+		g.Expect(statusCode).To(gomega.Equal(http.StatusOK))
 	}, 60*time.Second, 2*time.Second).Should(gomega.Succeed())
 
 	if !multiReplicaOnly {
 		ginkgo.By("Waiting for Jaeger to be ready")
 		gomega.Eventually(func(g gomega.Gomega) {
-			resp, err := http.Get(jaegerURL + "/")
+			statusCode, err := probeHTTPGet(jaegerURL+"/", 3*time.Second)
 			g.Expect(err).NotTo(gomega.HaveOccurred())
-			defer resp.Body.Close() //nolint:errcheck
-			g.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK))
+			g.Expect(statusCode).To(gomega.Equal(http.StatusOK))
 		}, 60*time.Second, 2*time.Second).Should(gomega.Succeed())
 	}
 
 	ginkgo.By("Waiting for Envoy to be ready")
 	gomega.Eventually(func(g gomega.Gomega) {
-		resp, err := http.Get(envoyURL + "/v1/completions")
+		statusCode, err := probeHTTPGet(envoyURL+"/v1/completions", 10*time.Second)
 		g.Expect(err).NotTo(gomega.HaveOccurred())
-		defer resp.Body.Close() //nolint:errcheck
-		g.Expect(resp.StatusCode).To(gomega.BeNumerically("<", 500))
+		g.Expect(statusCode).To(gomega.BeNumerically("<", 500))
 	}, 60*time.Second, 2*time.Second).Should(gomega.Succeed())
 }
 

@@ -297,13 +297,12 @@ func setSimulatorLatency(latency time.Duration) {
 	gomega.EventuallyWithOffset(1, session).WithTimeout(30 * time.Second).Should(gexec.Exit(0))
 	waitForDeploymentRollout("llm-sim")
 	gomega.EventuallyWithOffset(1, func() error {
-		resp, err := http.Get(simAdminURL + "/metrics")
+		statusCode, err := probeHTTPGet(simAdminURL+"/metrics", 3*time.Second)
 		if err != nil {
 			return err
 		}
-		resp.Body.Close() //nolint:errcheck
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("sim returned %d, want 200", resp.StatusCode)
+		if statusCode != http.StatusOK {
+			return fmt.Errorf("sim returned %d, want 200", statusCode)
 		}
 		return nil
 	}, 30*time.Second, time.Second).Should(gomega.Succeed())
