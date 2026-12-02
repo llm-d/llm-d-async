@@ -367,14 +367,24 @@ func waitForBudget(promURL, envoyURL string, pred func(float64) bool) {
 	}, 60*time.Second, 2*time.Second).Should(gomega.BeTrue(), "waiting for budget to satisfy condition")
 }
 
-// waitForSaturation polls Prometheus until pred is satisfied or the timeout elapses.
+// waitForSaturation polls Prometheus until pred is satisfied for two consecutive
+// 2s scrape intervals (spanning Prometheus's scrape_interval) or the timeout
+// elapses. Requiring two consecutive matching readings prevents returning on a
+// stale pre-rollout sample before a transient EPP saturation spike (e.g., from
+// a newly rolled-out llm-sim pod with missing metrics) is scraped and cleared.
 // It sends probe requests through Envoy on each poll to trigger EPP's flow control
 // admission controller, which records the saturation metric.
 func waitForSaturation(promURL, envoyURL string, pred func(float64) bool) {
+	consecutive := 0
 	gomega.EventuallyWithOffset(1, func() bool {
 		sendProbeRequest(envoyURL)
 		v := queryProm(promURL, `llm_d_epp_flow_control_pool_saturation{inference_pool="e2e-pool"}`)
-		return !math.IsNaN(v) && pred(v)
+		if !math.IsNaN(v) && pred(v) {
+			consecutive++
+		} else {
+			consecutive = 0
+		}
+		return consecutive >= 2
 	}, 60*time.Second, 2*time.Second).Should(gomega.BeTrue(), "waiting for saturation to satisfy condition")
 }
 

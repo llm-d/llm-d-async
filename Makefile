@@ -194,11 +194,12 @@ undeploy-ap-on-k8s:
 #   E2E_INTEGRATION_ENVOY_ADMIN_PORT
 E2E_IMG ?= $(IMAGE_TAG_BASE)/llm-d-async:e2e-test
 PUBSUB_IMAGE ?= gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+E2E_TIMEOUT ?= 45m
 
 .PHONY: test-e2e
 test-e2e: ## Run e2e integration tests against a Kind cluster
 	@command -v kind >/dev/null 2>&1 || { echo "kind is not installed"; exit 1; }
-	CONTAINER_TOOL=$(CONTAINER_TOOL) AP_IMAGE=$(E2E_IMG) PUBSUB_IMAGE=$(PUBSUB_IMAGE) go test ./test/e2e/ -timeout 30m -v -ginkgo.v \
+	CONTAINER_TOOL=$(CONTAINER_TOOL) AP_IMAGE=$(E2E_IMG) PUBSUB_IMAGE=$(PUBSUB_IMAGE) go test ./test/e2e/ -timeout $(E2E_TIMEOUT) -v -ginkgo.v \
 		$(if $(FOCUS),-ginkgo.focus="$(FOCUS)",) \
 		$(if $(SKIP),-ginkgo.skip="$(SKIP)",)
 
