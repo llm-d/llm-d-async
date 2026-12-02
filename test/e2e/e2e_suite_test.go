@@ -808,9 +808,16 @@ func doRedeployEPPWithFlowControl() {
 	}, 60*time.Second, 2*time.Second).Should(gomega.Succeed())
 }
 
+// Raise kubelet's containerLogMaxSize from the 10Mi default so llm-sim
+// (--log-http logs every /metrics scrape at ~10Mi per 4m) does not rotate
+// 0.log out from under kubectl logs assertions mid-suite.
 const kindClusterConfig = `
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+kubeadmConfigPatches:
+- |
+  kind: KubeletConfiguration
+  containerLogMaxSize: "200Mi"
 nodes:
 - role: control-plane
   extraPortMappings:
