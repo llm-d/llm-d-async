@@ -296,8 +296,16 @@ func setSimulatorLatency(latency time.Duration) {
 	gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
 	gomega.EventuallyWithOffset(1, session).WithTimeout(30 * time.Second).Should(gexec.Exit(0))
 	waitForDeploymentRollout("llm-sim")
+	// Bound each attempt: a connection kept alive to the replaced pod can hang
+	// far past the Eventually timeout.
 	gomega.EventuallyWithOffset(1, func() error {
-		resp, err := http.Get(simAdminURL + "/metrics")
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, simAdminURL+"/metrics", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			return err
 		}
