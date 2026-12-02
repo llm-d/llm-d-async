@@ -48,7 +48,7 @@ An error from any plugin, at either step, stops the chain, even when that plugin
 
 ## Failures
 
-Transforms run on every dispatch attempt, including retries. A plugin that also implements the optional `ContextTransform` interface gets a context and the dispatch URL through `TransformContext`; other plugins keep using `Transform` unchanged. The context ends at the attempt's deadline, the earlier of `--request-timeout` and the request's own deadline, and is cancelled on shutdown. How a transform failure ends depends on the error it returns:
+Transforms run on every dispatch attempt, including retries. A plugin that also implements the optional `ContextTransform` interface gets a context and the dispatch URL through `TransformContext`; other plugins keep using `Transform` unchanged. The context ends at the attempt's deadline, the earlier of `--request-timeout` and the request's own deadline, and is cancelled on shutdown or when the producer cancels the request. How a transform failure ends depends on the error it returns:
 
 - An error carrying the `RATE_LIMIT` or `SERVER_ERROR` category (an `api.InferenceError` anywhere in its `%w` chain, such as storage being temporarily unavailable) is retried with backoff until the request deadline.
 - If the request's own deadline expires while the transform runs, the result is `DEADLINE_EXCEEDED`.
@@ -65,6 +65,41 @@ Rewrites a JSON body into `multipart/form-data` for endpoints that take a signed
 - **Activation:** the message's `metadata.provider` must match one of the configured `providers`, and the `payload` must contain a non-empty `gcs_uri`. Otherwise the default JSON path is used unchanged.
 - **Transform:** writes the `gcs_uri` value as a `url` form field (a plain field, not a file upload), passes the remaining payload fields through as form fields, and drops `gcs_uri`. A non-empty `file_base64` is rejected as a fatal, non-retryable error (inline media is not supported on this path).
 - **Preflight:** parses the signed URL's expiry (V4 `X-Goog-Date` + `X-Goog-Expires`, or V2 `Expires`); if it expires at or before the message deadline, the request fails fatally before dispatch so the broker doesn't retry a request that cannot succeed.
+
+## `gcs_file_multipart` plugin
+
+Rewrites an audio JSON request into `multipart/form-data` with the actual GCS object bytes in the `file` part. The queued `payload` carries a signed HTTPS GCS URL in `gcs_uri`.
+
+- **`New`:** requires non-empty `providers` and `allowedHosts`, plus a positive `maxFileBytes`. `allowedHosts` can be a hostname array or a JSON string holding one, and `maxFileBytes` can be an integer or an integer string, as in the example below. It builds an HTTP client whose redirect policy checks each redirect target.
+- **`Validate`:** if `metadata.provider` is in `providers` and `payload.gcs_uri` is a non-empty string, runs the URL validation below against the original request deadline, so a URL that expires first fails before dispatch. This check runs before endpoint matching, so configure this plugin with providers dedicated to audio requests.
+- **`TransformContext`:**
+  - **Request matching:** handles requests whose `metadata.provider` is in `providers`, whose URL path ends with `/v1/audio/transcriptions` or `/v1/audio/translations` (a trailing slash is ignored), and whose payload has a non-empty `gcs_uri`. Other requests return `handled=false`.
+  - **URL validation:** requires a V4-signed HTTPS URL on an `allowedHosts` hostname, with expiry later than the attempt deadline. A present `gcs_uri` must be a string. RSA signatures must be non-empty hex; HMAC-SHA256 signatures must be 32-byte hex. Path-style URLs (`storage.googleapis.com/BUCKET/OBJECT`) and virtual-hosted URLs (`BUCKET.storage.googleapis.com/OBJECT`) are accepted; list the exact hostname the URL uses in `allowedHosts`. Only hosts ending in `.storage.googleapis.com` are recognized as virtual-hosted; custom CNAME hosts are treated as path-style and need `/BUCKET/OBJECT`. Unsigned URLs, `gs://` URIs, unapproved hosts, and bad signature formats fail as invalid requests.
+  - **Download:** performs a context-aware `GET` and streams at most `maxFileBytes` directly into the multipart `file` part. A request that also contains `file` or a non-empty `file_base64` is rejected; a present `file_base64` must be a string. The signed URL and GCS credentials aren't copied into the multipart body.
+  - **Multipart fields:** remaining payload fields become form fields; arrays become repeated `name[]` fields and `null` values are left out. `gcs_uri` is removed.
+- **Errors:** missing objects and other 4xx responses, except 408 and 429, are invalid requests. 408, 429, 5xx, and connection failures (including dial and TLS timeouts) are retryable. Request cancellation and shutdown stop the download.
+- **Timeout and capacity:** the download shares the per-attempt `--request-timeout` with the inference call. If that timeout ends the download while the request deadline is still ahead, the request is retried with backoff. If the request deadline expires, it reports `DEADLINE_EXCEEDED`. The download runs after gate admission, holds the in-flight slot, and is not included in the inference-latency metric.
+- **Memory:** the multipart body is buffered in memory, at roughly `maxFileBytes` per active transform. The example below sets `maxFileBytes` to 4 MiB; with the chart's default concurrency of 64, file bodies use about 256 MiB before multipart and buffer overhead. Lower concurrency or raise `ap.resources.limits.memory` for larger files.
+
+Example:
+
+```yaml
+ap:
+  transformConfig:
+    requestTransforms:
+      - name: gcs-file-audio
+        type: gcs_file_multipart
+        parameters:
+          providers: ["whisper-file"]
+          allowedHosts: '["storage.googleapis.com"]'
+          maxFileBytes: "4194304"
+      - name: gcs-url-audio
+        type: gcs_uri_multipart
+        parameters:
+          providers: ["whisper-url"]
+```
+
+Other transform plugin types can be added as additional `requestTransforms` entries in the example.
 
 ## `s3_multipart` plugin
 

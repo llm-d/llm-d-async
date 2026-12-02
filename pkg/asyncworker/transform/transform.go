@@ -61,7 +61,8 @@ type RequestTransform interface {
 type ContextTransform interface {
 	// TransformContext behaves like Transform, with two additions. ctx ends
 	// at the dispatch attempt's deadline, the earlier of request-timeout and
-	// the request's own deadline, and is cancelled on shutdown; any I/O the
+	// the request's own deadline, and is cancelled on shutdown or when the
+	// producer cancels the request; any I/O the
 	// transform does (e.g. fetching an object) must honor it. A check against
 	// the request's own deadline (e.g. a signed URL's expiry) cannot rely on
 	// ctx.Deadline() alone. requestURL is the full URL the request will be

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,8 +35,9 @@ type testTransform struct {
 	// started, when set, is closed once TransformContext runs. waitForCtx
 	// makes it block until its ctx is done and return ctx.Err(), standing in
 	// for a slow object fetch.
-	started    chan struct{}
-	waitForCtx bool
+	started         chan struct{}
+	waitForCtx      bool
+	succeedAfterCtx bool
 	// gotURL records the requestURL TransformContext was called with.
 	gotURL string
 }
@@ -59,6 +61,9 @@ func (t *testTransform) TransformContext(ctx context.Context, _ []byte, _ map[st
 	}
 	if t.waitForCtx {
 		<-ctx.Done()
+		if t.succeedAfterCtx {
+			return t.body, t.contentType, t.handled, nil
+		}
 		return nil, "", false, fmt.Errorf("fetch object: %w", ctx.Err())
 	}
 	if t.transformErr != nil {
@@ -504,4 +509,111 @@ func TestWorker_TransformInterruptedByShutdownReenqueues(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for re-enqueue")
 	}
+}
+
+func TestWorker_TransformSuccessAfterShutdownRequeuesWhenCancellationCheckFails(t *testing.T) {
+	inferenceClient := &recordingInferenceClient{called: make(chan struct{})}
+	started := make(chan struct{})
+	checker := &contextErrorCancellationChecker{cancelled: make(chan struct{})}
+	chain := transform.NewChain([]transform.RequestTransform{&testTransform{
+		started:         started,
+		waitForCtx:      true,
+		succeedAfterCtx: true,
+		handled:         true,
+		body:            []byte(`{}`),
+		contentType:     "application/json",
+	}})
+	requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+	retryChannel := make(chan pipeline.RetryMessage, 1)
+	retryChannel <- pipeline.RetryMessage{BackoffDurationSeconds: 42}
+	resultChannel := make(chan asyncapi.ResultMessage, 1)
+	consumeCtx, stopConsume := context.WithCancel(context.Background())
+	defer stopConsume()
+	requestCtx, shutdown := context.WithCancel(context.Background())
+	defer shutdown()
+	requestCtx = WithCancellationChecker(requestCtx, checker)
+	workerDone := make(chan struct{})
+	go func() {
+		Worker(consumeCtx, requestCtx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, chain)
+		close(workerDone)
+	}()
+
+	requestChannel <- newEmb(asyncapi.RequestMessage{
+		ID: "shutdown-transform-success", Created: time.Now().Unix(), Deadline: time.Now().Add(100 * time.Second).Unix(),
+		Payload: testPayload(map[string]any{"model": "whisper"}),
+	}, "http://localhost/v1/audio/transcriptions", nil)
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("transform never started")
+	}
+	time.Sleep(cancellationCheckPollInterval + 50*time.Millisecond)
+	shutdown()
+
+	select {
+	case <-checker.cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation checker was not called after shutdown")
+	}
+	stopConsume()
+	select {
+	case <-workerDone:
+		t.Fatal("worker returned without waiting to enqueue the shutdown retry")
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	select {
+	case sentinel := <-retryChannel:
+		if sentinel.BackoffDurationSeconds != 42 {
+			t.Fatalf("first retry = %+v, want the queued sentinel", sentinel)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out freeing the retry channel")
+	}
+	select {
+	case retry := <-retryChannel:
+		if retry.RetryCount != 0 || retry.BackoffDurationSeconds != 0 {
+			t.Errorf("retry = %+v, want the original request with no backoff", retry)
+		}
+		if retry.PublicRequest == nil || retry.PublicRequest.ReqID() != "shutdown-transform-success" {
+			t.Errorf("requeued request = %v, want shutdown-transform-success", retry.PublicRequest)
+		}
+	case result := <-resultChannel:
+		t.Fatalf("shutdown must re-enqueue, got result %q", result.ErrorCode)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for re-enqueue")
+	}
+	select {
+	case <-inferenceClient.called:
+		t.Fatal("inference client was called after shutdown")
+	default:
+	}
+	select {
+	case <-workerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not exit after shutdown retry")
+	}
+}
+
+type contextErrorCancellationChecker struct {
+	cancelled chan struct{}
+	once      sync.Once
+}
+
+func (c *contextErrorCancellationChecker) IsCancelled(ctx context.Context, _, _ string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		c.once.Do(func() { close(c.cancelled) })
+		return false, err
+	}
+	return false, nil
+}
+
+type recordingInferenceClient struct {
+	called chan struct{}
+}
+
+func (c *recordingInferenceClient) SendRequest(ctx context.Context, _ string, _ map[string]string, _ []byte) (*asyncapi.InferenceResponse, error) {
+	close(c.called)
+	return nil, ctx.Err()
 }
