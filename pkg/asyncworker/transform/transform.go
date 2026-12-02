@@ -95,11 +95,12 @@ type ResponseTransform interface {
 	// RequestTransform.Transform so one type can implement both interfaces.
 	// ctx is the dispatch attempt's context: it ends at the earlier of
 	// request-timeout and the request's own deadline, so the inference call has
-	// already used part of that time, and it is cancelled on shutdown. A plugin
-	// error is fatal: the worker publishes an error result and does not retry,
-	// since the inference call already succeeded. If ctx ends mid-transform, the
-	// worker handles it like request transforms: shutdown re-enqueues the
-	// request, the request deadline publishes DEADLINE_EXCEEDED, and
+	// already used part of that time, and it is cancelled on shutdown or when
+	// the producer cancels the request. A plugin error is fatal: the worker
+	// publishes an error result and does not retry, since the inference call
+	// already succeeded. If ctx ends mid-transform, the worker handles it like
+	// request transforms: shutdown re-enqueues the request, producer cancellation
+	// publishes CANCELLED, the request deadline publishes DEADLINE_EXCEEDED, and
 	// request-timeout retries the request.
 	TransformResponse(ctx context.Context, in ResponseInput) (body []byte, contentType string, handled bool, err error)
 }
