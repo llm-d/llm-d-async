@@ -72,6 +72,26 @@ const (
 
 var httpClient = &http.Client{Timeout: 10 * time.Second}
 
+// probeHTTPGet performs a GET readiness probe with a bounded per-request
+// timeout and Connection: close so polling loops never hang on
+// http.DefaultClient's unbounded timeout or reuse a stale keep-alive socket
+// routed to a terminating pod after a rollout.
+func probeHTTPGet(targetURL string, timeout time.Duration) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Close = true
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	return resp.StatusCode, nil
+}
+
 func enqueueMessage(ctx context.Context, rdb *redis.Client, queue string, msg api.RequestMessage) {
 	ir := api.NewInternalRequest(api.InternalRouting{}, &msg)
 	data, err := json.Marshal(ir)
