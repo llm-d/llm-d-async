@@ -14,7 +14,8 @@ Router release tags **v0.9.0, v0.10.0, v0.11.0 and v1.0.0** expose the metric an
 
 | Processor feature | Contract to check on the target router |
 |---|---|
-| Pool readiness and budget gates | `llm_d_epp_ready_endpoints{name="…"}` reaches zero when the pool drains. `llm_d_epp_per_endpoint_queue_size{name="…"}` provides per-endpoint queue depth. Check the pool and namespace used by your [gate configuration](dispatch-gates.md). |
+| Pool readiness gate | `inference-pool-ready` was introduced after processor v1.0.0. On a processor build that includes this gate, verify that the router reports `llm_d_epp_ready_endpoints{name="…"}` and that the count reaches zero when the pool drains. |
+| Budget gates | `llm_d_epp_per_endpoint_queue_size{name="…"}` provides per-endpoint queue depth. Check the pool and namespace used by your [gate configuration](dispatch-gates.md). |
 | Flow-control gates | With flow control enabled, `llm_d_epp_flow_control_queue_size` and `llm_d_epp_flow_control_pool_saturation` use the `inference_pool` label. Verify the configured PromQL returns data in the target cluster. |
 | Request routing and drops | The processor uses `x-llm-d-inference-fairness-id` and `x-llm-d-inference-objective`. Some policies send the legacy `x-gateway-inference-objective` alias. Router flow control reports a drop in the response header `x-llm-d-request-dropped-reason`. |
 
