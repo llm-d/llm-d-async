@@ -325,6 +325,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 					// retried like a retryable send failure; any other error is fatal.
 					sendPayload := payloadBytes
 					sendHeaders := msg.HttpHeaders
+					transformHandled := false
 					if body, contentType, handled, terr := transforms.ApplyContext(reqCtx, payloadBytes, msg.PublicRequest.ReqMetadata(), msg.RequestURL); terr != nil {
 						// Shutdown interrupted the transform: re-enqueue without
 						// counting an attempt, as for an interrupted send.
@@ -401,11 +402,17 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 						}
 						return
 					} else if handled {
+						transformHandled = true
 						sendPayload = body
 						sendHeaders = headersWithContentType(msg.HttpHeaders, contentType)
 					}
 
 					if emitCancelledResultIfNeeded(requestCtx, logger, retryChannel, resultChannel, msg, &nextCancellationCheck) {
+						return
+					}
+
+					if streamClient, endpoint, ok := shouldUseStreamingResume(msg, client, sendPayload, transformHandled); ok {
+						executeStreamingInference(requestCtx, reqCtx, logger, span, streamClient, endpoint, msg, sendHeaders, sendPayload, retryChannel, resultChannel)
 						return
 					}
 
@@ -444,6 +451,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 						retryChannel <- pipeline.RetryMessage{
 							EmbelishedRequestMessage: msg,
 							BackoffDurationSeconds:   0,
+							ImmediateRequeue:         true,
 						}
 						return
 					}
@@ -513,6 +521,10 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 					var lastResp asyncapi.InferenceResponse
 					if resp != nil {
 						lastResp = *resp
+					}
+					if clientErr != nil && clientErr.IsEvicted() {
+						requeueEvictedMessage(requestCtx, msg, retryChannel, resultChannel, retryAfter, lastResp)
+						return
 					}
 					retryMessage(requestCtx, msg, retryChannel, resultChannel, retryAfter, lastResp)
 				}
