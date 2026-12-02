@@ -322,6 +322,46 @@ func TestChainApplyContext_SelectsGCSPluginByProvider(t *testing.T) {
 	}
 }
 
+func TestSignedURL_QueryKeyCasing(t *testing.T) {
+	p := newPlugin(t, `{"allowedHosts":["storage.googleapis.com"],"maxFileBytes":1024}`, nil)
+	deadline := time.Now().Add(time.Hour)
+	signed := v4SignedURL(deadline.Add(time.Hour))
+	lowercaseKeys := strings.NewReplacer(
+		"X-Goog-Algorithm", "x-goog-algorithm",
+		"X-Goog-Credential", "x-goog-credential",
+		"X-Goog-Date", "x-goog-date",
+		"X-Goog-Expires", "x-goog-expires",
+		"X-Goog-Signature", "x-goog-signature",
+	)
+
+	tests := []struct {
+		name      string
+		url       string
+		wantError bool
+	}{
+		{name: "lowercase keys", url: lowercaseKeys.Replace(signed)},
+		{name: "uppercase key", url: strings.Replace(signed, "X-Goog-Signature", "X-GOOG-SIGNATURE", 1)},
+		{name: "mixed casing", url: strings.Replace(signed, "X-Goog-Signature", "x-goog-signature", 1)},
+		{name: "duplicate key with different casing", url: signed + "&x-goog-expires=", wantError: true},
+		{name: "repeated exact key", url: signed + "&X-Goog-Expires=", wantError: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := p.parseSignedURL(tc.url, deadline)
+			if tc.wantError {
+				assertInvalidRequest(t, err)
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseSignedURL: %v", err)
+			}
+			if parsed.String() != tc.url {
+				t.Error("parseSignedURL changed the signed URL")
+			}
+		})
+	}
+}
+
 func TestSignedURL_ObjectPath(t *testing.T) {
 	p := newPlugin(t, `{"allowedHosts":["storage.googleapis.com","my-bucket.storage.googleapis.com"],"maxFileBytes":1024}`, nil)
 	deadline := time.Now().Add(time.Hour)

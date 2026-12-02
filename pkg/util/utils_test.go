@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 )
@@ -52,6 +54,30 @@ func TestNormalizeBaseURL(t *testing.T) {
 			got := NormalizeBaseURL(tt.baseURL)
 			if got != tt.want {
 				t.Errorf("NormalizeBaseURL(%q) = %q, want %q", tt.baseURL, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestQueryValuesFold(t *testing.T) {
+	const name = "X-Goog-Date"
+	tests := []struct {
+		name  string
+		query url.Values
+		want  []string
+	}{
+		{name: "mixed case", query: url.Values{"x-Goog-Date": {"value"}}, want: []string{"value"}},
+		{name: "missing key", query: url.Values{"unrelated": {"value"}}},
+		{name: "duplicate keys with different casing", query: url.Values{name: {""}, "x-goog-date": {"value"}}, want: []string{"", "value"}},
+		{name: "repeated values for one matching key", query: url.Values{"x-goog-date": {"first", "second"}}, want: []string{"first", "second"}},
+		{name: "multiple matches with no exact key", query: url.Values{"X-GOOG-DATE": {"first"}, "x-goog-date": {"second"}}, want: []string{"first", "second"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := QueryValuesFold(tc.query, name)
+			slices.Sort(got)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("QueryValuesFold() = %q, want %q", got, tc.want)
 			}
 		})
 	}

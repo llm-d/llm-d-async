@@ -339,10 +339,11 @@ func (p *Plugin) parseSignedURL(signedURL string, deadline time.Time) (*url.URL,
 		return nil, invalidRequestErrorf("gcs_uri has an invalid query string")
 	}
 	algorithm := singleQueryValue(query, "X-Goog-Algorithm")
+	date := singleQueryValue(query, "X-Goog-Date")
+	expires := singleQueryValue(query, "X-Goog-Expires")
 	if (algorithm != gcsV4RSASHA256 && algorithm != gcsV4HMACSHA256) ||
 		singleQueryValue(query, "X-Goog-Credential") == "" ||
-		singleQueryValue(query, "X-Goog-Date") == "" ||
-		singleQueryValue(query, "X-Goog-Expires") == "" {
+		date == "" || expires == "" {
 		return nil, invalidRequestErrorf("gcs_uri is not a signed V4 URL")
 	}
 	signature := singleQueryValue(query, "X-Goog-Signature")
@@ -354,14 +355,14 @@ func (p *Plugin) parseSignedURL(signedURL string, deadline time.Time) (*url.URL,
 		return nil, invalidRequestErrorf("gcs_uri has an invalid signature format")
 	}
 
-	start, err := time.Parse("20060102T150405Z", singleQueryValue(query, "X-Goog-Date"))
+	start, err := time.Parse("20060102T150405Z", date)
 	if err != nil {
 		return nil, invalidRequestErrorf("gcs_uri has an invalid signing date")
 	}
 	if start.After(time.Now().UTC().Add(gcsV4ActivationSkew)) {
 		return nil, invalidRequestErrorf("gcs_uri is not active yet")
 	}
-	seconds, err := strconv.ParseInt(singleQueryValue(query, "X-Goog-Expires"), 10, 64)
+	seconds, err := strconv.ParseInt(expires, 10, 64)
 	if err != nil || seconds <= 0 || seconds > math.MaxInt64/int64(time.Second) {
 		return nil, invalidRequestErrorf("gcs_uri has an invalid expiry")
 	}
@@ -469,7 +470,7 @@ func stringField(fields map[string]json.RawMessage, name string) (string, error)
 }
 
 func singleQueryValue(query url.Values, name string) string {
-	values := query[name]
+	values := util.QueryValuesFold(query, name)
 	if len(values) != 1 {
 		return ""
 	}

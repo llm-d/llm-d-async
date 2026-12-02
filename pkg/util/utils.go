@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -32,6 +34,19 @@ func NormalizeBaseURL(baseURL string) string {
 	}
 	return baseURL
 
+}
+
+// QueryValuesFold returns all values for keys that match name without regard
+// to case. A single value means the key is unambiguous.
+func QueryValuesFold(query url.Values, name string) []string {
+	var values []string
+	for key, queryValues := range query {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		values = append(values, queryValues...)
+	}
+	return values
 }
 
 // ParseRetryAfter parses a Retry-After header value, which can be either a number of seconds or an HTTP-date.
