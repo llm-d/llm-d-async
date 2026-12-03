@@ -1,0 +1,191 @@
+package e2e
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
+
+	"github.com/llm-d/llm-d-async/api"
+)
+
+const (
+	multiGateDeployment = "multi-replica-gates-llm-d-async"
+	multiGateInstance   = "multi-replica-gates"
+
+	leasedRateQueue   = "multi-gate-leased-rate"
+	leasedRateResults = "multi-gate-leased-rate-results"
+	leasedRateControl = "e2e:multi:leased-rate:control"
+	leasedRateState   = "e2e:multi:leased-rate:state"
+
+	quotaConcurrencyQueue   = "multi-gate-quota-concurrency"
+	quotaConcurrencyResults = "multi-gate-quota-concurrency-results"
+	quotaConcurrencyKey     = "e2e:multi:concurrency:tenant:shared"
+
+	quotaRateQueue   = "multi-gate-quota-rate"
+	quotaRateResults = "multi-gate-quota-rate-results"
+	quotaRateKey     = "e2e:multi:rate:tenant:shared"
+
+	localConcurrencyQueue   = "multi-gate-local-concurrency"
+	localConcurrencyResults = "multi-gate-local-concurrency-results"
+)
+
+var _ = ginkgo.Describe("Multi-replica gate limits E2E", ginkgo.Ordered, func() {
+	var ctx context.Context
+
+	ginkgo.BeforeAll(func() {
+		ctx = context.Background()
+		scaleAsyncDeployment(multiGateDeployment, 3)
+	})
+
+	ginkgo.BeforeEach(func() {
+		ctx = context.Background()
+		setSimulatorLatency(0)
+		clearMultiGateState(ctx)
+		scaleAsyncDeployment(multiGateDeployment, 3)
+	})
+
+	ginkgo.AfterEach(func() {
+		setSimulatorLatency(0)
+		clearMultiGateState(ctx)
+	})
+
+	ginkgo.AfterAll(func() {
+		scaleAsyncDeployment(multiGateDeployment, 1)
+	})
+
+	ginkgo.It("applies one leased dispatch rate across all replicas", func() {
+		const requests = 6
+		writeLeasedRateCommand(ctx, 0, 30*time.Second, "paused")
+		enqueueTrackedTenantBatch(ctx, leasedRateQueue, "multi-leased-", requests)
+
+		gomega.Consistently(func() int64 {
+			return getResultCount(ctx, rdb, leasedRateResults)
+		}, 2*time.Second, 200*time.Millisecond).Should(gomega.Equal(int64(0)),
+			"a zero rate must pause every replica")
+
+		writeLeasedRateCommand(ctx, 2, 30*time.Second, "open")
+		started := time.Now()
+		assertExactResultsFromQueue(ctx, leasedRateResults, "multi-leased-", requests, 15*time.Second)
+		gomega.Expect(time.Since(started)).To(gomega.BeNumerically(">=", 2*time.Second),
+			"six admissions at two RPS with a one-token burst cannot complete immediately")
+		assertSimulatorDispatchesExactlyOnce("multi-leased-", requests)
+	})
+
+	ginkgo.It("keeps a concurrency quota deployment-wide while replicas scale", func() {
+		setSimulatorLatency(3 * time.Second)
+		const requests = 8
+		enqueueTrackedTenantBatch(ctx, quotaConcurrencyQueue, "multi-quota-concurrency-", requests)
+		assertAggregateInflight(quotaConcurrencyQueue, 2)
+		assertAggregateInflightNeverExceeds(quotaConcurrencyQueue, 2, 3*time.Second)
+
+		scaleAsyncDeployment(multiGateDeployment, 2)
+		assertAggregateInflightNeverExceeds(quotaConcurrencyQueue, 2, 3*time.Second)
+		assertExactResultsFromQueue(ctx, quotaConcurrencyResults, "multi-quota-concurrency-", requests, 30*time.Second)
+		assertSimulatorDispatchesExactlyOnce("multi-quota-concurrency-", requests)
+	})
+
+	ginkgo.It("keeps a rate quota deployment-wide", func() {
+		const requests = 8
+		enqueueTrackedTenantBatch(ctx, quotaRateQueue, "multi-quota-rate-", requests)
+
+		gomega.Eventually(func() int64 {
+			return getResultCount(ctx, rdb, quotaRateResults)
+		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Equal(int64(4)))
+		gomega.Consistently(func() int64 {
+			return getResultCount(ctx, rdb, quotaRateResults)
+		}, 2*time.Second, 100*time.Millisecond).Should(gomega.Equal(int64(4)),
+			"the first four admissions must consume the shared four-second window")
+
+		assertExactResultsFromQueue(ctx, quotaRateResults, "multi-quota-rate-", requests, 15*time.Second)
+		assertSimulatorDispatchesExactlyOnce("multi-quota-rate-", requests)
+	})
+
+	ginkgo.It("multiplies local concurrency by the ready replica count", func() {
+		setSimulatorLatency(3 * time.Second)
+		for _, replicas := range []int{2, 3} {
+			ginkgo.By(fmt.Sprintf("checking %d ready replicas", replicas))
+			scaleAsyncDeployment(multiGateDeployment, replicas)
+			clearQueueState(ctx, localConcurrencyQueue, localConcurrencyResults)
+			prefix := fmt.Sprintf("multi-local-%d-", replicas)
+			requests := replicas * 4
+			enqueueTrackedTenantBatch(ctx, localConcurrencyQueue, prefix, requests)
+			assertAggregateInflight(localConcurrencyQueue, replicas*2)
+			assertAggregateInflightNeverExceeds(localConcurrencyQueue, replicas*2, 3*time.Second)
+			assertExactResultsFromQueue(ctx, localConcurrencyResults, prefix, requests, 30*time.Second)
+			assertSimulatorDispatchesExactlyOnce(prefix, requests)
+		}
+	})
+
+	ginkgo.It("uses one Redis budget signal on every replica without treating it as an absolute limit", func() {
+		scaleAsyncDeployment(multiReplicaDeployment, 3)
+		gomega.Expect(rdb.Set(ctx, multiReplicaBudgetKey, "0", 0).Err()).To(gomega.Succeed())
+		const requests = 6
+		for i := range requests {
+			enqueueMessage(ctx, rdb, multiReplicaRequestQueue,
+				makeTrackedRequestMessage(fmt.Sprintf("multi-budget-%02d", i), 5*time.Minute))
+		}
+		gomega.Consistently(func() int64 {
+			return getResultCount(ctx, rdb, multiReplicaResultQueue)
+		}, 2*time.Second, 200*time.Millisecond).Should(gomega.Equal(int64(0)))
+
+		gomega.Expect(rdb.Set(ctx, multiReplicaBudgetKey, "1", 0).Err()).To(gomega.Succeed())
+		assertExactTerminalResults(ctx, "multi-budget-", requests, 30*time.Second)
+		assertSimulatorDispatchesExactlyOnce("multi-budget-", requests)
+	})
+})
+
+func clearMultiGateState(ctx context.Context) {
+	for _, queues := range [][2]string{
+		{leasedRateQueue, leasedRateResults},
+		{quotaConcurrencyQueue, quotaConcurrencyResults},
+		{quotaRateQueue, quotaRateResults},
+		{localConcurrencyQueue, localConcurrencyResults},
+	} {
+		clearQueueState(ctx, queues[0], queues[1])
+	}
+	rdb.Del(ctx, leasedRateControl, leasedRateState, quotaConcurrencyKey, quotaRateKey) //nolint:errcheck
+}
+
+func writeLeasedRateCommand(ctx context.Context, rate float64, validity time.Duration, decision string) {
+	now, err := rdb.Time(ctx).Result()
+	gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
+	validUntil := now.Add(validity).UnixMilli()
+	gomega.ExpectWithOffset(1, rdb.HSet(ctx, leasedRateControl, map[string]any{
+		"api_version":         api.DispatchRateLimitAPIVersion,
+		"pool_id":             "leased-rate",
+		"max_admission_rps":   rate,
+		"valid_until_unix_ms": validUntil,
+		"decision_id":         decision,
+	}).Err()).To(gomega.Succeed())
+	gomega.ExpectWithOffset(1, rdb.PExpireAt(ctx, leasedRateControl, time.UnixMilli(validUntil)).Err()).To(gomega.Succeed())
+}
+
+func enqueueTrackedTenantBatch(ctx context.Context, queue, prefix string, count int) {
+	for i := range count {
+		msg := makeTrackedRequestMessage(fmt.Sprintf("%s%02d", prefix, i), 5*time.Minute)
+		msg.Metadata = map[string]string{"tenant": "shared"}
+		enqueueMessage(ctx, rdb, queue, msg)
+	}
+}
+
+func aggregateInflight(queue string) float64 {
+	query := fmt.Sprintf(`sum(llm_d_async_async_inflight_requests{job="async-processors",pod=~"%s-.*",queue_name=%q})`, multiGateInstance, queue)
+	return queryProm(promURL, query)
+}
+
+func assertAggregateInflight(queue string, want int) {
+	gomega.EventuallyWithOffset(1, func() float64 {
+		return aggregateInflight(queue)
+	}, 15*time.Second, 250*time.Millisecond).Should(gomega.Equal(float64(want)))
+}
+
+func assertAggregateInflightNeverExceeds(queue string, limit int, duration time.Duration) {
+	gomega.ConsistentlyWithOffset(1, func() bool {
+		value := aggregateInflight(queue)
+		return math.IsNaN(value) || value <= float64(limit)
+	}, duration, 250*time.Millisecond).Should(gomega.BeTrue())
+}
