@@ -10,7 +10,7 @@ participating in validation and can tolerate the limitations below.
 |---|---|---|
 | `redis-sortedset` with Valkey 8 | Validation in progress | E2E runs 2–3 replicas, scales during active dispatch, kills a claim owner, and checks simulator dispatches and terminal records by request ID. |
 | `redis-sortedset` with Redis 8 | Validation in progress | The same nightly E2E suite runs against Redis. |
-| `gcp-pubsub` | Unvalidated | Multi-replica load balancing, nack, and redelivery are not covered yet. |
+| `gcp-pubsub` | Validation in progress | Emulator E2E runs three subscribers, verifies the per-replica outstanding-message configuration, and force-deletes the only subscriber holding an unacked request to verify survivor redelivery and a unique terminal result. Production GCP remains to be covered by the nightly matrix. |
 | `sql` | Unvalidated/experimental | Partition rebalance, handoff, and concurrent startup are not covered yet. |
 | `redis-pubsub` | Unsupported | The transport is deprecated and is intentionally excluded from multi-replica validation. |
 | `prometheus-saturation` | Validation in progress | A representative metric-gate E2E verifies that three replicas leave the full batch pending and unclaimed, then complete it when saturation clears. |
@@ -84,6 +84,12 @@ for replica count, PodDisruptionBudgets or topology spreading, involuntary node
 failure, or larger production topologies. A PDB constrains voluntary eviction;
 it does not place replicas on separate nodes, so production deployments also
 need an explicit topology-spread or anti-affinity policy.
+
+The Pub/Sub emulator E2E adds transport-specific evidence: three replicas each
+configure `batch_size` as their own `MaxOutstandingMessages` limit, share one
+subscription, and a request held by a force-deleted subscriber is
+redelivered to a live subscriber without a duplicate terminal record. Emulator
+coverage does not replace a production-GCP nightly run.
 
 ## Metrics aggregation
 
