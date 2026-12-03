@@ -1,4 +1,26 @@
 ap:
+  # Number of Async Processor replicas. Multi-replica deployments multiply
+  # process-local worker and gate limits; see docs/guides/multi-replica.md.
+  replicaCount: 1
+  # Explicit Deployment rollout policy. maxUnavailable=0 preserves capacity
+  # during upgrades; maxSurge=1 bounds temporary extra capacity.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  # Optional protection from voluntary disruption. Enable only with two or
+  # more replicas and set minAvailable below replicaCount.
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: 1
+  # Softly spread multi-replica deployments across nodes by default. Set
+  # enabled=false to disable, or use ap.affinity for stricter placement.
+  topologySpread:
+    enabled: true
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
   # Inference gateway base URL (REQUIRED for single-queue / single-topic mode).
   # Results are dispatched here; an empty or wrong value silently consumes
   # requests without producing results, so it is validated at install time.
