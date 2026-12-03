@@ -318,6 +318,10 @@ func loadFlow(ctx context.Context, opts *Options, gateFactory *flowcontrol.GateF
 	if err != nil {
 		return nil, nil, err
 	}
+	tlsMinVersion, err := parseTLSMinVersion(opts.TLS.MinVersion)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	switch transportType {
 	case "redis-pubsub":
@@ -325,6 +329,7 @@ func loadFlow(ctx context.Context, opts *Options, gateFactory *flowcontrol.GateF
 		if err != nil {
 			return nil, nil, err
 		}
+		cfg.TLSMinVersion = tlsMinVersion
 		flow, err := redis.NewRedisMQFlow(*cfg, workerPools)
 		return flow, nil, err
 	case "redis-sortedset":
@@ -332,6 +337,7 @@ func loadFlow(ctx context.Context, opts *Options, gateFactory *flowcontrol.GateF
 		if err != nil {
 			return nil, nil, err
 		}
+		cfg.TLSMinVersion = tlsMinVersion
 		flow, err := redis.NewRedisSortedSetFlow(*cfg, workerPools, gateFactory)
 		return flow, cfg, err
 	case "sql":
@@ -339,6 +345,7 @@ func loadFlow(ctx context.Context, opts *Options, gateFactory *flowcontrol.GateF
 		if err != nil {
 			return nil, nil, err
 		}
+		cfg.TLSMinVersion = tlsMinVersion
 		flow, err := sqlflow.New(ctx, *cfg, workerPools, gateFactory)
 		return flow, nil, err
 	case "gcp-pubsub":
@@ -466,7 +473,11 @@ func newGateFactory(cfg PrometheusConfig, logger logr.Logger) (*flowcontrol.Gate
 }
 
 func buildTLSConfig(cfg TLSConfig) (*tls.Config, error) {
-	if cfg.CACert == "" && cfg.Cert == "" && cfg.Key == "" && !cfg.InsecureSkipVerify {
+	minVersion, err := parseTLSMinVersion(cfg.MinVersion)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.CACert == "" && cfg.Cert == "" && cfg.Key == "" && !cfg.InsecureSkipVerify && minVersion == tls.VersionTLS12 {
 		return nil, nil
 	}
 
@@ -474,7 +485,7 @@ func buildTLSConfig(cfg TLSConfig) (*tls.Config, error) {
 		return nil, fmt.Errorf("both --tls-cert and --tls-key must be provided together")
 	}
 
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12} //nolint:gosec
+	tlsConfig := &tls.Config{MinVersion: minVersion} //nolint:gosec
 
 	if cfg.InsecureSkipVerify {
 		// #nosec G402 -- explicitly requested by the server TLS setting

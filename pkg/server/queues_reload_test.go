@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"os"
 	"path/filepath"
@@ -136,6 +137,28 @@ func TestQueuesConfigReload_AppliesChanges(t *testing.T) {
 
 	if got := len(flow.call(0)); got != 2 {
 		t.Fatalf("second apply carried %d queues, want 2", got)
+	}
+}
+
+func TestQueuesConfigReload_PreservesRuntimeTLSMinVersion(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "queues.json")
+	writeQueuesFile(t, path, sortedSetFile(`[{"id":"q1","queue_name":"q1","igw_base_url":"http://gw"}]`))
+
+	lastGood := loadTestConfig(t, path)
+	lastGood.TLSMinVersion = tls.VersionTLS13
+	flow := &reconfigStub{}
+	policy := &dynPolicyStub{}
+	pools := map[string]pipeline.WorkerPoolConfig{"default": {ID: "default", Workers: 1}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startQueuesConfigReload(ctx, path, 10*time.Millisecond, lastGood, flow, policy, pools, logr.Discard())
+
+	writeQueuesFile(t, path, sortedSetFile(`[{"id":"q2","queue_name":"q2","igw_base_url":"http://gw"}]`))
+	waitFor(t, "queue change", func() bool { return flow.callCount() >= 1 })
+	if lastGood.TLSMinVersion != tls.VersionTLS13 {
+		t.Fatalf("TLS minimum version = %d, want %d", lastGood.TLSMinVersion, tls.VersionTLS13)
 	}
 }
 
