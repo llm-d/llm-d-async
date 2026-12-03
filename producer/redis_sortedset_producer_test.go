@@ -486,22 +486,32 @@ func TestCancelRequests_UnknownRequestIDIsNoOp(t *testing.T) {
 	assert.False(t, mr.Exists(api.RequestCancellationKey("unknown-request")))
 }
 
-func TestSubmitRequest_ClearsStaleCancellationMarker(t *testing.T) {
+func TestSubmitRequest_ReusedIDKeepsTheEarlierCancel(t *testing.T) {
 	producer, mr := setupTestProducer(t)
 
 	ctx := context.Background()
 	requestID := "reused-id"
-	mr.Set(api.RequestCancellationKey(requestID), "1")
+	submit := func() string {
+		t.Helper()
+		require.NoError(t, producer.SubmitRequest(ctx, &api.RequestMessage{
+			ID:       requestID,
+			Created:  time.Now().Unix(),
+			Deadline: time.Now().Add(1 * time.Hour).Unix(),
+			Payload:  testPayload(map[string]any{"model": "test"}),
+		}))
+		token, err := mr.Get(api.RequestActiveTokenKey(requestID))
+		require.NoError(t, err)
+		return token
+	}
 
-	err := producer.SubmitRequest(ctx, &api.RequestMessage{
-		ID:       requestID,
-		Created:  time.Now().Unix(),
-		Deadline: time.Now().Add(1 * time.Hour).Unix(),
-		Payload:  testPayload(map[string]any{"model": "test"}),
-	})
+	first := submit()
+	require.NoError(t, producer.CancelRequests(ctx, []string{requestID}))
+	second := submit()
+	assert.NotEqual(t, first, second)
+
+	marker, err := mr.Get(api.RequestCancellationKey(requestID))
 	require.NoError(t, err)
-	assert.False(t, mr.Exists(api.RequestCancellationKey(requestID)))
-	assert.True(t, mr.Exists(api.RequestActiveTokenKey(requestID)))
+	assert.Equal(t, first, marker, "the queued first generation stays cancelled")
 }
 
 // Write substrings that pick which reply dropReplyConn loses.
