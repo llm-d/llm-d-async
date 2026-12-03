@@ -73,7 +73,7 @@ type Flow struct {
 }
 
 func New(ctx context.Context, cfg Config, workerPools []pipeline.WorkerPoolConfig, gateFactory *flowcontrol.GateFactory) (*Flow, error) {
-	opts := []sqlqueue.OpenOption{sqlqueue.WithMaxConns(cfg.MaxConnections), sqlqueue.WithMigrate()}
+	opts := []sqlqueue.OpenOption{sqlqueue.WithMaxConns(cfg.MaxConnections), sqlqueue.WithMigrate(), sqlqueue.WithTLSMinVersion(cfg.TLSMinVersion)}
 	if cfg.EnableTracing {
 		opts = append(opts, sqlqueue.WithTracerProvider(otel.GetTracerProvider()))
 	}

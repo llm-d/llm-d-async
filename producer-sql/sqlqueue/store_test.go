@@ -2,6 +2,7 @@ package sqlqueue
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"fmt"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/llm-d/llm-d-async/producer-sql/sqlqueue/migrate"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -124,6 +126,21 @@ func TestValidateDSN(t *testing.T) {
 	err := validateDSN("mysql://u:secret@h/db")
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "secret")
+}
+
+func TestSetTLSMinVersion(t *testing.T) {
+	cfg, err := pgx.ParseConfig("postgres://u:p@h/db?sslmode=prefer")
+	require.NoError(t, err)
+
+	setTLSMinVersion(cfg, tls.VersionTLS13)
+
+	require.NotNil(t, cfg.TLSConfig)
+	assert.EqualValues(t, tls.VersionTLS13, cfg.TLSConfig.MinVersion)
+	for _, fallback := range cfg.Fallbacks {
+		if fallback.TLSConfig != nil {
+			assert.EqualValues(t, tls.VersionTLS13, fallback.TLSConfig.MinVersion)
+		}
+	}
 }
 
 func TestPartitionOfIsStableAndCoversEveryPartition(t *testing.T) {
