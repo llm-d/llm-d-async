@@ -5,6 +5,11 @@
 
 The Async Processor exposes Prometheus metrics under the `llm_d_async` subsystem on the metrics port (default `9090`). Per-queue metrics carry `queue_id`, `queue_name`, and `pool_name` labels unless noted otherwise.
 
+For deployments with more than one processor, see the
+[multi-replica aggregation contract](metrics-aggregation.md) before combining
+series across pods. Process-local state generally uses `sum`; shared broker
+observations such as backlog must be deduplicated.
+
 **Request lifecycle:**
 
 | Metric | Type | Description |
@@ -34,7 +39,7 @@ The Async Processor exposes Prometheus metrics under the `llm_d_async` subsystem
 | `llm_d_async_async_queue_depth` | Gauge | Requests received from the broker and buffered in-process awaiting an available worker |
 | `llm_d_async_async_gate_waiting_requests` | Gauge | Requests currently held by workers waiting for the pool dispatch gate to admit them (blocked in gate-wait). |
 | `llm_d_async_async_inflight_requests` | Gauge | Requests currently being processed by workers (dispatched to inference, awaiting a response) |
-| `llm_d_async_async_broker_backlog` | Gauge | Undelivered/pending messages held by the broker queue (polled every `metrics-backlog-poll-interval`; `redis-sortedset`, `sql`, and `gcp-pubsub` only). A zero is trustworthy only when the matching source-availability gauge is `1`. |
+| `llm_d_async_async_broker_backlog` | Gauge | Undelivered/pending messages held by the broker queue (polled every `metrics-backlog-poll-interval`; `redis-sortedset`, `sql`, and `gcp-pubsub` only). A zero is trustworthy only when the matching source-availability gauge is `1`. Every replica observes the same shared queue, so use `max` rather than `sum` across pods. |
 | `llm_d_async_async_broker_backlog_source_available` | Gauge | `1` when the most recent broker-backlog read succeeded; `0` when the source was unavailable or errored. |
 | `llm_d_async_async_pool_worker_limit` | Gauge | Configured worker concurrency limit for a pool (carries only the `pool_name` label). Compare against `llm_d_async_async_inflight_requests` to compute worker utilization. |
 
@@ -120,8 +125,10 @@ histogram_quantile(0.95, sum by (queue_name, le) (rate(llm_d_async_async_inferen
 # p95 queue residence time by queue (async delay, excluding model time)
 histogram_quantile(0.95, sum by (queue_name, le) (rate(llm_d_async_async_queue_residence_time_millis_bucket[5m])))
 
-# Worker utilization per pool
-sum by (pool_name) (llm_d_async_async_inflight_requests) / llm_d_async_async_pool_worker_limit
+# Worker utilization per pool across replicas
+sum by (pool_name) (llm_d_async_async_inflight_requests)
+/
+sum by (pool_name) (llm_d_async_async_pool_worker_limit)
 
 # Why is a queue's gate closed? The gauges join on the queue triple, so you can
 # put the budget, the value it came from, and the threshold on one panel.
