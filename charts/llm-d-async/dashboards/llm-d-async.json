@@ -208,20 +208,20 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
       "targets": [
         {
-          "expr": "histogram_quantile(0.10, sum by (le, queue_name) (llm_d_async_async_deadline_proximity_millis_bucket{namespace=\"$namespace\"})) / 1000",
-          "legendFormat": "p10 - {{ queue_name }}"
+          "expr": "histogram_quantile(0.10, max by (le, queue_id, queue_name, pool_name) (llm_d_async_async_deadline_proximity_millis_bucket{namespace=\"$namespace\"})) / 1000",
+          "legendFormat": "p10 - {{ queue_name }} / {{ pool_name }}"
         },
         {
-          "expr": "histogram_quantile(0.50, sum by (le, queue_name) (llm_d_async_async_deadline_proximity_millis_bucket{namespace=\"$namespace\"})) / 1000",
-          "legendFormat": "p50 - {{ queue_name }}"
+          "expr": "histogram_quantile(0.50, max by (le, queue_id, queue_name, pool_name) (llm_d_async_async_deadline_proximity_millis_bucket{namespace=\"$namespace\"})) / 1000",
+          "legendFormat": "p50 - {{ queue_name }} / {{ pool_name }}"
         },
         {
-          "expr": "histogram_quantile(0.90, sum by (le, queue_name) (llm_d_async_async_deadline_proximity_millis_bucket{namespace=\"$namespace\"})) / 1000",
-          "legendFormat": "p90 - {{ queue_name }}"
+          "expr": "histogram_quantile(0.90, max by (le, queue_id, queue_name, pool_name) (llm_d_async_async_deadline_proximity_millis_bucket{namespace=\"$namespace\"})) / 1000",
+          "legendFormat": "p90 - {{ queue_name }} / {{ pool_name }}"
         },
         {
-          "expr": "histogram_quantile(0.99, sum by (le, queue_name) (llm_d_async_async_deadline_proximity_millis_bucket{namespace=\"$namespace\"})) / 1000",
-          "legendFormat": "p99 - {{ queue_name }}"
+          "expr": "histogram_quantile(0.99, max by (le, queue_id, queue_name, pool_name) (llm_d_async_async_deadline_proximity_millis_bucket{namespace=\"$namespace\"})) / 1000",
+          "legendFormat": "p99 - {{ queue_name }} / {{ pool_name }}"
         }
       ],
       "fieldConfig": {
@@ -237,7 +237,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
       "options": {
         "mode": "markdown",
-        "content": "**Note:** Deadline proximity (`llm_d_async_async_deadline_proximity_millis`) only works when Redis Sorted Set queues are used (`--transport=redis-sortedset`). Cloud Pub/Sub cannot expose per-item deadlines.\n\n*Scrape Semantics:* This metric is a snapshot histogram rebuilt per poll from Redis `ZCOUNT`. Because it is not monotonic, do not use `rate()`. Returns `NaN` when the queue is empty."
+        "content": "**Note:** Deadline proximity (`llm_d_async_async_deadline_proximity_millis`) only works when Redis Sorted Set queues are used (`--transport=redis-sortedset`). Cloud Pub/Sub cannot expose per-item deadlines.\n\n*Scrape Semantics:* This metric is a snapshot histogram rebuilt per poll from Redis `ZCOUNT`. Because it is not monotonic, do not use `rate()`. Multiple replicas report the same shared snapshot, so the dashboard de-duplicates buckets with `max` rather than summing them. Returns `NaN` when the queue is empty."
       }
     },
     {
@@ -246,8 +246,8 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 40 },
       "targets": [
         {
-          "expr": "sum by (queue_name) (llm_d_async_async_broker_backlog{namespace=\"$namespace\"})",
-          "legendFormat": "{{ queue_name }}"
+          "expr": "max by (queue_id, queue_name, pool_name) (llm_d_async_async_broker_backlog{namespace=\"$namespace\"} and on (pod, queue_id, queue_name, pool_name) (llm_d_async_async_broker_backlog_source_available{namespace=\"$namespace\"} == 1))",
+          "legendFormat": "{{ queue_name }} / {{ pool_name }}"
         }
       ],
       "fieldConfig": {
