@@ -1,8 +1,8 @@
-// Package transform defines the request body-transform extension point: a typed
-// plugin capability that lets providers rewrite the outgoing HTTP body at
-// dispatch time (e.g. from OpenAI-style JSON into multipart/form-data) based on
-// per-message metadata, while leaving the default JSON path untouched when no
-// plugin applies.
+// Package transform defines the body-transform extension points: typed plugin
+// capabilities that let providers rewrite the outgoing HTTP body at dispatch
+// time (e.g. from OpenAI-style JSON into multipart/form-data) and the response
+// body before it is published as a result, based on per-message metadata, while
+// leaving the default path untouched when no plugin applies.
 //
 // It builds on the generic plugin framework in pkg/plugins (EPP-style Plugin,
 // Registry, Handle). Concrete transforms (such as a gcs_uri multipart provider)
@@ -68,4 +68,40 @@ type ContextTransform interface {
 	// ctx.Deadline() alone. requestURL is the full URL the request will be
 	// sent to, so a transform can recognize messages by endpoint path.
 	TransformContext(ctx context.Context, payload []byte, metadata map[string]string, requestURL string) (body []byte, contentType string, handled bool, err error)
+}
+
+// ResponseInput is what a ResponseTransform sees of a response. It is a struct
+// so fields can be added without changing the interface.
+type ResponseInput struct {
+	Body        []byte            // response body
+	ContentType string            // response Content-Type
+	StatusCode  int               // always 2xx
+	RequestURL  string            // full URL the request was sent to
+	Metadata    map[string]string // the message's metadata; read-only
+}
+
+// ResponseTransform is a post-dispatch body-transform plugin. The worker invokes
+// the configured chain on a 2xx response body before the result is published. A
+// plugin that does not recognize a response returns handled=false, preserving
+// the verbatim body.
+type ResponseTransform interface {
+	plugins.Plugin
+
+	// TransformResponse optionally rewrites the response body. When it
+	// recognizes the response it returns the new body and handled=true; a
+	// non-empty contentType replaces the result's content type, and an empty one
+	// keeps the response's. Otherwise it returns handled=false and the original
+	// body is published unchanged. It is named differently from
+	// RequestTransform.Transform so one type can implement both interfaces.
+	// ctx is the dispatch attempt's context: it ends at the earlier of
+	// request-timeout and the request's own deadline, so the inference call has
+	// already used part of that time, and it is cancelled on shutdown or when
+	// the producer cancels the request. A plugin error is fatal: the worker
+	// publishes an error result and does not retry, since the inference call
+	// already succeeded. If ctx ends mid-transform, the worker handles it like
+	// request transforms: shutdown re-enqueues the request, producer cancellation
+	// publishes CANCELLED, the request deadline publishes DEADLINE_EXCEEDED, and
+	// request-timeout retries the request. A transform that returns without an
+	// error is published even if the producer cancelled the request meanwhile.
+	TransformResponse(ctx context.Context, in ResponseInput) (body []byte, contentType string, handled bool, err error)
 }
