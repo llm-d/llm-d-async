@@ -1,0 +1,26 @@
+suite: pod disruption budget
+templates:
+  - templates/ap-pdb.yaml
+tests:
+  - it: should not render a PDB by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: should render the configured PDB and Deployment selector
+    set:
+      ap.replicaCount: 3
+      ap.podDisruptionBudget.enabled: true
+      ap.podDisruptionBudget.minAvailable: 2
+    asserts:
+      - isKind:
+          of: PodDisruptionBudget
+      - equal:
+          path: spec.minAvailable
+          value: 2
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/name"]
+          value: llm-d-async
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/instance"]
+          value: RELEASE-NAME
