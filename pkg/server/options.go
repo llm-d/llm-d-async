@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"strings"
@@ -26,7 +27,10 @@ type TLSConfig struct {
 	Cert               string
 	Key                string
 	InsecureSkipVerify bool
+	MinVersion         string
 }
+
+const defaultTLSMinVersion = "1.3"
 
 type WorkerConfig struct {
 	Concurrency     int
@@ -122,6 +126,7 @@ func NewOptions() *Options {
 			Prometheus: PrometheusConfig{
 				CacheTTL: flowcontrol.DefaultCacheTTL,
 			},
+			TLS:              TLSConfig{MinVersion: defaultTLSMinVersion},
 			MessageQueueImpl: "redis-pubsub",
 		},
 		Redis:           *redis.NewPubSubFlowOptions(),
@@ -166,6 +171,7 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.TLS.Cert, "tls-cert", o.TLS.Cert, "Path to client certificate file (PEM) for mTLS")
 	fs.StringVar(&o.TLS.Key, "tls-key", o.TLS.Key, "Path to client key file (PEM) for mTLS")
 	fs.BoolVar(&o.TLS.InsecureSkipVerify, "tls-insecure-skip-verify", o.TLS.InsecureSkipVerify, "Skip TLS certificate verification (dev/test only)")
+	fs.StringVar(&o.TLS.MinVersion, "tls-min-version", o.TLS.MinVersion, "Minimum TLS version for inference gateway, Redis, and SQL connections (1.2 or 1.3)")
 
 	fs.StringVar(&o.TransformConfigFile, "transform-config-file", o.TransformConfigFile, "Path to the body-transform plugins configuration JSON file (object with a requestTransforms array; empty disables transforms)")
 
@@ -264,10 +270,24 @@ func (o *Options) Validate() error {
 	if (o.TLS.Cert != "") != (o.TLS.Key != "") {
 		return fmt.Errorf("both --tls-cert and --tls-key must be provided together")
 	}
+	if _, err := parseTLSMinVersion(o.TLS.MinVersion); err != nil {
+		return err
+	}
 	if o.Worker.GateWaitTimeout < 0 {
 		return fmt.Errorf("--gate-wait-timeout must be non-negative")
 	}
 	return nil
+}
+
+func parseTLSMinVersion(value string) (uint16, error) {
+	switch value {
+	case "", defaultTLSMinVersion:
+		return tls.VersionTLS13, nil
+	case "1.2":
+		return tls.VersionTLS12, nil
+	default:
+		return 0, fmt.Errorf("--tls-min-version must be 1.2 or 1.3")
+	}
 }
 
 func (o *Options) validateNewTransport() error {

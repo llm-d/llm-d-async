@@ -23,7 +23,9 @@ type QueueConfig struct {
 }
 
 type Config struct {
-	URL                   string        `json:"url,omitempty"`
+	URL string `json:"url,omitempty"`
+	// TLSMinVersion is supplied by the process-wide TLS policy, not transport JSON.
+	TLSMinVersion         uint16        `json:"-"`
 	ResultQueueName       string        `json:"result_queue_name,omitempty"`
 	PollIntervalMs        int           `json:"poll_interval_ms,omitempty"`
 	BatchSize             int           `json:"batch_size,omitempty"`
