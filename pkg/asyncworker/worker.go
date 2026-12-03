@@ -440,8 +440,10 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 							}
 							// A response plugin error is fatal: the inference call
 							// already succeeded. A done context is handled like the
-							// send and request-transform paths; producer cancellation
-							// publishes CANCELLED.
+							// send and request-transform paths. As on the send path,
+							// a successful transform wins over a producer cancellation
+							// noticed meanwhile: CANCELLED is published only when the
+							// transform returned an error.
 							responseCtx := reqCtx
 							stopResponseCancellationWatch := func() bool { return false }
 							if transforms.ResponseLen() > 0 {
@@ -454,7 +456,8 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 								RequestURL:  msg.RequestURL,
 								Metadata:    msg.PublicRequest.ReqMetadata(),
 							})
-							if stopResponseCancellationWatch() {
+							cancelledDuringResponse := stopResponseCancellationWatch()
+							if terr != nil && cancelledDuringResponse {
 								select {
 								case resultChannel <- asyncapi.NewCancelledResult(msg.PublicRequest, msg.InternalRouting):
 								case <-requestCtx.Done():

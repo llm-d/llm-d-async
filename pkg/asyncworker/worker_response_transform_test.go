@@ -48,6 +48,9 @@ func (t *testResponseTransform) TransformResponse(ctx context.Context, in transf
 	}
 	if t.waitForCtx {
 		<-ctx.Done()
+		if t.handled {
+			return t.body, t.contentType, true, nil
+		}
 		return nil, "", false, fmt.Errorf("fetch: %w", ctx.Err())
 	}
 	if t.err != nil {
@@ -332,54 +335,79 @@ func TestWorker_ResponseTransformInterruptedByShutdownReenqueues(t *testing.T) {
 }
 
 func TestWorker_ResponseTransformCancelledByProducer(t *testing.T) {
-	const (
-		requestID    = "response-transform-cancelled"
-		requestToken = "token-response-transform-cancelled"
-	)
-	checker := &stubCancellationChecker{cancelled: map[string]bool{}}
-	ctx, cancel := context.WithCancel(WithCancellationChecker(context.Background(), checker))
-	defer cancel()
-
-	inferenceClient := NewHTTPInferenceClient(NewTestClient(func(req *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("OK")), Header: make(http.Header)}, nil
-	}))
-	started := make(chan struct{})
-	chain := transform.NewChainWithResponses(nil, []transform.ResponseTransform{
-		&testResponseTransform{waitForCtx: true, started: started},
-	})
-	requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
-	retryChannel := make(chan pipeline.RetryMessage, 1)
-	resultChannel := make(chan asyncapi.ResultMessage, 1)
-	go Worker(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, chain)
-
-	requestChannel <- newEmbR(asyncapi.InternalRouting{RequestToken: requestToken}, asyncapi.RequestMessage{
-		ID: requestID, Created: time.Now().Unix(), Deadline: time.Now().Add(30 * time.Second).Unix(),
-		Payload: testPayload(map[string]any{"model": "m"}),
-	}, "http://localhost/v1/completions", nil)
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("response transform never started")
+	tests := []struct {
+		name          string
+		requestID     string
+		requestToken  string
+		handled       bool
+		wantErrorCode string
+		wantPayload   string
+	}{
+		{
+			name:          "transform error publishes CANCELLED",
+			requestID:     "response-transform-cancelled-error",
+			requestToken:  "token-response-transform-cancelled-error",
+			wantErrorCode: asyncapi.ErrCodeCancelled,
+		},
+		{
+			name:         "successful transform wins",
+			requestID:    "response-transform-cancelled-success",
+			requestToken: "token-response-transform-cancelled-success",
+			handled:      true,
+			wantPayload:  `{"rewritten":true}`,
+		},
 	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			checker := &stubCancellationChecker{cancelled: map[string]bool{}}
+			ctx, cancel := context.WithCancel(WithCancellationChecker(context.Background(), checker))
+			defer cancel()
 
-	checker.setCancelled(requestID, requestToken, true)
-	select {
-	case result := <-resultChannel:
-		if result.ErrorCode != asyncapi.ErrCodeCancelled {
-			t.Fatalf("error code = %q, want %q", result.ErrorCode, asyncapi.ErrCodeCancelled)
-		}
-	case retry := <-retryChannel:
-		t.Fatalf("cancelled request should not be retried, got %q", retry.PublicRequest.ReqID())
-	case <-time.After(2*cancellationCheckPollInterval + time.Second):
-		t.Fatal("timed out waiting for cancelled result")
-	}
+			inferenceClient := NewHTTPInferenceClient(NewTestClient(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("OK")), Header: make(http.Header)}, nil
+			}))
+			started := make(chan struct{})
+			chain := transform.NewChainWithResponses(nil, []transform.ResponseTransform{
+				&testResponseTransform{waitForCtx: true, handled: tc.handled, body: []byte(tc.wantPayload), started: started},
+			})
+			requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+			retryChannel := make(chan pipeline.RetryMessage, 1)
+			resultChannel := make(chan asyncapi.ResultMessage, 1)
+			go Worker(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, chain)
 
-	select {
-	case retry := <-retryChannel:
-		t.Fatalf("cancelled request should not be retried, got %q", retry.PublicRequest.ReqID())
-	case result := <-resultChannel:
-		t.Fatalf("expected exactly one result, got extra %+v", result)
-	case <-time.After(cancellationCheckPollInterval + 100*time.Millisecond):
+			requestChannel <- newEmbR(asyncapi.InternalRouting{RequestToken: tc.requestToken}, asyncapi.RequestMessage{
+				ID: tc.requestID, Created: time.Now().Unix(), Deadline: time.Now().Add(30 * time.Second).Unix(),
+				Payload: testPayload(map[string]any{"model": "m"}),
+			}, "http://localhost/v1/completions", nil)
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("response transform never started")
+			}
+
+			checker.setCancelled(tc.requestID, tc.requestToken, true)
+			select {
+			case result := <-resultChannel:
+				if result.ErrorCode != tc.wantErrorCode {
+					t.Fatalf("error code = %q, want %q", result.ErrorCode, tc.wantErrorCode)
+				}
+				if tc.wantPayload != "" && result.Payload != tc.wantPayload {
+					t.Errorf("result payload = %q, want %q", result.Payload, tc.wantPayload)
+				}
+			case retry := <-retryChannel:
+				t.Fatalf("cancelled request should not be retried, got %q", retry.PublicRequest.ReqID())
+			case <-time.After(2*cancellationCheckPollInterval + time.Second):
+				t.Fatal("timed out waiting for cancelled result")
+			}
+
+			select {
+			case retry := <-retryChannel:
+				t.Fatalf("cancelled request should not be retried, got %q", retry.PublicRequest.ReqID())
+			case result := <-resultChannel:
+				t.Fatalf("expected exactly one result, got extra %+v", result)
+			case <-time.After(cancellationCheckPollInterval + 100*time.Millisecond):
+			}
+		})
 	}
 }
 

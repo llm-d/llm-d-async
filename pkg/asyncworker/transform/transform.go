@@ -77,7 +77,7 @@ type ResponseInput struct {
 	ContentType string            // response Content-Type
 	StatusCode  int               // always 2xx
 	RequestURL  string            // full URL the request was sent to
-	Metadata    map[string]string // the message's metadata
+	Metadata    map[string]string // the message's metadata; read-only
 }
 
 // ResponseTransform is a post-dispatch body-transform plugin. The worker invokes
@@ -101,6 +101,7 @@ type ResponseTransform interface {
 	// already succeeded. If ctx ends mid-transform, the worker handles it like
 	// request transforms: shutdown re-enqueues the request, producer cancellation
 	// publishes CANCELLED, the request deadline publishes DEADLINE_EXCEEDED, and
-	// request-timeout retries the request.
+	// request-timeout retries the request. A transform that returns without an
+	// error is published even if the producer cancelled the request meanwhile.
 	TransformResponse(ctx context.Context, in ResponseInput) (body []byte, contentType string, handled bool, err error)
 }
