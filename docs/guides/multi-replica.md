@@ -19,7 +19,7 @@ participating in validation and can tolerate the limitations below.
 | `redis-quota` | Validation in progress | Three replicas share concurrency slots and rate-window admissions for the same attribute value. Scaling replicas does not multiply either limit. |
 | `local-max-concurrency` | Validation in progress | The E2E checks the intentionally local limit at two and three replicas; deployment capacity is `replicas × limit`. |
 | Other metric gates | Unvalidated | Do not infer an overshoot bound from the representative saturation test. |
-| Metric-gate cache behavior | Validation in progress | A 1/2/3-replica matrix at two cache TTLs closes one shared signal after priming independent caches and counts admissions made from stale open readings until expiry. A separate endpoint-scrape test quantifies replica-multiplied source load and the cache bound. |
+| Metric-gate cache behavior | Validation in progress | A deterministic 1/2/3-replica matrix at two cache TTLs closes one shared signal, holds the admission-opportunity cadence constant, and counts stale-open decisions until each cache expires. A separate endpoint-scrape test quantifies replica-multiplied source load and the cache bound. These are gate-decision measurements, not a production dispatch-rate benchmark. |
 | Cross-replica merge fairness | Validation in progress | Balanced workloads verify early progress with three independent random-robin policies and strong early reserved-tier progress with three independent tier-priority policies. Neither is a global ordering guarantee. |
 | Other shared gates | Unvalidated | Do not infer support from the representative saturation and cache tests. |
 
@@ -47,11 +47,22 @@ That multiplication does not make every gate global:
   be interpreted as an absolute deployment-wide request limit.
 - Metric gates read the same signal independently. Cache timing can let several
   replicas act on one observation, and `endpoint-scrape` multiplies scrape load
-  by the replica count. The cache test demonstrates that an uncached gate stops
-  after the source closes while replicas with a cached open reading continue
-  admitting work until their individual cache entries expire. Overshoot grows
-  with replica count, downstream throughput, and cache TTL; it is not bounded
-  by the configured worker count alone.
+  by the replica count. With an aligned cache and a fixed peak gate-evaluation
+  rate `A` per replica, the deterministic test observes approximately
+  `replicas × A × cache TTL` stale-open admission opportunities after the
+  source closes. Actual extra dispatches also depend on queue availability,
+  workers, request latency, and cache phase, so this relation is planning
+  guidance rather than a strict production bound.
+
+  There is no workload-independent safe TTL. If at most `B` stale-open
+  opportunities are tolerable at `N` replicas, start with
+  `TTL <= B / (N × A)` and validate it at the deployment's peak evaluation
+  rate. Use `0s` when rapid closure matters and the metric backend can sustain
+  one query per evaluation; otherwise choose the smallest TTL that meets the
+  backend-load budget. The default `5s` can preserve an open reading for up to
+  five seconds in every replica and is not an aggregate safety bound. The
+  `endpoint-scrape` counted-admission mode is an exception: it requires a
+  positive TTL because the TTL defines its reading interval.
 - Gate-wait state and merge-policy state live in each process. Fairness is
   therefore per replica unless a shared mechanism explicitly provides a global
   guarantee.

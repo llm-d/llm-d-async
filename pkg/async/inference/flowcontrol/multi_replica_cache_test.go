@@ -48,17 +48,23 @@ func (s *sharedMetricSignal) queryCount() int {
 	return s.queries
 }
 
-func TestMetricGateCacheOvershootMultipliesAcrossReplicas(t *testing.T) {
-	const attemptsPerReplica = 4
+func TestMetricGateStaleAdmissionOpportunitiesScaleWithReplicasAndTTL(t *testing.T) {
+	const (
+		admissionCadence = 10 * time.Millisecond
+		maxTTL           = 80 * time.Millisecond
+	)
 	for _, replicas := range []int{1, 2, 3} {
 		for _, cacheTTL := range []time.Duration{20 * time.Millisecond, 80 * time.Millisecond} {
 			t.Run(fmt.Sprintf("replicas=%d/ttl=%s", replicas, cacheTTL), func(t *testing.T) {
 				ctx := context.Background()
+				now := time.Unix(1_000, 0)
 				signal := &sharedMetricSignal{value: 1}
 				gates := make([]*MetricDispatchGate, 0, replicas)
 				for range replicas {
 					// Each process has its own cache around the same shared metric signal.
-					gates = append(gates, NewMetricDispatchGate(NewCachedMetricSource(signal, cacheTTL), 0.2, 0))
+					cached := NewCachedMetricSource(signal, cacheTTL)
+					cached.now = func() time.Time { return now }
+					gates = append(gates, NewMetricDispatchGate(cached, 0.2, 0))
 				}
 
 				for i, gate := range gates {
@@ -70,33 +76,29 @@ func TestMetricGateCacheOvershootMultipliesAcrossReplicas(t *testing.T) {
 					t.Fatalf("initial source queries = %d, want %d", got, replicas)
 				}
 
-				// The shared signal closes, but each replica can continue admitting from
-				// its independently cached open reading until that cache expires.
+				// The shared signal closes at t=0. Give every replica one admission
+				// opportunity per cadence while advancing a deterministic clock. A longer
+				// TTL must therefore produce proportionally more stale-open decisions.
 				signal.set(0)
 				admitted := 0
-				for _, gate := range gates {
-					for range attemptsPerReplica {
+				for elapsed := time.Duration(0); elapsed < maxTTL; elapsed += admissionCadence {
+					for _, gate := range gates {
 						if gate.Budget(ctx) > 0 {
 							admitted++
 						}
 					}
+					now = now.Add(admissionCadence)
 				}
-				wantOvershoot := replicas * attemptsPerReplica
-				if admitted != wantOvershoot {
-					t.Fatalf("cached admissions after source closure = %d, want %d", admitted, wantOvershoot)
-				}
-				if got := signal.queryCount(); got != replicas {
-					t.Fatalf("source queries inside TTL = %d, want %d", got, replicas)
+				wantStaleAdmissions := replicas * int(cacheTTL/admissionCadence)
+				if admitted != wantStaleAdmissions {
+					t.Fatalf("stale admission opportunities after source closure = %d, want %d", admitted, wantStaleAdmissions)
 				}
 
-				time.Sleep(cacheTTL + 25*time.Millisecond)
+				// At maxTTL both cache variants have observed the closed source.
 				for i, gate := range gates {
 					if got := gate.Budget(ctx); got != 0 {
-						t.Fatalf("replica %d budget after cache expiry = %v, want 0", i, got)
+						t.Fatalf("replica %d budget at t=%s = %v, want 0", i, maxTTL, got)
 					}
-				}
-				if got := signal.queryCount(); got != 2*replicas {
-					t.Fatalf("source queries after expiry = %d, want %d", got, 2*replicas)
 				}
 			})
 		}
