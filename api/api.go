@@ -139,6 +139,8 @@ const (
 	ErrCodeGateError          = "GATE_ERROR"
 	ErrCodeInferenceError     = "INFERENCE_ERROR"
 	ErrCodeInvalidRequest     = "INVALID_REQUEST"
+	ErrCodeAuthError          = "AUTH_ERROR"
+	ErrCodeParseError         = "PARSE_ERROR"
 	ErrCodePayloadUnavailable = "PAYLOAD_UNAVAILABLE"
 )
 

@@ -202,7 +202,7 @@ Results are written to the result queue/topic with the following structure:
 | `payload_encoding` | string | Absent when `payload` is the body itself. `base64` when the body was not valid UTF-8 (audio, images) and `payload` holds its standard base64. Go consumers can call `ResultMessage.Body()`. |
 | `content_type` | string | The inference response's `Content-Type` header, when it had one. |
 | `headers` | object | Inference response headers matching `--result-header-prefixes` (chart: `ap.resultHeaderPrefixes`), keyed by lowercase name. Repeated headers are joined with `, `. Absent when none match. |
-| `error_code` | string | Set for non-HTTP failures (when `status_code` is absent): `DEADLINE_EXCEEDED`, `CANCELLED`, `GATE_DROPPED`, `GATE_ERROR`, `INFERENCE_ERROR`, `INVALID_REQUEST`, `PAYLOAD_UNAVAILABLE`. A response larger than `--max-response-bytes` (chart: `ap.maxResponseBytes`) is not retried and yields `INFERENCE_ERROR`. |
+| `error_code` | string | Set for non-HTTP failures (when `status_code` is absent): `DEADLINE_EXCEEDED`, `CANCELLED`, `GATE_DROPPED`, `GATE_ERROR`, `INFERENCE_ERROR`, `INVALID_REQUEST`, `AUTH_ERROR`, `PARSE_ERROR`, `PAYLOAD_UNAVAILABLE`. See [request transform failures](request-body-transforms.md#failures) for the category mapping. A response larger than `--max-response-bytes` (chart: `ap.maxResponseBytes`) is not retried and yields `INFERENCE_ERROR`. |
 | `error_message` | string | Human-readable description accompanying `error_code` |
 
 `--max-response-bytes` limits the response body before encoding. A base64-encoded body is about 4/3 of that size on the result transport, so size the limit to what the transport can deliver:

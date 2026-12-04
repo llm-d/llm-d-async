@@ -50,7 +50,9 @@ type RequestTransform interface {
 	//
 	// An error whose chain contains an api.InferenceError with a retryable
 	// category (RATE_LIMIT, SERVER_ERROR) makes the worker retry the message
-	// with backoff. Any other error fails it as an invalid request.
+	// with backoff. AUTH_ERROR and PARSE_ERROR produce result codes of the
+	// same name. INVALID_REQ or a missing category yields INVALID_REQUEST.
+	// Other categories yield INFERENCE_ERROR.
 	Transform(payload []byte, metadata map[string]string) (body []byte, contentType string, handled bool, err error)
 }
 
