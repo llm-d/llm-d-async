@@ -40,15 +40,19 @@ func (g *TierPriorityAdmissionGate) Apply(ctx context.Context, msg *api.Internal
 		return pipeline.Verdict{}, fmt.Errorf("saturation gate failed: %w", err)
 	}
 
-	isSaturated := satRes.Action == pipeline.ActionRefuse
-
-	if !isSaturated {
+	switch satRes.Action {
+	case pipeline.ActionContinue:
 		return pipeline.Continue(), nil
+	case pipeline.ActionDrop:
+		// The inner gate already decided this request's outcome.
+		return satRes, nil
 	}
 
+	// Refuse and Wait both mean the pool has no room for this request. Keep
+	// the inner gate's reason so the decision is counted under its cause.
 	classification := msg.GetClassification()
 	if classification == api.ClassificationReserved {
-		return pipeline.Wait(), nil
+		return pipeline.Wait().WithReason(satRes.Reason), nil
 	}
 
 	tier := ""
@@ -65,5 +69,5 @@ func (g *TierPriorityAdmissionGate) Apply(ctx context.Context, msg *api.Internal
 		return pipeline.Drop(result), nil
 	}
 
-	return pipeline.Refuse(), nil
+	return pipeline.Refuse().WithReason(satRes.Reason), nil
 }
