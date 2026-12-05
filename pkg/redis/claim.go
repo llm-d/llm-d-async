@@ -447,7 +447,9 @@ func (r *RedisSortedSetFlow) heartbeatInterval() time.Duration {
 // heartbeatClaims renews every held claim so slow-but-alive work is not
 // treated as dead. Acked/released ids leave the map and are skipped.
 // Any result other than 1 (0 = missing, -1 = stolen) means the handle is
-// stale and is deleted to prevent leaks and wasted renewals.
+// stale and is deleted to prevent leaks and wasted renewals. Only the renewed
+// handle is deleted: if this instance claimed the request again while the
+// renewal was in flight, the map holds the new handle, which must survive.
 func (r *RedisSortedSetFlow) heartbeatClaims(ctx context.Context) {
 	logger := log.FromContext(ctx)
 	r.claimTokens.Range(func(key, value any) bool {
@@ -466,7 +468,7 @@ func (r *RedisSortedSetFlow) heartbeatClaims(ctx context.Context) {
 			return true
 		}
 		if res != 1 {
-			r.claimTokens.Delete(id)
+			r.claimTokens.CompareAndDelete(id, h)
 		}
 		return true
 	})
