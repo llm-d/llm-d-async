@@ -134,10 +134,13 @@ func TestPubSubConfigQueueNamesMustBeUnique(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := LoadPubSubConfig([]byte(tc.json))
+			cfg, err := LoadPubSubConfig([]byte(tc.json))
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("LoadPubSubConfig: %v", err)
+				}
+				if len(cfg.Queues) != 2 {
+					t.Fatalf("loaded %d queues, want 2", len(cfg.Queues))
 				}
 				return
 			}
