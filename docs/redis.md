@@ -29,20 +29,24 @@ A queued request takes about the length of its JSON plus 140 bytes (measured on 
 
 The Bitnami charts default to the `nano` resources preset, a 192Mi memory limit, which is below a 512mb `maxmemory`. The examples set the container limit to 1Gi, twice `maxmemory`, to leave room for the pages an AOF rewrite copies.
 
-Redis, Bitnami chart:
-
-```bash
-helm install redis bitnami/redis -n redis --create-namespace --set auth.enabled=false \
-    --set master.resources.requests.memory=1Gi --set master.resources.limits.memory=1Gi \
-    --set-json 'master.extraFlags=["--maxmemory 512mb","--maxmemory-policy noeviction"]'
-kubectl exec -n redis redis-master-0 -- redis-cli CONFIG GET 'maxmemory*'
-```
+The charts also default to `architecture: replication`, which adds three replicas that keep the `nano` limit and get no `maxmemory`. Replicas hold the full dataset, so they would be OOM-killed long before the primary reaches `maxmemory`. The processor talks only to the primary, so the examples set `architecture=standalone`; if you keep replicas, give them the same container limit with `replica.resources.*`.
 
 Valkey, Bitnami chart. The chart prefixes its names with `<release>-valkey` when the release name does not contain `valkey`, so the Service here is `redis-valkey-primary`:
 
 ```bash
 helm install redis bitnami/valkey -n redis --create-namespace --set auth.enabled=false \
+    --set architecture=standalone \
     --set primary.resources.requests.memory=1Gi --set primary.resources.limits.memory=1Gi \
     --set-json 'primary.extraFlags=["--maxmemory 512mb","--maxmemory-policy noeviction"]'
 kubectl exec -n redis redis-valkey-primary-0 -- valkey-cli CONFIG GET 'maxmemory*'
+```
+
+Redis, Bitnami chart, as the alternative. It installs Redis 8, which is not BSD-licensed (see [Licensing](transports.md#licensing)):
+
+```bash
+helm install redis bitnami/redis -n redis --create-namespace --set auth.enabled=false \
+    --set architecture=standalone \
+    --set master.resources.requests.memory=1Gi --set master.resources.limits.memory=1Gi \
+    --set-json 'master.extraFlags=["--maxmemory 512mb","--maxmemory-policy noeviction"]'
+kubectl exec -n redis redis-master-0 -- redis-cli CONFIG GET 'maxmemory*'
 ```
