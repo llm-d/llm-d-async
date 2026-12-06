@@ -107,3 +107,43 @@ func TestSortedSetConfigEmptyQueuesOnlyAllowedForReload(t *testing.T) {
 		t.Fatalf("reload loader rejected empty queue set: %v", err)
 	}
 }
+
+// Each pub/sub queue entry opens its own SUBSCRIBE, so a repeated queue_name
+// would deliver every published message to two consumers and run inference twice.
+func TestPubSubConfigQueueNamesMustBeUnique(t *testing.T) {
+	cases := []struct {
+		name    string
+		json    string
+		wantErr string
+	}{
+		{
+			name: "distinct queue names are accepted",
+			json: `{"url":"redis://localhost:6379","queues":[{"queue_name":"a","igw_base_url":"http://gw"},{"queue_name":"b","igw_base_url":"http://gw"}]}`,
+		},
+		{
+			name:    "repeated queue name is rejected",
+			json:    `{"url":"redis://localhost:6379","queues":[{"queue_name":"a","igw_base_url":"http://gw"},{"queue_name":"a","igw_base_url":"http://other"}]}`,
+			wantErr: `duplicate queue_name "a"`,
+		},
+		{
+			name:    "repeat is found after other queues",
+			json:    `{"url":"redis://localhost:6379","queues":[{"queue_name":"a","igw_base_url":"http://gw"},{"queue_name":"b","igw_base_url":"http://gw"},{"queue_name":"a","igw_base_url":"http://gw"}]}`,
+			wantErr: `duplicate queue_name "a"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadPubSubConfig([]byte(tc.json))
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("LoadPubSubConfig: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("LoadPubSubConfig error = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
