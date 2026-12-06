@@ -1474,13 +1474,21 @@ func (r *RedisSortedSetFlow) retryMover(ctx context.Context) {
 				if queueName == "" {
 					queueName = r.fallbackRequestQueue()
 				}
-				if err := r.rdb.ZAdd(ctx, queueName, redis.Z{
-					Score:  ir.QueueScore(),
-					Member: member,
-				}).Err(); err != nil {
+				// The member is now in neither sorted set. retryRedisOp goes on
+				// with an uncancelled context once StopConsuming cancels ctx, so
+				// the move is finished or rolled back: Shutdown drops the claims
+				// of parked retries, which would leave no other copy.
+				if err := retryRedisOp(ctx, func(ctx context.Context) error {
+					return r.rdb.ZAdd(ctx, queueName, redis.Z{
+						Score:  ir.QueueScore(),
+						Member: member,
+					}).Err()
+				}); err != nil {
 					logger.V(logutil.DEFAULT).Error(err, "Failed to re-enter due retry", "queue", queueName)
 					// Put it back in the retry queue so it is not lost.
-					_ = r.rdb.ZAdd(ctx, r.retryQueue(), redis.Z{Score: now, Member: member}).Err()
+					_ = retryRedisOp(ctx, func(ctx context.Context) error {
+						return r.rdb.ZAdd(ctx, r.retryQueue(), redis.Z{Score: now, Member: member}).Err()
+					})
 				}
 			}
 		}

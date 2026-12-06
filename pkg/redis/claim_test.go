@@ -276,6 +276,54 @@ func TestShutdown_ParkedRetryIsDispatchedOnce(t *testing.T) {
 	}
 }
 
+// StopConsuming cancels the retry mover. A retry it has already removed from
+// the retry queue must still reach its request queue: Shutdown then drops the
+// parked claim, so the moved copy is the only one left.
+func TestRetryMover_CancelAfterRemoveStillMovesRetry(t *testing.T) {
+	_, rdb, ctx, flow := newClaimTestFlow(t)
+	_, member := claimEnvelope(t, "r1", testDeadline)
+	rdb.ZAdd(ctx, flow.retryQueue(), redis.Z{Score: float64(time.Now().Unix() - 1), Member: member})
+
+	moverCtx, stopMover := context.WithCancel(ctx)
+	defer stopMover()
+	rdb.AddHook(cancelAfterZRem{key: flow.retryQueue(), cancel: stopMover})
+	done := make(chan struct{})
+	go func() { defer close(done); flow.retryMover(moverCtx) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the retry mover did not take the due retry")
+	}
+
+	if err := rdb.ZScore(ctx, "q", member).Err(); err != nil {
+		left, _ := rdb.ZCard(ctx, flow.retryQueue()).Result()
+		t.Fatalf("the retry is not in its request queue (%v, %d left in the retry queue): cancelling the mover between ZREM and ZADD lost it", err, left)
+	}
+}
+
+// cancelAfterZRem cancels the retry mover's context as soon as its ZREM of key
+// returns, the window in which StopConsuming can land.
+type cancelAfterZRem struct {
+	key    string
+	cancel context.CancelFunc
+}
+
+func (h cancelAfterZRem) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h cancelAfterZRem) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if args := cmd.Args(); cmd.Name() == "zrem" && len(args) > 1 && args[1] == h.key {
+			h.cancel()
+		}
+		return err
+	}
+}
+
+func (h cancelAfterZRem) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
 func TestRenewClaim_ExtendsLiveAndIgnoresMissing(t *testing.T) {
 	_, rdb, ctx, flow := newClaimTestFlow(t)
 
