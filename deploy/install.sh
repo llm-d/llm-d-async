@@ -429,12 +429,13 @@ deploy_redis() {
 
     # fullnameOverride names the Service after the release; the chart would
     # otherwise append "-valkey". Persistence and AOF keep queued requests
-    # across a pod restart.
+    # across a pod restart. maxmemory with noeviction makes writes fail at the
+    # limit instead of dropping keys (docs/redis.md).
     helm upgrade -i "$REDIS_RELEASE_NAME" valkey --repo "$VALKEY_CHART_REPO" --version "$VALKEY_CHART_VERSION" \
         -n $REDIS_NS --create-namespace \
         --set fullnameOverride="$REDIS_RELEASE_NAME" \
         --set persistence.enabled=true --set persistence.size=1Gi \
-        --set-string extraConfig="appendonly yes"
+        --set-string extraConfig=$'appendonly yes\nmaxmemory 512mb\nmaxmemory-policy noeviction'
 
     # Create a secret with the Redis-protocol URL in the AP namespace so the llm-d-async can connect
     local redis_url="redis://${REDIS_RELEASE_NAME}.${REDIS_NS}.svc.cluster.local:6379"
