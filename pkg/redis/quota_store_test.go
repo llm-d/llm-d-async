@@ -237,6 +237,134 @@ func TestQuotaStoreReleaseRetryAfterLostReplyReturnsOneSlot(t *testing.T) {
 	})
 }
 
+type quotaEvalClient struct {
+	redis.UniversalClient
+	eval func(context.Context, string, []string, ...any) *redis.Cmd
+}
+
+func (c quotaEvalClient) Eval(ctx context.Context, script string, keys []string, args ...any) *redis.Cmd {
+	return c.eval(ctx, script, keys, args...)
+}
+
+func TestQuotaStoreCanceledAcquireSkipsEval(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	evals := 0
+	store := NewQuotaStore(quotaEvalClient{eval: func(context.Context, string, []string, ...any) *redis.Cmd {
+		evals++
+		return redis.NewCmdResult(nil, context.Canceled)
+	}}, time.Minute)
+
+	release, ok, err := store.AcquireSlot(ctx, "quota:k", 2)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, ok)
+	require.Nil(t, release)
+	require.Zero(t, evals, "neither acquire nor rollback should call Redis")
+}
+
+func TestQuotaStoreFailedIncrementMarksGuardAborted(t *testing.T) {
+	const key = "quota:k"
+	store, mr := newQuotaStore(t, time.Minute)
+	// This parses as a Lua number below the limit, but Redis INCR rejects it.
+	require.NoError(t, mr.Set(key, "1.5"))
+
+	client := store.rdb
+	evals := 0
+	store.rdb = quotaEvalClient{UniversalClient: client, eval: func(
+		ctx context.Context, script string, keys []string, args ...any,
+	) *redis.Cmd {
+		evals++
+		result := client.Eval(ctx, script, keys, args...)
+		if evals == 1 {
+			require.Error(t, result.Err())
+			guard, err := mr.Get(keys[1])
+			require.NoError(t, err)
+			require.Equal(t, "0", guard, "the acquire must abort its guard before rollback")
+		}
+		return result
+	}}
+
+	release, ok, err := store.AcquireSlot(context.Background(), key, 2)
+	require.Error(t, err)
+	require.False(t, ok)
+	require.Nil(t, release)
+	require.Equal(t, 2, evals)
+	count, err := mr.Get(key)
+	require.NoError(t, err)
+	require.Equal(t, "1.5", count)
+}
+
+func TestQuotaStoreFailedAcquireReturnsOnlyItsSlot(t *testing.T) {
+	const key = "quota:k"
+	const ttl = 10 * time.Second
+	for _, tc := range []struct {
+		name    string
+		applied bool
+		expired bool
+	}{
+		{name: "grant", applied: true},
+		{name: "no grant"},
+		{name: "expired counter", applied: true, expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, mr := newQuotaStore(t, ttl)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			_, ok, err := store.AcquireSlot(ctx, key, 2)
+			require.NoError(t, err)
+			require.True(t, ok)
+
+			var acquire func() *redis.Cmd
+			client := quotaEvalClient{UniversalClient: store.rdb, eval: func(
+				ctx context.Context, script string, keys []string, args ...any,
+			) *redis.Cmd {
+				if acquire != nil {
+					require.NoError(t, ctx.Err(), "cleanup must outlive the canceled acquire")
+					deadline, hasDeadline := ctx.Deadline()
+					require.True(t, hasDeadline, "cleanup must have its own deadline")
+					require.LessOrEqual(t, time.Until(deadline), quotaRollbackTimeout)
+					result := store.rdb.Eval(ctx, script, keys, args...)
+					require.NoError(t, result.Err())
+					require.NoError(t, store.rdb.Eval(ctx, script, keys, args...).Err(), "cleanup can be retried")
+					return result
+				}
+
+				acquire = func() *redis.Cmd {
+					return store.rdb.Eval(context.Background(), script, keys, args...)
+				}
+				if tc.applied {
+					result, err := acquire().Int64()
+					require.NoError(t, err)
+					require.EqualValues(t, 1, result)
+				}
+				if tc.expired {
+					mr.FastForward(ttl)
+					_, ok, err := store.AcquireSlot(ctx, key, 2)
+					require.NoError(t, err)
+					require.True(t, ok)
+				}
+
+				cancel()
+				return redis.NewCmdResult(nil, context.Canceled)
+			}}
+			release, ok, err := NewQuotaStore(client, ttl).AcquireSlot(ctx, key, 2)
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, ok)
+			require.Nil(t, release)
+
+			if !tc.applied {
+				result, err := acquire().Int64()
+				require.NoError(t, err)
+				require.Zero(t, result, "a late acquire must not take a slot")
+			}
+			count, err := mr.Get(key)
+			require.NoError(t, err)
+			require.Equal(t, "1", count, "the other holder keeps its slot")
+		})
+	}
+}
+
 func TestQuotaStoreAdmitRetryAfterLostReplyAtTheLastTokenIsAdmitted(t *testing.T) {
 	forEachClientLosingAReply(t, func(t *testing.T, store *QuotaStore, mr *miniredis.Miniredis, armed *atomic.Bool) {
 		ctx := context.Background()
