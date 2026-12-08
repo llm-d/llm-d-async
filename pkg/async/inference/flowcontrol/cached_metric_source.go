@@ -28,6 +28,7 @@ import (
 type CachedMetricSource struct {
 	source MetricSource
 	ttl    time.Duration
+	now    func() time.Time
 
 	queryLock chan struct{}
 
@@ -42,6 +43,7 @@ func NewCachedMetricSource(source MetricSource, ttl time.Duration) *CachedMetric
 	return &CachedMetricSource{
 		source:    source,
 		ttl:       ttl,
+		now:       time.Now,
 		queryLock: make(chan struct{}, 1),
 	}
 }
@@ -62,7 +64,7 @@ func (c *CachedMetricSource) Query(ctx context.Context) ([]Sample, error) {
 		return nil, fmt.Errorf("waiting for metric refresh: %w", ctx.Err())
 	}
 
-	now := time.Now()
+	now := c.now()
 	if now.Before(c.expiry) {
 		return c.samples, c.err
 	}

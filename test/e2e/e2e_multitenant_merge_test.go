@@ -31,9 +31,9 @@ const (
 func makeTeamMessages(team string, n int) []api.RequestMessage {
 	msgs := make([]api.RequestMessage, 0, n)
 	for i := 0; i < n; i++ {
-		m := makeRequestMessage(fmt.Sprintf("%s-%d", team, i), 5*time.Minute)
+		m := makeTrackedRequestMessage(fmt.Sprintf("%s-%02d", team, i), 5*time.Minute)
 		m.Metadata = map[string]string{"team": team}
-		m.Payload = testPayload(map[string]any{"model": "food-review", "prompt": "hi", "max_tokens": 64})
+		m.Payload = testPayload(map[string]any{"model": "test-model", "prompt": "hi", "max_tokens": 64})
 		msgs = append(msgs, m)
 	}
 	return msgs

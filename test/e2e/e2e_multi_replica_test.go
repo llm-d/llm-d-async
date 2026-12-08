@@ -582,7 +582,11 @@ func deleteAsyncPod(name string) {
 }
 
 func assertWorkerLimits(instance string, replicas, workers int) {
-	podQuery := fmt.Sprintf(`max by (pod) (llm_d_async_async_pool_worker_limit{job="async-processors",pod=~"%s-.*"})`, instance)
+	pods := asyncPodNames(instance)
+	gomega.ExpectWithOffset(1, pods).To(gomega.HaveLen(replicas),
+		"Kubernetes must report the expected number of current running pods")
+	podMatcher := podNameMatcher(pods)
+	podQuery := fmt.Sprintf(`max by (pod) (llm_d_async_async_pool_worker_limit{job="async-processors",pod=~"%s"})`, podMatcher)
 	gomega.EventuallyWithOffset(1, func() bool {
 		values := queryPromVectorByLabel(promURL, podQuery, "pod")
 		if len(values) != replicas {
@@ -596,7 +600,7 @@ func assertWorkerLimits(instance string, replicas, workers int) {
 		return true
 	}, 30*time.Second, time.Second).Should(gomega.BeTrue(), "each ready pod must report W workers")
 
-	aggregateQuery := fmt.Sprintf(`sum(llm_d_async_async_pool_worker_limit{job="async-processors",pod=~"%s-.*"})`, instance)
+	aggregateQuery := fmt.Sprintf(`sum(llm_d_async_async_pool_worker_limit{job="async-processors",pod=~"%s"})`, podMatcher)
 	gomega.EventuallyWithOffset(1, func() float64 {
 		return queryProm(promURL, aggregateQuery)
 	}, 30*time.Second, time.Second).Should(gomega.Equal(float64(replicas*workers)),
@@ -629,9 +633,6 @@ func assertPodsInFlightAtCapacity(instance string, pods []string, workers int) {
 	inflightMetric := "llm_d_async_async_inflight_requests"
 	gomega.EventuallyWithOffset(1, func() bool {
 		inflight := asyncMetricByPod(instance, inflightMetric)
-		if len(inflight) != len(pods) {
-			return false
-		}
 		for _, pod := range pods {
 			if inflight[pod] != float64(workers) {
 				return false
@@ -641,11 +642,20 @@ func assertPodsInFlightAtCapacity(instance string, pods []string, workers int) {
 	}, 30*time.Second, time.Second).Should(gomega.BeTrue(),
 		"per-pod in-flight metrics must show W active dispatches")
 
-	aggregateQuery := fmt.Sprintf(`sum(llm_d_async_async_inflight_requests{job="async-processors",pod=~"%s-.*"})`, instance)
+	podMatcher := podNameMatcher(pods)
+	aggregateQuery := fmt.Sprintf(`sum(llm_d_async_async_inflight_requests{job="async-processors",pod=~"%s"})`, podMatcher)
 	gomega.EventuallyWithOffset(1, func() float64 {
 		return queryProm(promURL, aggregateQuery)
 	}, 30*time.Second, time.Second).Should(gomega.Equal(float64(len(pods)*workers)),
 		"aggregate in-flight metric must equal N x W")
+}
+
+func podNameMatcher(pods []string) string {
+	quotedPods := make([]string, 0, len(pods))
+	for _, pod := range pods {
+		quotedPods = append(quotedPods, regexp.QuoteMeta(pod))
+	}
+	return strings.Join(quotedPods, "|")
 }
 
 func assertPodCountersAdvanced(instance string, baseline map[string]float64, replicas int) {

@@ -1,0 +1,38 @@
+ap:
+  imagePullPolicy: Never
+  prometheusCacheTTL: "0s"
+  requestMergePolicyConfig:
+    type: "random-robin"
+  workerPools:
+    - id: "shared"
+      workers: 1
+  transport: redis-sortedset
+  transportConfig:
+    result_queue_name: "multi-fairness-results"
+    poll_interval_ms: 100
+    batch_size: 4
+    queues:
+      - queue_name: "multi-fairness-a"
+        worker_pool_id: "shared"
+        request_path_url: "/v1/completions"
+        igw_base_url: "http://envoy.e2e-integration.svc.cluster.local:8081"
+        gate_type: "redis"
+        gate_params:
+          address: "redis.e2e-integration.svc.cluster.local:6379"
+          budget_key: "multi-fairness-budget"
+      - queue_name: "multi-fairness-b"
+        worker_pool_id: "shared"
+        request_path_url: "/v1/completions"
+        igw_base_url: "http://envoy.e2e-integration.svc.cluster.local:8081"
+        gate_type: "redis"
+        gate_params:
+          address: "redis.e2e-integration.svc.cluster.local:6379"
+          budget_key: "multi-fairness-budget"
+  metrics:
+    enabled: true
+    port: 9090
+    secure: false
+  redis:
+    url: "redis://redis.e2e-integration.svc.cluster.local:6379"
+  modelServerMonitor:
+    enabled: false

@@ -14,7 +14,14 @@ participating in validation and can tolerate the limitations below.
 | `sql` | Unvalidated/experimental | Partition rebalance, handoff, and concurrent startup are not covered yet. |
 | `redis-pubsub` | Unsupported | The transport is deprecated and is intentionally excluded from multi-replica validation. |
 | `prometheus-saturation` | Validation in progress | A representative metric-gate E2E verifies that three replicas leave the full batch pending and unclaimed, then complete it when saturation clears. |
-| Other shared and metric gates | Unvalidated | Do not infer support from the representative saturation test. |
+| `redis` budget | Validation in progress | Every replica observes the same budget key. The value is a normalized per-replica dispatch budget, not an absolute deployment-wide request limit. |
+| `redis-leased-rate` | Validation in progress | Three replicas share one Redis token bucket; the E2E checks a deployment-wide rate, bounded burst, and an explicit deployment-wide pause. |
+| `redis-quota` | Validation in progress | Three replicas share concurrency slots and rate-window admissions for the same attribute value. Scaling replicas does not multiply either limit. |
+| `local-max-concurrency` | Validation in progress | The E2E checks the intentionally local limit at two and three replicas; deployment capacity is `replicas × limit`. |
+| Other metric gates | Unvalidated | Do not infer an overshoot bound from the representative saturation test. |
+| Metric-gate cache behavior | Validation in progress | A deterministic 1/2/3-replica matrix at two cache TTLs closes one shared signal, holds the admission-opportunity cadence constant, and counts stale-open decisions until each cache expires. A separate endpoint-scrape test quantifies replica-multiplied source load and the cache bound. These are gate-decision measurements, not a production dispatch-rate benchmark. |
+| Cross-replica merge fairness | Validation in progress | Balanced workloads verify early progress with three independent random-robin policies and strong early reserved-tier progress with three independent tier-priority policies. Neither is a global ordering guarantee. |
+| Other shared gates | Unvalidated | Do not infer support from the representative saturation and cache tests. |
 
 The chart intentionally keeps the Deployment at one replica while this matrix
 is incomplete. The E2E suite scales its dedicated test Deployment directly; it
@@ -30,16 +37,40 @@ The multi-replica E2E verifies the aggregate
 That multiplication does not make every gate global:
 
 - `local-max-concurrency` is per replica, so its effective deployment limit is
-  `N × max_concurrency`.
-- Redis-backed shared gates coordinate through Redis, but each gate's precise
-  aggregate semantics still need an explicit matrix result.
+  `N × max_concurrency`. Scaling a deployment changes that effective limit.
+- `redis-leased-rate` and `redis-quota` keep their counters in Redis. Replicas
+  using the same control/state or quota keys therefore share one absolute
+  rate, burst, concurrency, or rate-window limit. Scaling replicas does not
+  reset or multiply those limits.
+- The plain `redis` gate distributes a normalized budget read from one key.
+  Each replica applies that budget to its own dequeue capacity, so it must not
+  be interpreted as an absolute deployment-wide request limit.
 - Metric gates read the same signal independently. Cache timing can let several
   replicas act on one observation, and `endpoint-scrape` multiplies scrape load
-  by the replica count. The representative saturation test proves coordinated
-  stop/resume behavior, not a bound on overshoot for every metric gate.
+  by the replica count. With an aligned cache and a fixed peak gate-evaluation
+  rate `A` per replica, the deterministic test observes approximately
+  `replicas × A × cache TTL` stale-open admission opportunities after the
+  source closes. Actual extra dispatches also depend on queue availability,
+  workers, request latency, and cache phase, so this relation is planning
+  guidance rather than a strict production bound.
+
+  There is no workload-independent safe TTL. If at most `B` stale-open
+  opportunities are tolerable at `N` replicas, start with
+  `TTL <= B / (N × A)` and validate it at the deployment's peak evaluation
+  rate. Use `0s` when rapid closure matters and the metric backend can sustain
+  one query per evaluation; otherwise choose the smallest TTL that meets the
+  backend-load budget. The default `5s` can preserve an open reading for up to
+  five seconds in every replica and is not an aggregate safety bound. The
+  `endpoint-scrape` counted-admission mode is an exception: it requires a
+  positive TTL because the TTL defines its reading interval.
 - Gate-wait state and merge-policy state live in each process. Fairness is
   therefore per replica unless a shared mechanism explicitly provides a global
   guarantee.
+
+The Redis-backed guarantees above assume the server preserves gate and transport
+state as required by the [Redis deployment requirements](../redis.md), especially
+`maxmemory-policy noeviction`. The E2E evidence uses one standalone Redis or
+Valkey server; it does not cover Redis Cluster or Sentinel deployments.
 
 ## Ordering
 
@@ -53,6 +84,17 @@ Consequently, earlier-deadline work is selected first from the broker, but
 strict result ordering is not guaranteed across replicas. Requests with equal
 deadlines may complete in any order. Applications that require ordered output
 must reorder results using application-level sequence data.
+
+Random-robin selection is also local to each processor. Under a continuously
+backlogged, balanced two-queue workload, the multi-replica E2E requires both
+queues to make progress in the early half of completions. It intentionally does
+not assert an exact global ratio or ordering: independent replicas, request
+latency, and scheduler timing can change the combined completion order.
+
+The same limitation applies to `tier-priority`: each processor prioritizes its
+own buffered lanes. The E2E therefore checks aggregate early progress for
+reserved traffic and exact completion, not a strict deployment-wide ordering
+between reserved and overflow traffic.
 
 ## Failure and scaling behavior under test
 
