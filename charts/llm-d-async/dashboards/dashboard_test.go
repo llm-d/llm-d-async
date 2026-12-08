@@ -40,6 +40,10 @@ func TestSharedStateDashboardQueriesDeduplicateReplicas(t *testing.T) {
 	deadlineQueries := 0
 	backlogQueries := 0
 	for _, expression := range expressions {
+		if strings.Contains(expression, "llm_d_async_") &&
+			!strings.Contains(expression, `llm_d_async_instance=~"$instance"`) {
+			t.Errorf("Async Processor dashboard query must expose the release selector: %s", expression)
+		}
 		if strings.Contains(expression, "llm_d_async_async_deadline_proximity_millis_bucket") {
 			deadlineQueries++
 			if !strings.Contains(expression, "max by (le, queue_id, queue_name, pool_name)") {
