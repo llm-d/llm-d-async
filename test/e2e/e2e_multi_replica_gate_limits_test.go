@@ -158,10 +158,7 @@ var _ = ginkgo.Describe("Multi-replica gate limits E2E", ginkgo.Ordered, func() 
 		}, 2*time.Second, 200*time.Millisecond).Should(gomega.Equal(int64(0)))
 
 		gomega.Expect(rdb.Set(ctx, multiReplicaBudgetKey, "1", 0).Err()).To(gomega.Succeed())
-		gomega.Eventually(func() float64 {
-			return aggregateInflightForInstance(multiReplicaInstance, multiReplicaRequestQueue)
-		}, 30*time.Second, 250*time.Millisecond).Should(gomega.Equal(float64(len(pods)*multiReplicaWorkers)),
-			"a full normalized budget must expose two in-flight requests per ready replica in aggregate")
+		assertPodsInflightForQueue(pods, multiReplicaRequestQueue, multiReplicaWorkers)
 		assertExactTerminalResults(ctx, "multi-budget-", requests, 30*time.Second)
 		assertSimulatorDispatchesExactlyOnce("multi-budget-", requests)
 	})
@@ -210,24 +207,39 @@ func quotaCounter(ctx context.Context, key string) int64 {
 	return value
 }
 
-func aggregateInflight(queue string) float64 {
-	return aggregateInflightForInstance(multiGateInstance, queue)
-}
-
-func aggregateInflightForInstance(instance, queue string) float64 {
-	query := fmt.Sprintf(`sum(llm_d_async_async_inflight_requests{job="async-processors",pod=~"%s-.*",queue_name=%q})`, instance, queue)
+func aggregateInflightForPods(pods []string, queue string) float64 {
+	query := fmt.Sprintf(`sum(llm_d_async_async_inflight_requests{job="async-processors",pod=~"%s",queue_name=%q})`, podNameMatcher(pods), queue)
 	return queryProm(promURL, query)
 }
 
 func assertAggregateInflight(queue string, want int) {
+	pods := asyncPodNames(multiGateInstance)
 	gomega.EventuallyWithOffset(1, func() float64 {
-		return aggregateInflight(queue)
+		return aggregateInflightForPods(pods, queue)
 	}, 15*time.Second, 250*time.Millisecond).Should(gomega.Equal(float64(want)))
 }
 
 func assertAggregateInflightNeverExceeds(queue string, limit int, duration time.Duration) {
+	pods := asyncPodNames(multiGateInstance)
 	gomega.ConsistentlyWithOffset(1, func() bool {
-		value := aggregateInflight(queue)
+		value := aggregateInflightForPods(pods, queue)
 		return math.IsNaN(value) || value <= float64(limit)
 	}, duration, 250*time.Millisecond).Should(gomega.BeTrue())
+}
+
+func assertPodsInflightForQueue(pods []string, queue string, workers int) {
+	query := fmt.Sprintf(`sum by (pod) (llm_d_async_async_inflight_requests{job="async-processors",pod=~"%s",queue_name=%q})`, podNameMatcher(pods), queue)
+	gomega.EventuallyWithOffset(1, func() bool {
+		values := queryPromVectorByLabel(promURL, query, "pod")
+		if len(values) != len(pods) {
+			return false
+		}
+		for _, pod := range pods {
+			if values[pod] != float64(workers) {
+				return false
+			}
+		}
+		return true
+	}, 30*time.Second, 250*time.Millisecond).Should(gomega.BeTrue(),
+		"every current pod must expose its full local worker capacity")
 }
