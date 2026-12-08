@@ -153,6 +153,14 @@ var _ = ginkgo.Describe("Multi-replica gate limits E2E", ginkgo.Ordered, func() 
 			enqueueMessage(ctx, rdb, multiReplicaRequestQueue,
 				makeTrackedRequestMessage(fmt.Sprintf("multi-budget-%02d", i), 5*time.Minute))
 		}
+		backlogByPod := waitForMetricOnPods(pods, "llm_d_async_async_broker_backlog", multiReplicaRequestQueue, requests)
+		availabilityByPod := waitForMetricOnPods(pods, "llm_d_async_async_broker_backlog_source_available", multiReplicaRequestQueue, 1)
+		gomega.Expect(metricSum(backlogByPod)).To(gomega.Equal(float64(len(pods)*requests)),
+			"summing independently polled shared backlog must demonstrate replica multiplication")
+		gomega.Expect(metricMax(backlogByPod)).To(gomega.Equal(float64(requests)),
+			"max must deduplicate the stable shared backlog observations in this paused scenario")
+		gomega.Expect(availabilityByPod).To(gomega.HaveLen(len(pods)),
+			"every current pod must report a successful backlog read")
 		gomega.Consistently(func() int64 {
 			return getResultCount(ctx, rdb, multiReplicaResultQueue)
 		}, 2*time.Second, 200*time.Millisecond).Should(gomega.Equal(int64(0)))
@@ -242,4 +250,43 @@ func assertPodsInflightForQueue(pods []string, queue string, workers int) {
 		return true
 	}, 30*time.Second, 250*time.Millisecond).Should(gomega.BeTrue(),
 		"every current pod must expose its full local worker capacity")
+}
+
+func metricByPodForPods(pods []string, metric, queue string) map[string]float64 {
+	query := fmt.Sprintf(`max by (pod) (%s{job="async-processors",pod=~"%s",queue_name=%q})`,
+		metric, podNameMatcher(pods), queue)
+	return queryPromVectorByLabel(promURL, query, "pod")
+}
+
+func waitForMetricOnPods(pods []string, metric, queue string, want int) map[string]float64 {
+	var values map[string]float64
+	gomega.EventuallyWithOffset(1, func() bool {
+		values = metricByPodForPods(pods, metric, queue)
+		if len(values) != len(pods) {
+			return false
+		}
+		for _, pod := range pods {
+			if values[pod] != float64(want) {
+				return false
+			}
+		}
+		return true
+	}, 45*time.Second, time.Second).Should(gomega.BeTrue())
+	return values
+}
+
+func metricSum(values map[string]float64) float64 {
+	var total float64
+	for _, value := range values {
+		total += value
+	}
+	return total
+}
+
+func metricMax(values map[string]float64) float64 {
+	maximum := math.Inf(-1)
+	for _, value := range values {
+		maximum = math.Max(maximum, value)
+	}
+	return maximum
 }

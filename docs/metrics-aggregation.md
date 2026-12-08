@@ -1,11 +1,16 @@
 # Multi-replica metrics aggregation
 
 Every Async Processor pod exports its own metrics endpoint. Some series measure
-process-local state, while others repeat one observation of a shared broker or
-control-plane value. Summing every series therefore over-counts shared state.
+process-local state, while others independently observe shared broker or
+control-plane state. Summing every series therefore over-counts shared state.
 
-The table below is the aggregation contract for pods that belong to one Async
-Processor deployment and use the same queue configuration.
+Apply this contract only after selecting the current pods of one Async Processor
+deployment whose replicas use the same queue configuration. The chart's
+PodMonitor copies the release identity to the `llm_d_async_instance` scrape
+label. Deployments using another scrape configuration need an equivalent stable
+label. During rollout or scale transitions, also restrict queries to current
+Kubernetes pods; an instance-prefix pod regex can include series retained from
+terminated pods.
 
 | Metric family | Meaning across replicas | Aggregate |
 |---|---|---|
@@ -15,55 +20,101 @@ Processor deployment and use the same queue configuration.
 | `async_gate_waiting_requests` | In-process gate waiters. | `sum` |
 | `async_inflight_requests` | In-process downstream requests. | `sum` |
 | `async_pool_worker_limit` | Configured workers in one pod. | `sum` |
-| `async_broker_backlog` | Replicated observation of the same broker queue. | `max` by queue after filtering for an available source |
-| `async_broker_backlog_source_available` | Success of each pod's most recent backlog read. | Keep the `pod` label for diagnosis; use `min` to require every replica to be healthy. |
-| `async_deadline_proximity_millis` | Replicated snapshot of the same Redis queue. | Deduplicate matching replica snapshots; do not sum. |
-| Dispatch-budget and gate-reading gauges | Last value observed independently by each pod. | Do not sum. Keep `pod`, or use `min` for the most restrictive current observation. |
+| `async_broker_backlog` | Each replica independently polls the same logical broker queue. | After filtering for a successful source, use `max` by queue to avoid replica multiplication. This is a de-duplicated snapshot estimate, not an exact instantaneous depth or guaranteed bound. |
+| `async_broker_backlog_source_available` | Success of each pod's most recent backlog read. | Keep `pod` for diagnosis. `min` describes the selected series only; separately verify that every expected current replica has a series. |
+| `async_deadline_proximity_millis` | Each replica independently polls deadline buckets from the same Redis sorted-set or SQL queue. | Use `max` for matching buckets to avoid replica multiplication. Independently timed snapshots are not exact current queue state. |
+| `async_dispatch_budget` | Last normalized budget returned by this replica's queue-gate evaluation and applied locally by that replica. | Keep `pod`; do not sum. `min` may be used only to find the smallest observed budget among a complete current replica set. |
+| Gate metric value and threshold gauges | The last value and comparison threshold recorded independently by each pod and gate instance. | Keep `pod` and the complete gate identity. Do not aggregate value and threshold separately; compare `value <= threshold` per pod and gate instance. |
+| Gate metric source-availability gauges | Whether a pod's last gate evaluation used a real reading or its configured fallback. | Keep `pod`; `0` is a distinct fallback state, not a more restrictive reading. The value gauge is stale while this is `0`; inspect the resulting dispatch budget and fallback configuration. |
 | Drain-limit gauges | Replicated observation of one leased command. | Do not sum. Keep `pod` to detect stale or disagreeing replicas. |
 | Queue-config reload counters | Reload attempts made independently by each pod. | `sum` for fleet attempts; keep `pod` for rollout diagnosis. |
 | Queue-config last-success timestamp | Last successful reload in each pod. | `min` to find the least recently updated replica. |
 
-Prometheus adds the `pod` label during service discovery; it is not emitted by
-the process itself. Preserve that label when diagnosing disagreement and remove
-it only through the aggregation appropriate for the series.
+Prometheus adds the `pod`, `namespace`, and deployment identity labels during
+service discovery; they are not emitted by the process itself. Preserve `pod`
+when diagnosing disagreement and remove it only through the aggregation
+appropriate for the series. An aggregate over fewer series than the expected
+ready-replica count cannot establish deployment-wide health.
 
 ## PromQL examples
 
 ```promql
-# Deployment worker capacity and utilization.
-sum by (pool_name) (llm_d_async_async_pool_worker_limit)
+# Deployment worker capacity and utilization. Restrict to one release.
+sum by (pool_name) (
+  llm_d_async_async_pool_worker_limit{
+    namespace="$namespace", llm_d_async_instance=~"$instance"
+  }
+)
 
-sum by (pool_name) (llm_d_async_async_inflight_requests)
+sum by (pool_name) (
+  llm_d_async_async_inflight_requests{
+    namespace="$namespace", llm_d_async_instance=~"$instance"
+  }
+)
 /
-sum by (pool_name) (llm_d_async_async_pool_worker_limit)
+sum by (pool_name) (
+  llm_d_async_async_pool_worker_limit{
+    namespace="$namespace", llm_d_async_instance=~"$instance"
+  }
+)
 
 # Shared broker backlog, using only successful observations and deduplicating pods.
 max by (queue_id, queue_name, pool_name) (
-  llm_d_async_async_broker_backlog
+  llm_d_async_async_broker_backlog{
+    namespace="$namespace", llm_d_async_instance=~"$instance"
+  }
   and on (pod, queue_id, queue_name, pool_name)
-  (llm_d_async_async_broker_backlog_source_available == 1)
+  (llm_d_async_async_broker_backlog_source_available{
+    namespace="$namespace", llm_d_async_instance=~"$instance"
+  } == 1)
 )
 
-# Require all replicas to have a working backlog source.
+# Lowest availability among selected series. Separately compare the series
+# count with the expected current ready-replica count.
 min by (queue_id, queue_name, pool_name) (
-  llm_d_async_async_broker_backlog_source_available
+  llm_d_async_async_broker_backlog_source_available{
+    namespace="$namespace", llm_d_async_instance=~"$instance"
+  }
+)
+
+# Gate closure from a real reading, evaluated per pod and matching gate labels.
+(
+  llm_d_async_async_gate_metric_value{
+    namespace="$namespace", llm_d_async_instance=~"$instance"
+  }
+  <= bool
+  llm_d_async_async_gate_metric_threshold{
+    namespace="$namespace", llm_d_async_instance=~"$instance"
+  }
+)
+and
+(
+  llm_d_async_async_gate_metric_source_available{
+    namespace="$namespace", llm_d_async_instance=~"$instance"
+  } == 1
 )
 
 # Deployment dispatch-attempt rate.
 sum by (pool_name) (
-  rate(llm_d_async_async_dispatched_requests_total[5m])
+  rate(llm_d_async_async_dispatched_requests_total{
+    namespace="$namespace", llm_d_async_instance=~"$instance"
+  }[5m])
 )
 
 # Deployment p95 inference latency.
 histogram_quantile(
   0.95,
   sum by (pool_name, le) (
-    rate(llm_d_async_async_inference_latency_time_millis_bucket[5m])
+    rate(llm_d_async_async_inference_latency_time_millis_bucket{
+      namespace="$namespace", llm_d_async_instance=~"$instance"
+    }[5m])
   )
 )
 ```
 
-Do not use `sum(async_broker_backlog)`: with `N` healthy replicas it reports
-approximately `N` times the real queue depth. Conversely, do not use
-`max(async_inflight_requests)` for deployment load because that discards work
-owned by every other replica.
+Do not use `sum(async_broker_backlog)`: with `N` healthy replicas polling a
+stable queue it reports approximately `N` times the real queue depth. Conversely,
+do not use `max(async_inflight_requests)` for deployment load because that
+discards work owned by every other replica. `max(async_broker_backlog)` avoids
+replica multiplication, but independently timed polls mean it can be above or
+below the instantaneous broker depth.
