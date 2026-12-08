@@ -45,7 +45,7 @@ func TestCallerHeadersOverrideStampedDefaultsInAnyCasing(t *testing.T) {
 		Metadata: map[string]string{"userid": "tenant-a"},
 		Headers: map[string]string{
 			"content-type":                  "text/plain",
-			"X-Gateway-Inference-Objective": "caller-objective",
+			"X-LLM-D-Inference-Objective":   "caller-objective",
 			"x-llm-d-inference-fairness-id": "spoofed",
 			"X-Custom":                      "kept",
 		},
@@ -64,11 +64,8 @@ func TestCallerHeadersOverrideStampedDefaultsInAnyCasing(t *testing.T) {
 	if k, v := onlyHeader(t, msg.HttpHeaders, "Content-Type"); k != "content-type" || v != "text/plain" {
 		t.Errorf("Content-Type = %q: %q, want caller's content-type: text/plain", k, v)
 	}
-	if k, v := onlyHeader(t, msg.HttpHeaders, "x-gateway-inference-objective"); k != "X-Gateway-Inference-Objective" || v != "caller-objective" {
+	if k, v := onlyHeader(t, msg.HttpHeaders, api.ObjectiveHeader); k != "X-LLM-D-Inference-Objective" || v != "caller-objective" {
 		t.Errorf("objective = %q: %q, want the caller's", k, v)
-	}
-	if k, v := onlyHeader(t, msg.HttpHeaders, api.ObjectiveHeader); k != api.ObjectiveHeader || v != "caller-objective" {
-		t.Errorf("current objective = %q: %q, want the caller's mirrored from the alias", k, v)
 	}
 	// Stamps after the caller win over the caller.
 	if k, v := onlyHeader(t, msg.HttpHeaders, api.FairnessIDHeader); k != api.FairnessIDHeader || v != "tenant-a" {

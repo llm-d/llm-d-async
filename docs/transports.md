@@ -109,7 +109,7 @@ Each entry in `queues`/`topics` describes one request source and where its reque
 | `queue_name` (Redis) / `subscriber_id` (Pub/Sub) | yes | — | The Redis channel/sorted-set name, or the GCP Pub/Sub subscriber ID. |
 | `igw_base_url` | yes | — | Base URL of `llm-d-router`, an inference gateway, or target model server. |
 | `request_path_url` | no | `/v1/completions` | Request path (e.g. `/v1/chat/completions`). |
-| `inference_objective` | no | — | InferenceObjective for requests. If not empty, it is sent as the HTTP header `x-llm-d-inference-objective` and, for llm-d-router releases older than v0.10.0, as the deprecated alias `x-gateway-inference-objective` with the same value. A caller that sends its own objective header overrides it; a caller value sent under only one of the two names is sent under both. |
+| `inference_objective` | no | — | InferenceObjective for requests (set as the HTTP header `x-llm-d-inference-objective` if not empty). |
 | `worker_pool_id` | no | `default` | The worker pool to route to (defined in the [worker pools configuration](deployment.md#worker-pools-configuration)). |
 | `labels` | no | — | Key-value string pairs injected as routing metadata (`Labels`) into the internal request envelope at ingestion/pull time. Used e.g. for the `tier` label. |
 
@@ -280,7 +280,7 @@ The producer writes each payload inline in the queued request. With `producer.Wi
 - `redis.url`: Redis/Valkey URL (e.g. `redis://user:pass@host:port/db` or `rediss://...` for TLS). Supports Redis-protocol-compatible backends such as Valkey. Can also be set via `REDIS_URL` env var.
 - `redis.ss.igw-base-url`: Base URL of the IGW (e.g. https://localhost:30800).<br> Mutually exclusive with `redis.ss.queues-config-file` flag.
 - `redis.ss.request-path-url`: Request path url (e.g.: "/v1/completions"). <br> Mutually exclusive with `redis.ss.queues-config-file` flag.
-- `redis.ss.inference-objective`: InferenceObjective to use for requests (sent as the HTTP header x-llm-d-inference-objective, plus the deprecated alias x-gateway-inference-objective, if not empty).  <br> Mutually exclusive with `redis.ss.queues-config-file` flag.
+- `redis.ss.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-llm-d-inference-objective if not empty).  <br> Mutually exclusive with `redis.ss.queues-config-file` flag.
 - `redis.ss.request-queue-name`: The name of the sorted-set for the requests. Default is <u>request-sortedset</u>.  <br> Mutually exclusive with `redis.ss.queues-config-file` flag.
 - `redis.ss.result-queue-name`: The name of the list for the results. Default is <u>result-list</u>.
 - `redis.ss.queues-config-file`: The configuration file name when using multiple queues — a JSON array of [queue entries](#queue-and-topic-entry-fields). <br> Mutually exclusive with `redis.ss.igw-base-url`, `redis.ss.request-queue-name`, `redis.ss.request-path-url` and `redis.ss.inference-objective` flags.
@@ -311,7 +311,7 @@ This transport does not support per-queue dispatch gates (see [Queue and Topic E
 - `redis.url`: Redis/Valkey URL (e.g. `redis://user:pass@host:port/db` or `rediss://...` for TLS). Supports Redis-protocol-compatible backends such as Valkey. Can also be set via `REDIS_URL` env var.
 - `redis.igw-base-url`: Base URL of the IGW (e.g. https://localhost:30800).<br> Mutually exclusive with `redis.queues-config-file` flag.
 - `redis.request-path-url`: Request path url (e.g.: "/v1/completions"). <br> Mutually exclusive with `redis.queues-config-file` flag.
-- `redis.inference-objective`: InferenceObjective to use for requests (sent as the HTTP header x-llm-d-inference-objective, plus the deprecated alias x-gateway-inference-objective, if not empty).  <br> Mutually exclusive with `redis.queues-config-file` flag.
+- `redis.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-llm-d-inference-objective if not empty).  <br> Mutually exclusive with `redis.queues-config-file` flag.
 - `redis.request-queue-name`: The name of the channel for the requests. Default is <u>request-queue</u>.  <br> Mutually exclusive with `redis.queues-config-file` flag.
 - `redis.retry-queue-name`: The name of the channel for the retries. Default is <u>retry-sortedset</u>.
 - `redis.result-queue-name`: The name of the channel for the results. Default is <u>result-queue</u>.
@@ -344,7 +344,7 @@ The GCP PubSub implementation requires the user to configure the following:
 - `pubsub.project-id`: The name GCP project ID using the PubSub API.
 - `pubsub.igw-base-url`: Base URL of the IGW (e.g. https://localhost:30800).<br> Mutually exclusive with `pubsub.topics-config-file` flag.
 - `pubsub.request-path-url`: Request path url (e.g.: "/v1/completions"). <br> Mutually exclusive with `pubsub.topics-config-file` flag.
-- `pubsub.inference-objective`: InferenceObjective to use for requests (sent as the HTTP header x-llm-d-inference-objective, plus the deprecated alias x-gateway-inference-objective, if not empty). <br> Mutually exclusive with `pubsub.topics-config-file` flag.
+- `pubsub.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-llm-d-inference-objective if not empty). <br> Mutually exclusive with `pubsub.topics-config-file` flag.
 - `pubsub.request-subscriber-id`: The subscriber ID for the requests topic.<br> Mutually exclusive with `pubsub.topics-config-file` flag.
 - `pubsub.result-topic-id`: The results topic ID.
 - `pubsub.batch-size`: Number of inflight messages. Default is <u>10</u>.
