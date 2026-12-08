@@ -444,14 +444,16 @@ func (p *TierPriorityPolicy) MergeRequestChannels(channels []pipeline.RequestCha
 				headers := map[string]string{
 					"Content-Type": "application/json",
 				}
-				// Queue-level objective, under the current name and the
-				// alias. For lanes configured in lane_objectives, the lane
-				// objective stamped below overrides it on objective_header.
+				// Queue-level objective. For lanes configured in
+				// lane_objectives, the lane objective stamped below
+				// overrides it.
 				if chMeta.InferenceObjective != "" {
-					header.SetObjective(headers, chMeta.InferenceObjective)
+					headers[api.ObjectiveHeader] = chMeta.InferenceObjective
 				}
 				// Caller headers override the defaults above in any casing.
-				header.ApplyCaller(headers, ir.PublicRequest.ReqHeaders())
+				for k, v := range ir.PublicRequest.ReqHeaders() {
+					header.Set(headers, k, v)
+				}
 				// Stamped after the caller's headers so the tenant the quota
 				// gate accounts on is the one the gateway arbitrates on.
 				fairnessStamper.Stamp(headers, ir.PublicRequest)

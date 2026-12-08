@@ -188,10 +188,12 @@ func requestURL(chMeta pipeline.RequestChannel, ir *api.InternalRequest) string 
 func (r *RandomRobinPolicy) stampHeaders(headers map[string]string, chMeta pipeline.RequestChannel, ir *api.InternalRequest) {
 	header.Set(headers, "Content-Type", "application/json")
 	if chMeta.InferenceObjective != "" {
-		header.SetObjective(headers, chMeta.InferenceObjective)
+		header.Set(headers, api.ObjectiveHeader, chMeta.InferenceObjective)
 	}
 	// Caller headers override the defaults above in any casing.
-	header.ApplyCaller(headers, ir.PublicRequest.ReqHeaders())
+	for k, v := range ir.PublicRequest.ReqHeaders() {
+		header.Set(headers, k, v)
+	}
 	// Stamped after the caller's headers so the tenant the quota
 	// gate accounts on is the one the gateway arbitrates on.
 	r.fairness.Stamp(headers, ir.PublicRequest)

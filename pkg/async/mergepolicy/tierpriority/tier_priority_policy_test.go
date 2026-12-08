@@ -446,10 +446,9 @@ func TestAddRequestChannels_Idempotent(t *testing.T) {
 	}
 }
 
-// The queue objective goes out under the current name and the deprecated
-// alias; a lane objective replaces it on objective_header only, so routers
-// that read the current name resolve the lane and older routers keep the queue.
-func TestTierPriorityQueueObjectiveStampedUnderBothNames(t *testing.T) {
+// The queue objective goes out as api.ObjectiveHeader only. A lane objective
+// replaces it, and a caller objective overrides it on lanes without one.
+func TestTierPriorityObjectiveHeader(t *testing.T) {
 	ch := pipeline.RequestChannel{
 		Channel:            make(chan *api.InternalRequest, 4),
 		WorkerPoolID:       "pool-q",
@@ -472,29 +471,27 @@ func TestTierPriorityQueueObjectiveStampedUnderBothNames(t *testing.T) {
 	ch.Channel <- mk("lane", "interactive", string(api.ClassificationReserved), nil)
 	ch.Channel <- mk("queue", "batch", string(api.ClassificationOverflow), nil)
 	ch.Channel <- mk("caller", "batch", string(api.ClassificationOverflow),
-		map[string]string{"x-gateway-inference-objective": "caller-objective"})
+		map[string]string{api.ObjectiveHeader: "caller-objective"})
 	close(ch.Channel)
 
 	dispatch := policy.MergeRequestChannels([]pipeline.RequestChannel{ch}, pools)
 	merged := dispatch.Channels["pool-q"]
 
-	type want struct{ current, alias string }
-	expected := map[string]want{
-		"lane":   {current: "lane-objective", alias: "queue-objective"},
-		"queue":  {current: "queue-objective", alias: "queue-objective"},
-		"caller": {current: "caller-objective", alias: "caller-objective"},
+	expected := map[string]string{
+		"lane":   "lane-objective",
+		"queue":  "queue-objective",
+		"caller": "caller-objective",
 	}
 	deadline := time.After(3 * time.Second)
 	for range expected {
 		select {
 		case msg := <-merged:
 			id := msg.PublicRequest.ReqID()
-			w := expected[id]
-			if got := msg.HttpHeaders[api.ObjectiveHeader]; got != w.current {
-				t.Errorf("%s: %s = %q, want %q", id, api.ObjectiveHeader, got, w.current)
+			if got := msg.HttpHeaders[api.ObjectiveHeader]; got != expected[id] {
+				t.Errorf("%s: %s = %q, want %q", id, api.ObjectiveHeader, got, expected[id])
 			}
-			if got := msg.HttpHeaders["x-gateway-inference-objective"]; got != w.alias {
-				t.Errorf("%s: x-gateway-inference-objective = %q, want %q", id, got, w.alias)
+			if got, ok := msg.HttpHeaders["x-gateway-inference-objective"]; ok {
+				t.Errorf("%s: deprecated x-gateway-inference-objective stamped as %q", id, got)
 			}
 		case <-deadline:
 			t.Fatal("timed out waiting for stamped messages")
