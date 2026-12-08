@@ -514,6 +514,8 @@ func applyManifests() {
 	releases := []struct{ name, values string }{
 		{"integration", helmValuesDir + "/integration.yaml"},
 		{"multi-replica", helmValuesDir + "/multi-replica.yaml"},
+		{"multi-replica-gates", helmValuesDir + "/multi-replica-gates.yaml"},
+		{"multi-fairness", helmValuesDir + "/multi-fairness.yaml"},
 		{"pubsub", helmValuesDir + "/pubsub.yaml"},
 		{"saturation", helmValuesDir + "/saturation.yaml"},
 		{"budget", helmValuesDir + "/budget.yaml"},
@@ -753,6 +755,8 @@ func doRedeployEPPWithFlowControl() {
 	processorDeployments := []string{
 		"integration-llm-d-async",
 		"multi-replica-llm-d-async",
+		"multi-replica-gates-llm-d-async",
+		"multi-fairness-llm-d-async",
 		"pubsub-llm-d-async",
 		"saturation-llm-d-async",
 		"budget-llm-d-async",
@@ -772,6 +776,7 @@ func doRedeployEPPWithFlowControl() {
 	if multiReplicaOnly {
 		processorDeployments = []string{
 			"multi-replica-llm-d-async",
+			"multi-replica-gates-llm-d-async",
 			"multi-fairness-llm-d-async",
 			"mt-merge-llm-d-async",
 			"saturation-llm-d-async",

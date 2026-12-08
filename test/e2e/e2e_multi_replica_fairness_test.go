@@ -108,6 +108,7 @@ var _ = ginkgo.Describe("Multi-replica fairness E2E", ginkgo.Ordered, func() {
 		for i := range nLow + nHigh {
 			result := popResult(ctx, rdb, mtMergeResults)
 			gomega.Expect(result).NotTo(gomega.BeNil())
+			gomega.Expect(result.StatusCode).To(gomega.Equal(http.StatusOK))
 			gomega.Expect(seen).NotTo(gomega.HaveKey(result.ID))
 			seen[result.ID] = struct{}{}
 			if i < (nLow+nHigh)/2 && strings.HasPrefix(result.ID, "hi-multi-") {

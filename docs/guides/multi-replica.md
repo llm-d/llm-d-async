@@ -67,6 +67,11 @@ That multiplication does not make every gate global:
   therefore per replica unless a shared mechanism explicitly provides a global
   guarantee.
 
+The Redis-backed guarantees above assume the server preserves gate and transport
+state as required by the [Redis deployment requirements](../redis.md), especially
+`maxmemory-policy noeviction`. The E2E evidence uses one standalone Redis or
+Valkey server; it does not cover Redis Cluster or Sentinel deployments.
+
 ## Ordering
 
 `redis-sortedset` selects pending requests by score, which is normally the
