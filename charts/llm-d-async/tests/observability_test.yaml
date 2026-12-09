@@ -154,6 +154,20 @@ tests:
       - isNotNull:
           path: data["llm-d-async.json"]
 
+  - it: should attach the release identity to scraped Async Processor metrics
+    templates:
+      - templates/ap-podmonitor.yaml
+    set:
+      ap.podMonitor.enabled: true
+    asserts:
+      - equal:
+          path: spec.podMetricsEndpoints[0].relabelings[0].sourceLabels
+          value:
+            - __meta_kubernetes_pod_label_app_kubernetes_io_instance
+      - equal:
+          path: spec.podMetricsEndpoints[0].relabelings[0].targetLabel
+          value: llm_d_async_instance
+
   - it: should use custom Grafana dashboard label
     templates:
       - templates/grafana-dashboards-configmap.yaml

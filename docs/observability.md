@@ -5,6 +5,11 @@
 
 The Async Processor exposes Prometheus metrics under the `llm_d_async` subsystem on the metrics port (default `9090`). Per-queue metrics carry `queue_id`, `queue_name`, and `pool_name` labels unless noted otherwise.
 
+For deployments with more than one processor, see the
+[multi-replica aggregation contract](metrics-aggregation.md) before combining
+series across pods. Process-local state generally uses `sum`; shared broker
+observations such as backlog must be deduplicated.
+
 **Request lifecycle:**
 
 | Metric | Type | Description |
@@ -25,7 +30,7 @@ The Async Processor exposes Prometheus metrics under the `llm_d_async` subsystem
 | `llm_d_async_async_message_latency_time_millis` | Histogram | End-to-end message latency in milliseconds (publish to successful processing). Only registered when the transport supports message latency (GCP Pub/Sub only). |
 | `llm_d_async_async_inference_latency_time_millis` | Histogram | Time in milliseconds spent calling `llm-d-router` (or other inference gateway), measured around each request attempt. Isolates "model time" from "queue time". Always registered. Carries a trace exemplar; see [Trace exemplars](#trace-exemplars). |
 | `llm_d_async_async_queue_residence_time_millis` | Histogram | Time in milliseconds a message spent buffered in-process, from broker ingestion until a worker pulled it for processing. Measures the async delay introduced by the system (queue time). Always registered. |
-| `llm_d_async_async_deadline_proximity_millis` | Histogram | Snapshot histogram of time in milliseconds remaining until each queued item's deadline, rebuilt once per backlog poll from exact cumulative `ZCOUNT` counts per bucket (`le="0.0"` holds items past their deadline but still queued, `le="0"` when Prometheus 2.x scrapes the classic text format; higher buckets are cumulative, so every item counts in each bucket it expires in). Redis sorted-set only; Cloud Pub/Sub cannot expose per-item deadlines. Because each poll replaces the snapshot, the series is not monotonic — `rate()` is meaningless; use `histogram_quantile` per scrape. The `_sum` is estimated from bucket midpoints. |
+| `llm_d_async_async_deadline_proximity_millis` | Histogram | Snapshot histogram of time in milliseconds remaining until each queued item's deadline, rebuilt once per backlog poll from exact cumulative broker queries per bucket (`le="0.0"` holds items past their deadline but still queued, `le="0"` when Prometheus 2.x scrapes the classic text format; higher buckets are cumulative, so every item counts in each bucket it expires in). Available for Redis sorted-set and SQL; Cloud Pub/Sub cannot expose per-item deadlines. Because each poll replaces the snapshot, the series is not monotonic — `rate()` is meaningless; use `histogram_quantile` per scrape. The `_sum` is estimated from bucket midpoints. |
 
 **Capacity and backlog:**
 
@@ -34,7 +39,7 @@ The Async Processor exposes Prometheus metrics under the `llm_d_async` subsystem
 | `llm_d_async_async_queue_depth` | Gauge | Requests received from the broker and buffered in-process awaiting an available worker |
 | `llm_d_async_async_gate_waiting_requests` | Gauge | Requests currently held by workers waiting for the pool dispatch gate to admit them (blocked in gate-wait). |
 | `llm_d_async_async_inflight_requests` | Gauge | Requests currently being processed by workers (dispatched to inference, awaiting a response) |
-| `llm_d_async_async_broker_backlog` | Gauge | Undelivered/pending messages held by the broker queue (polled every `metrics-backlog-poll-interval`; `redis-sortedset`, `sql`, and `gcp-pubsub` only). A zero is trustworthy only when the matching source-availability gauge is `1`. |
+| `llm_d_async_async_broker_backlog` | Gauge | Undelivered/pending messages held by the broker queue (polled every `metrics-backlog-poll-interval`; `redis-sortedset`, `sql`, and `gcp-pubsub` only). A zero is trustworthy only when the matching source-availability gauge is `1`. Replicas independently poll the same logical queue, so use `max` rather than `sum` to deduplicate successful observations. The result is not an exact instantaneous depth because poll times can differ. |
 | `llm_d_async_async_broker_backlog_source_available` | Gauge | `1` when the most recent broker-backlog read succeeded; `0` when the source was unavailable or errored. |
 | `llm_d_async_async_pool_worker_limit` | Gauge | Configured worker concurrency limit for a pool (carries only the `pool_name` label). Compare against `llm_d_async_async_inflight_requests` to compute worker utilization. |
 
@@ -42,7 +47,7 @@ The Async Processor exposes Prometheus metrics under the `llm_d_async` subsystem
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `llm_d_async_async_dispatch_budget` | Gauge | Current dispatch budget [0.0–1.0] returned by the queue's gate; the fraction of system capacity available for new requests (0.0 = gate fully closed). Useful for diagnosing why throughput is throttled. |
+| `llm_d_async_async_dispatch_budget` | Gauge | Last normalized dispatch budget [0.0–1.0] returned by this replica's queue-gate evaluation. It represents the gate's estimate of available capacity and is applied locally by this replica; `0` closes dispatch. Keep `pod` when diagnosing replicas and do not sum this gauge. |
 | `llm_d_async_async_gate_wait_requeues_total` | Counter | Recoverable requeues caused by the configured pool gate wait timeout. Public request deadlines and shutdown requeues are excluded. |
 | `llm_d_async_async_drain_limit_rps` | Gauge | Maximum dispatch-attempt RPS in the valid lease seen by the most recent gate evaluation. Zero with observed `lease_valid=1` is an explicit pause. Carries only `pool_name`. |
 | `llm_d_async_async_drain_limit_lease_valid` | Gauge | `1` when the most recent gate evaluation observed a valid, unexpired external drain-limit lease; otherwise `0`. This observation does not self-expire while no requests evaluate the gate; combine it with `valid_until_seconds > time()` for current validity. Carries only `pool_name`. |
@@ -120,8 +125,10 @@ histogram_quantile(0.95, sum by (queue_name, le) (rate(llm_d_async_async_inferen
 # p95 queue residence time by queue (async delay, excluding model time)
 histogram_quantile(0.95, sum by (queue_name, le) (rate(llm_d_async_async_queue_residence_time_millis_bucket[5m])))
 
-# Worker utilization per pool
-sum by (pool_name) (llm_d_async_async_inflight_requests) / llm_d_async_async_pool_worker_limit
+# Worker utilization per pool across replicas
+sum by (pool_name) (llm_d_async_async_inflight_requests)
+/
+sum by (pool_name) (llm_d_async_async_pool_worker_limit)
 
 # Why is a queue's gate closed? The gauges join on the queue triple, so you can
 # put the budget, the value it came from, and the threshold on one panel.

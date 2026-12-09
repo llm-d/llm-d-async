@@ -112,31 +112,31 @@ var (
 	}, queueLabels)
 	QueueDepth = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_queue_depth",
-		Help: "Number of requests received from the broker and buffered in-process awaiting an available worker.",
+		Help: "Number of requests received from the broker and buffered in this process awaiting an available worker. Sum across Async Processor pods for a deployment total.",
 	}, queueLabels)
 	GateWaitingRequests = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_gate_waiting_requests",
-		Help: "Number of requests currently held by workers waiting for the pool dispatch gate to admit them (blocked in gate-wait).",
+		Help: "Number of requests in this process currently held by workers waiting for the pool dispatch gate to admit them (blocked in gate-wait). Sum across Async Processor pods for a deployment total.",
 	}, queueLabels)
 	InflightRequests = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_inflight_requests",
-		Help: "Number of requests currently being processed by workers (dispatched to inference, awaiting a response).",
+		Help: "Number of requests in this process currently being processed by workers (dispatched to inference, awaiting a response). Sum across Async Processor pods for a deployment total.",
 	}, queueLabels)
 	BrokerBacklog = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_broker_backlog",
-		Help: "Number of undelivered/pending messages held by the broker queue.",
+		Help: "Number of undelivered/pending messages held by the broker queue, independently polled by this replica. Use max by queue to deduplicate successful replica observations, not sum; independently timed samples are not an exact instantaneous depth.",
 	}, queueLabels)
 	BrokerBacklogSourceAvailable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_broker_backlog_source_available",
-		Help: "1 when the most recent broker-backlog read for the queue succeeded; 0 when the source was unavailable or returned an error.",
+		Help: "1 when this replica's most recent broker-backlog read for the queue succeeded; 0 when the source was unavailable or returned an error.",
 	}, queueLabels)
 	DispatchBudget = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_dispatch_budget",
-		Help: "Current dispatch budget [0.0-1.0] returned by the queue's gate; the fraction of system capacity available for new requests (0.0 = gate fully closed).",
+		Help: "Last normalized dispatch budget [0.0-1.0] returned by this replica's queue-gate evaluation. It represents the gate's estimate of available capacity and is applied locally by this replica; 0.0 closes dispatch. Do not sum across pods.",
 	}, queueLabels)
 	PoolWorkerLimit = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_pool_worker_limit",
-		Help: "Configured number of concurrent workers (the concurrency limit) for a pool. Compare against async_inflight_requests for worker utilization.",
+		Help: "Configured number of concurrent workers in this process for a pool. Sum across Async Processor pods for deployment capacity and compare with summed async_inflight_requests.",
 	}, []string{LabelPoolName})
 	QueueConfigReloads = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_queue_config_reloads_total",
@@ -204,7 +204,7 @@ const (
 // meaningless — use histogram_quantile per scrape. The _sum is estimated from
 // bucket midpoints (expired items count as 0; the overflow bucket at the last
 // boundary). Only populated for brokers that expose per-item deadlines (Redis
-// sorted sets).
+// sorted sets and SQL).
 var DeadlineProximity = newDeadlineProximityCollector()
 
 // deadlineProximityBuckets are the le bucket boundaries, most urgent first.
@@ -272,7 +272,7 @@ func newDeadlineProximityCollector() *deadlineProximityCollector {
 	return &deadlineProximityCollector{
 		desc: prometheus.NewDesc(
 			prometheus.BuildFQName(SchedulerSubsystem, "", "async_deadline_proximity_millis"),
-			"Time remaining until deadline (ms) for items still queued in the broker, as a per-poll snapshot histogram of exact bucket counts (le=\"0\" holds items past their deadline but still queued). Counts are exact broker queries, not samples; the _sum is estimated from bucket midpoints. Only populated for brokers that expose per-item deadlines (Redis sorted sets). Not monotonic: each poll replaces the snapshot, so rate() is meaningless; use histogram_quantile per scrape.",
+			"Time remaining until deadline (ms) for items still queued in the broker, as a per-poll snapshot histogram of exact bucket counts (le=\"0\" holds items past their deadline but still queued). Counts are exact broker queries, not samples; the _sum is estimated from bucket midpoints. Only populated for brokers that expose per-item deadlines (Redis sorted sets and SQL). Not monotonic: each poll replaces the snapshot, so rate() is meaningless; use histogram_quantile per scrape.",
 			queueLabels, nil),
 		series: make(map[string]*deadlineProximitySeries),
 	}

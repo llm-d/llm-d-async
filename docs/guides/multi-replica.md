@@ -129,10 +129,9 @@ need an explicit topology-spread or anti-affinity policy.
 
 ## Metrics aggregation
 
-In-process gauges such as queue depth, gate waiting, in-flight requests, and
-worker limits describe one replica and generally need `sum()` for a deployment
-total. A broker backlog is observed independently by every replica; summing it
-would multiply the same broker value by the replica count. Until the metric is
-made single-writer or gains a replica-independent aggregation contract, use a
-de-duplicating aggregation such as `max()` for replicas observing the same
-queue.
+The complete [multi-replica metrics aggregation contract](../metrics-aggregation.md)
+classifies every public metric family and provides PromQL examples. In-process
+gauges such as queue depth, gate waiting, in-flight requests, and worker limits
+need `sum()` for a deployment total. Broker backlog and deadline proximity are
+replicated observations of shared queue state and must be deduplicated rather
+than summed.
