@@ -134,7 +134,7 @@ func (s *QuotaStore) releaseSlot(ctx context.Context, key string, ttl int) (int6
 	return res, nil
 }
 
-func (s *QuotaStore) Admit(ctx context.Context, key string, limit int, window time.Duration) (bool, error) {
+func (s *QuotaStore) Admit(ctx context.Context, key string, limit int, window time.Duration) (func(), bool, error) {
 	// Sliding window rate limit using Sorted Set
 	now := time.Now().UnixNano()
 	min := now - window.Nanoseconds()
@@ -162,7 +162,19 @@ func (s *QuotaStore) Admit(ctx context.Context, key string, limit int, window ti
 
 	res, err := s.rdb.Eval(ctx, script, []string{key}, min, limit, now, ttl).Int64()
 	if err != nil {
-		return false, fmt.Errorf("admit rate quota: %w", err)
+		return nil, false, fmt.Errorf("admit rate quota: %w", err)
 	}
-	return res == 1, nil
+	if res == 0 {
+		return nil, false, nil
+	}
+
+	undo := func() {
+		// The request context may already be canceled.
+		undoCtx, cancel := context.WithTimeout(context.Background(), quotaCallTimeout)
+		defer cancel()
+		if err := s.rdb.ZRem(undoCtx, key, now).Err(); err != nil {
+			log.Log.Error(err, "Failed to roll back rate quota admission", "key", key)
+		}
+	}
+	return undo, true, nil
 }

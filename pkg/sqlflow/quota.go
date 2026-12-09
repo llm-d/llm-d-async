@@ -143,10 +143,11 @@ func (s *QuotaStore) AcquireSlot(ctx context.Context, key string, limit int) (fu
 	return func() { once.Do(func() { s.release(r.holder, key) }) }, true, nil
 }
 
-func (s *QuotaStore) Admit(ctx context.Context, key string, limit int, window time.Duration) (bool, error) {
+// Admit returns no undo: one async_quota_admits row counts a batch of requests.
+func (s *QuotaStore) Admit(ctx context.Context, key string, limit int, window time.Duration) (func(), bool, error) {
 	s.used.Store(true)
 	r, err := s.rates.admit(ctx, rateKey{key: key, limit: limit, window: window}, nil)
-	return r.ok, err
+	return nil, r.ok, err
 }
 
 func (s *QuotaStore) acquireSlots(k slotKey, n int) (int, *quotaHolder, error) {
