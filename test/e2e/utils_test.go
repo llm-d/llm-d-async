@@ -72,6 +72,26 @@ const (
 
 var httpClient = &http.Client{Timeout: 10 * time.Second}
 
+// probeHTTPGet performs a GET readiness probe with a bounded per-request
+// timeout and Connection: close so polling loops never hang on
+// http.DefaultClient's unbounded timeout or reuse a stale keep-alive socket
+// routed to a terminating pod after a rollout.
+func probeHTTPGet(targetURL string, timeout time.Duration) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Close = true
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	return resp.StatusCode, nil
+}
+
 func enqueueMessage(ctx context.Context, rdb *redis.Client, queue string, msg api.RequestMessage) {
 	ir := api.NewInternalRequest(api.InternalRouting{}, &msg)
 	data, err := json.Marshal(ir)
@@ -367,14 +387,24 @@ func waitForBudget(promURL, envoyURL string, pred func(float64) bool) {
 	}, 60*time.Second, 2*time.Second).Should(gomega.BeTrue(), "waiting for budget to satisfy condition")
 }
 
-// waitForSaturation polls Prometheus until pred is satisfied or the timeout elapses.
+// waitForSaturation polls Prometheus until pred is satisfied for two consecutive
+// 2s scrape intervals (spanning Prometheus's scrape_interval) or the timeout
+// elapses. Requiring two consecutive matching readings prevents returning on a
+// stale pre-rollout sample before a transient EPP saturation spike (e.g., from
+// a newly rolled-out llm-sim pod with missing metrics) is scraped and cleared.
 // It sends probe requests through Envoy on each poll to trigger EPP's flow control
 // admission controller, which records the saturation metric.
 func waitForSaturation(promURL, envoyURL string, pred func(float64) bool) {
+	consecutive := 0
 	gomega.EventuallyWithOffset(1, func() bool {
 		sendProbeRequest(envoyURL)
 		v := queryProm(promURL, `llm_d_epp_flow_control_pool_saturation{inference_pool="e2e-pool"}`)
-		return !math.IsNaN(v) && pred(v)
+		if !math.IsNaN(v) && pred(v) {
+			consecutive++
+		} else {
+			consecutive = 0
+		}
+		return consecutive >= 2
 	}, 60*time.Second, 2*time.Second).Should(gomega.BeTrue(), "waiting for saturation to satisfy condition")
 }
 

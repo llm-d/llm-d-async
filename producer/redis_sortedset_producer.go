@@ -43,19 +43,18 @@ const (
 // submitRequestScript assigns the enqueue sequence and enqueues the request
 // as ARGV[4] .. seq .. ARGV[5], scored as api.InternalRequest.QueueScore.
 // Standalone only: its keys span several cluster slots.
-// KEYS[5] is the enqueue guard (see enqueueGuardKey).
+// KEYS[4] is the enqueue guard (see enqueueGuardKey).
 var submitRequestScript = redis.NewScript(`
-if not redis.call("SET", KEYS[5], "1", "NX", "PX", ARGV[7]) then
+if not redis.call("SET", KEYS[4], "1", "NX", "PX", ARGV[7]) then
   return 0
 end
 local seq = redis.call("INCR", KEYS[1])
 redis.call("EXPIREAT", KEYS[1], ARGV[3])
-redis.call("DEL", KEYS[2])
-redis.call("SET", KEYS[3], ARGV[1], "PX", ARGV[2])
+redis.call("SET", KEYS[2], ARGV[1], "PX", ARGV[2])
 local score = tonumber(ARGV[6]) + math.min(seq, 2097151) / 2097152
-redis.call("ZADD", KEYS[4], string.format("%.17g", score), ARGV[4] .. seq .. ARGV[5])
-if KEYS[6] then
-  redis.call("SET", KEYS[6], ARGV[8], "PX", ARGV[9])
+redis.call("ZADD", KEYS[3], string.format("%.17g", score), ARGV[4] .. seq .. ARGV[5])
+if KEYS[5] then
+  redis.call("SET", KEYS[5], ARGV[8], "PX", ARGV[9])
 end
 return seq
 `)
@@ -344,9 +343,12 @@ func (p *RedisSortedSetProducer) SubmitRequest(ctx context.Context, req api.Requ
 		return errors.New("marshaled request is missing the enqueue_seq placeholder")
 	}
 
-	// Clear any stale cancellation marker for this request ID before enqueue.
-	// This prevents a previously cancelled/completed request ID from poisoning
-	// a later submission that legitimately reuses the same ID.
+	// Neither path deletes a cancellation marker left by an earlier generation
+	// of this request ID. The marker holds that generation's token, which the
+	// dispatcher does not match against this request, and expires after
+	// cancellationMarkerTTL. Deleting it would un-cancel the earlier generation
+	// while it is still queued, and a retried cluster pipeline could remove a
+	// cancel issued between the attempts.
 	targetQueue := ir.RequestQueueName
 	seqExpireAt := time.Unix(deadline, 0).Add(enqueueSeqGrace).Unix()
 	payloadTTL := activeTTL + payloadTTLGrace
@@ -357,7 +359,6 @@ func (p *RedisSortedSetProducer) SubmitRequest(ctx context.Context, req api.Requ
 	} else {
 		keys := []string{
 			enqueueSeqKey(targetQueue, deadline, false),
-			api.RequestCancellationKey(r.ReqID()),
 			api.RequestActiveTokenKey(r.ReqID()),
 			targetQueue,
 			enqueueGuardKey(targetQueue, ir.RequestToken, false),
@@ -385,13 +386,12 @@ func (p *RedisSortedSetProducer) SubmitRequest(ctx context.Context, req api.Requ
 }
 
 // enqueueCluster is SubmitRequest's write path when the keys cannot share a
-// slot. The markers and the payload are written first with single-key
-// commands, then the sequence stamp and ZADD run in one script on the queue's
-// slot. If the script fails, the marker and payload merely outlive a request
-// that never enqueued, and expire with the deadline.
+// slot. The active-token marker and the payload are written first with
+// single-key commands, then the sequence stamp and ZADD run in one script on
+// the queue's slot. If the script fails, the marker and payload merely outlive
+// a request that never enqueued, and expire with the deadline.
 func (p *RedisSortedSetProducer) enqueueCluster(ctx context.Context, reqID, token, queue string, deadline int64, activeTTL time.Duration, seqExpireAt int64, jsonBefore, jsonAfter []byte, payloadRef string, payload []byte, payloadTTL time.Duration) error {
 	pipe := p.client.Pipeline()
-	pipe.Del(ctx, api.RequestCancellationKey(reqID))
 	pipe.Set(ctx, api.RequestActiveTokenKey(reqID), token, activeTTL)
 	if payloadRef != "" {
 		pipe.Set(ctx, payloadRef, payload, payloadTTL)

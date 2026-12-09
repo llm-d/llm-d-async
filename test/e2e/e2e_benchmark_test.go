@@ -43,15 +43,8 @@ var _ = ginkgo.Describe("Async Processor Performance Benchmark E2E", ginkgo.Orde
 
 	ginkgo.AfterAll(func() {
 		// Restore the default simulator setup (which uses fake metrics and responds instantly).
-		// Keep these args in sync with test/e2e/yaml/sim-deploy.yaml: --log-http is required by
-		// specs that count per-request dispatches in the simulator logs (e.g. multi-replica).
 		ginkgo.By("Restoring default llm-sim configuration")
-		patchSimArgs([]string{
-			"--model", "test-model",
-			"--port", "8000",
-			"--fake-metrics", `{"kv-cache-usage": 0, "waiting-requests": 0, "running-requests": 0}`,
-			"--log-http",
-		})
+		patchSimArgs(defaultSimulatorArgs())
 	})
 
 	ginkgo.BeforeEach(func() {
@@ -369,19 +362,12 @@ func patchSimArgs(args []string) {
 
 	// Ensure the newly rolled-out sim pod is ready and accepting requests on simAdminURL
 	gomega.Eventually(func() error {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, simAdminURL+"/metrics", nil)
+		statusCode, err := probeHTTPGet(simAdminURL+"/metrics", 3*time.Second)
 		if err != nil {
 			return err
 		}
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close() //nolint:errcheck
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		if statusCode != http.StatusOK {
+			return fmt.Errorf("unexpected status code: %d", statusCode)
 		}
 		return nil
 	}, 60*time.Second, 1*time.Second).Should(gomega.Succeed())

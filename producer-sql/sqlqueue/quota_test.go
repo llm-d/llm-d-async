@@ -85,8 +85,7 @@ func TestQuotaSlotsOfALapsedHolderStopCounting(t *testing.T) {
 	requireNearbyDatabase(t)
 	withStore(t, func(t *testing.T, s *Store) {
 		ctx := context.Background()
-		const ttl = 300 * time.Millisecond
-		require.NoError(t, s.RegisterQuotaHolder(ctx, "dead", ttl))
+		require.NoError(t, s.RegisterQuotaHolder(ctx, "dead", leaseTTL))
 		require.NoError(t, s.RegisterQuotaHolder(ctx, "live", leaseTTL))
 		got, err := s.AcquireQuotaSlots(ctx, "dead", "k", 4, 4)
 		require.NoError(t, err)
@@ -95,6 +94,12 @@ func TestQuotaSlotsOfALapsedHolderStopCounting(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, got)
 
+		// The lease is shortened only now, so a slow runner cannot let it lapse
+		// before the assertions above.
+		const ttl = 50 * time.Millisecond
+		renewed, err := s.RenewQuotaHolder(ctx, "dead", ttl)
+		require.NoError(t, err)
+		require.True(t, renewed)
 		time.Sleep(ttl + 100*time.Millisecond)
 
 		got, err = s.AcquireQuotaSlots(ctx, "live", "k", 4, 4)
