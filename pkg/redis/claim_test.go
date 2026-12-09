@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -286,7 +287,7 @@ func TestRetryMover_CancelAfterRemoveStillMovesRetry(t *testing.T) {
 
 	moverCtx, stopMover := context.WithCancel(ctx)
 	defer stopMover()
-	rdb.AddHook(cancelAfterZRem{key: flow.retryQueue(), cancel: stopMover})
+	rdb.AddHook(cancelAfterZRemOf{key: flow.retryQueue(), cancel: stopMover})
 	done := make(chan struct{})
 	go func() { defer close(done); flow.retryMover(moverCtx) }()
 	select {
@@ -301,16 +302,16 @@ func TestRetryMover_CancelAfterRemoveStillMovesRetry(t *testing.T) {
 	}
 }
 
-// cancelAfterZRem cancels the retry mover's context as soon as its ZREM of key
+// cancelAfterZRemOf cancels the retry mover's context as soon as its ZREM of key
 // returns, the window in which StopConsuming can land.
-type cancelAfterZRem struct {
+type cancelAfterZRemOf struct {
 	key    string
 	cancel context.CancelFunc
 }
 
-func (h cancelAfterZRem) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h cancelAfterZRemOf) DialHook(next redis.DialHook) redis.DialHook { return next }
 
-func (h cancelAfterZRem) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+func (h cancelAfterZRemOf) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		err := next(ctx, cmd)
 		if args := cmd.Args(); cmd.Name() == "zrem" && len(args) > 1 && args[1] == h.key {
@@ -320,8 +321,145 @@ func (h cancelAfterZRem) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	}
 }
 
-func (h cancelAfterZRem) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+func (h cancelAfterZRemOf) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return next
+}
+
+// parkedRetry has a processor of its own claim and dispatch request id from
+// queue "q", then park it for retry as its retry worker does when the request
+// fails. The lease is already past, so a claim that outlives the processor's
+// Shutdown is redelivered by the next reclaimer pass. It returns the processor
+// and the parked retry member.
+func parkedRetry(t *testing.T, s *miniredis.Miniredis, rdb *redis.Client, id string, cluster bool) (*RedisSortedSetFlow, string) {
+	t.Helper()
+	ctx := context.Background()
+	_, member := claimEnvelope(t, id, testDeadline)
+	rdb.ZAdd(ctx, "q", redis.Z{Score: testScore, Member: member})
+
+	old := &RedisSortedSetFlow{rdb: redis.NewClient(&redis.Options{Addr: s.Addr()}), clusterKeys: cluster, batchSize: 10, claimLeaseTTL: -time.Minute}
+	sent := make(chan *api.InternalRequest, 1)
+	old.processMessagesWithConfig(ctx, sent, "q", "q", noopGate(), logr.Discard(), SortedSetQueueConfig{})
+	if len(sent) != 1 {
+		t.Fatal("the request was not dispatched")
+	}
+	old.flushRetryBatch(ctx, []pipeline.RetryMessage{{EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{InternalRequest: <-sent}}})
+	parked, err := rdb.ZRange(ctx, old.retryQueue(), 0, -1).Result()
+	if err != nil || len(parked) != 1 {
+		t.Fatalf("parked retries = %q (%v), want one", parked, err)
+	}
+	return old, parked[0]
+}
+
+// Shutdown drops a parked claim only while its retry is in the retry queue or
+// back in its request queue. A retry in neither, as after a mover was killed
+// between its ZREM and ZADD, keeps the claim for the reclaimer to redeliver.
+func TestShutdown_DropsParkedClaimOnlyWhileItsRetryIsQueued(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		move      func(ctx context.Context, rdb *redis.Client, retryQueue, member string)
+		wantClaim bool
+	}{
+		{name: "retry still parked", move: func(context.Context, *redis.Client, string, string) {}},
+		{name: "retry back in its queue", move: func(ctx context.Context, rdb *redis.Client, retryQueue, member string) {
+			rdb.ZRem(ctx, retryQueue, member)
+			rdb.ZAdd(ctx, "q", redis.Z{Score: testScore, Member: member})
+		}},
+		{name: "retry in neither", move: func(ctx context.Context, rdb *redis.Client, retryQueue, member string) {
+			rdb.ZRem(ctx, retryQueue, member)
+		}, wantClaim: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rdb, ctx, next := newClaimTestFlow(t)
+			old, member := parkedRetry(t, s, rdb, "r1", false)
+			tc.move(ctx, rdb, old.retryQueue(), member)
+			old.Shutdown()
+
+			claims, err := rdb.HLen(ctx, newClaimKeys("q", false).claimed).Result()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kept := claims == 1; kept != tc.wantClaim {
+				t.Fatalf("claim kept = %v, want %v", kept, tc.wantClaim)
+			}
+			if tc.wantClaim {
+				if n, err := next.reclaimExpiredClaims(ctx); err != nil || n != 1 {
+					t.Fatalf("the reclaimer redelivered %d requests (%v), want 1", n, err)
+				}
+			}
+		})
+	}
+}
+
+// A drop that fails is retried. One that keeps failing leaves the claim and the
+// retry in place, so the claim lapses and is redelivered.
+func TestShutdown_FailingDrop(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failures  int
+		wantClaim bool
+	}{
+		{name: "fails once", failures: 1},
+		{name: "keeps failing", failures: maxRetries, wantClaim: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rdb, ctx, _ := newClaimTestFlow(t)
+			old, member := parkedRetry(t, s, rdb, "r1", false)
+			old.rdb.AddHook(&failScripts{n: tc.failures})
+			old.Shutdown()
+
+			claims, err := rdb.HLen(ctx, newClaimKeys("q", false).claimed).Result()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kept := claims == 1; kept != tc.wantClaim {
+				t.Fatalf("claim kept = %v, want %v", kept, tc.wantClaim)
+			}
+			if err := rdb.ZScore(ctx, old.retryQueue(), member).Err(); err != nil {
+				t.Fatalf("the parked retry is gone: %v", err)
+			}
+		})
+	}
+}
+
+// failScripts fails the next n calls that run a script, a pipeline counting
+// once, the way a Redis error fails the drop.
+type failScripts struct{ n int }
+
+func (h *failScripts) fail(cmds []redis.Cmder) error {
+	if h.n == 0 {
+		return nil
+	}
+	for _, cmd := range cmds {
+		if name := cmd.Name(); name == "eval" || name == "evalsha" {
+			h.n--
+			err := errors.New("injected script error")
+			for _, c := range cmds {
+				c.SetErr(err)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *failScripts) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *failScripts) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if err := h.fail([]redis.Cmder{cmd}); err != nil {
+			return err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *failScripts) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		if err := h.fail(cmds); err != nil {
+			return err
+		}
+		return next(ctx, cmds)
+	}
 }
 
 func TestRenewClaim_ExtendsLiveAndIgnoresMissing(t *testing.T) {

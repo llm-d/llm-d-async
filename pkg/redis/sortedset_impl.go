@@ -1250,7 +1250,7 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 			// starts unmarked; a failed push below deletes the handle.
 			if v, ok := r.claimTokens.Load(claimKey(entry.requestID, entry.requestToken)); ok {
 				if h, ok := v.(*claimHandle); ok {
-					h.parked = true
+					h.retryMember = string(bytes)
 				}
 			}
 		}

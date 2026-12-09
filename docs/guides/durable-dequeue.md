@@ -55,8 +55,9 @@ While a request is held, a background **heartbeater** renews its lease every
 `claim_lease_ttl / 3` (clamped to 1s–30s) with token fencing — stale owners
 cannot extend a lease they no longer own. The lease TTL is therefore the
 crash *detection* window, not a processing-time budget. Graceful shutdown
-stops heartbeating and drops the claims of requests parked for retry; other
-unacked claims are then redelivered via the same lease-expiry path.
+stops heartbeating and drops the claims of requests parked for retry while
+their retry is still queued; other unacked claims are then redelivered via
+the same lease-expiry path.
 
 Every exit path is paired with exactly one claim outcome:
 
@@ -116,6 +117,12 @@ Tuning is via `transport-config` JSON (`claim_lease_ttl_seconds` / `claim_reclai
 - After a graceful shutdown, the retry queue holds the only copy of a request
   parked for retry, so a crash between the retry mover's `ZREM` and `ZADD`
   loses that request instead of redelivering it after lease expiry.
+- Changing `retry_queue_name` across a rollout strands requests parked in the
+  old set once their claims are dropped: drain the old set first or keep the
+  name.
+- In cluster mode the drop cannot read a retry queue in another hash slot, so
+  a request whose retry still waits there keeps its claim and can be
+  dispatched twice once that claim lapses.
 - No delivery counter or dead-letter queue: redelivery is bounded by each
   request's deadline — once it passes, the deadline-exceeded path produces the
   terminal record. Projects like asynq cap attempts and archive instead; here
