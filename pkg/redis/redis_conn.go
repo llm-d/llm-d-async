@@ -19,10 +19,11 @@ const (
 // cluster seed nodes or sentinel addresses beyond the one in URL, and
 // MasterName names the sentinel-monitored master.
 type ConnectionConfig struct {
-	URL        string
-	Mode       string
-	Addrs      []string
-	MasterName string
+	URL           string
+	Mode          string
+	Addrs         []string
+	MasterName    string
+	TLSMinVersion uint16
 }
 
 // validateConnection checks the topology fields against each other. URL
@@ -66,6 +67,9 @@ func universalOptions(c ConnectionConfig) (*redis.UniversalOptions, error) {
 	}
 	if c.Mode == ModeCluster && o.DB != 0 {
 		return nil, fmt.Errorf("mode %q does not support selecting database %d; use database 0 in url", ModeCluster, o.DB)
+	}
+	if o.TLSConfig != nil && c.TLSMinVersion != 0 {
+		o.TLSConfig.MinVersion = c.TLSMinVersion
 	}
 	return &redis.UniversalOptions{
 		Addrs:                 append([]string{o.Addr}, c.Addrs...),

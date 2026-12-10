@@ -108,6 +108,7 @@ spec:
           {{- if .Values.ap.tls.insecureSkipVerify }}
           - --tls-insecure-skip-verify=true
           {{- end }}
+          - --tls-min-version={{ .Values.ap.tls.minVersion | default "1.3" }}
           {{- if .Values.ap.tls.caCertKey }}
           - --tls-ca-cert=/etc/tls/{{ .Values.ap.tls.caCertKey }}
           {{- end }}

@@ -43,6 +43,7 @@ type openOptions struct {
 	tracerProvider trace.TracerProvider
 	maxConns       int
 	migrate        bool
+	tlsMinVersion  uint16
 }
 
 // OpenOption configures Open.
@@ -65,6 +66,11 @@ func WithMigrate() OpenOption {
 	return func(o *openOptions) { o.migrate = true }
 }
 
+// WithTLSMinVersion sets the minimum version for every TLS connection attempt.
+func WithTLSMinVersion(version uint16) OpenOption {
+	return func(o *openOptions) { o.tlsMinVersion = version }
+}
+
 func Open(ctx context.Context, dsn string, opts ...OpenOption) (*Store, error) {
 	var o openOptions
 	for _, opt := range opts {
@@ -77,6 +83,7 @@ func Open(ctx context.Context, dsn string, opts ...OpenOption) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sqlqueue: parse postgres dsn: %w", err)
 	}
+	setTLSMinVersion(cfg, o.tlsMinVersion)
 	if o.tracerProvider != nil {
 		cfg.Tracer = otelpgx.NewTracer(otelpgx.WithTracerProvider(o.tracerProvider))
 	}
@@ -105,6 +112,22 @@ func Open(ctx context.Context, dsn string, opts ...OpenOption) (*Store, error) {
 		return nil, fmt.Errorf("sqlqueue: %w", err)
 	}
 	return s, nil
+}
+
+func setTLSMinVersion(cfg *pgx.ConnConfig, version uint16) {
+	if version == 0 {
+		return
+	}
+	if cfg.TLSConfig != nil {
+		cfg.TLSConfig = cfg.TLSConfig.Clone()
+		cfg.TLSConfig.MinVersion = version
+	}
+	for _, fallback := range cfg.Fallbacks {
+		if fallback.TLSConfig != nil {
+			fallback.TLSConfig = fallback.TLSConfig.Clone()
+			fallback.TLSConfig.MinVersion = version
+		}
+	}
 }
 
 func validateDSN(dsn string) error {

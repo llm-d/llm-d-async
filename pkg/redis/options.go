@@ -12,6 +12,8 @@ import (
 // It is parsed from JSON provided via --transport-config or --transport-config-file.
 type PubSubConfig struct {
 	URL string `json:"url,omitempty"`
+	// TLSMinVersion is supplied by the process-wide TLS policy, not transport JSON.
+	TLSMinVersion uint16 `json:"-"`
 	// Mode, Addrs and MasterName select the Redis topology; see ConnectionConfig.
 	Mode            string        `json:"mode,omitempty"`
 	Addrs           []string      `json:"addrs,omitempty"`
@@ -84,13 +86,15 @@ func (c *PubSubConfig) Validate() error {
 }
 
 func (c *PubSubConfig) connection() ConnectionConfig {
-	return ConnectionConfig{URL: c.URL, Mode: c.Mode, Addrs: c.Addrs, MasterName: c.MasterName}
+	return ConnectionConfig{URL: c.URL, Mode: c.Mode, Addrs: c.Addrs, MasterName: c.MasterName, TLSMinVersion: c.TLSMinVersion}
 }
 
 // SortedSetConfig is the transport config for the Redis sorted-set flow.
 // It is parsed from JSON provided via --transport-config or --transport-config-file.
 type SortedSetConfig struct {
 	URL string `json:"url,omitempty"`
+	// TLSMinVersion is supplied by the process-wide TLS policy, not transport JSON.
+	TLSMinVersion uint16 `json:"-"`
 	// Mode, Addrs and MasterName select the Redis topology; see ConnectionConfig.
 	Mode       string   `json:"mode,omitempty"`
 	Addrs      []string `json:"addrs,omitempty"`
@@ -229,7 +233,7 @@ func (c *SortedSetConfig) validate(allowEmptyQueues bool) error {
 }
 
 func (c *SortedSetConfig) connection() ConnectionConfig {
-	return ConnectionConfig{URL: c.URL, Mode: c.Mode, Addrs: c.Addrs, MasterName: c.MasterName}
+	return ConnectionConfig{URL: c.URL, Mode: c.Mode, Addrs: c.Addrs, MasterName: c.MasterName, TLSMinVersion: c.TLSMinVersion}
 }
 
 // --- Deprecated per-backend flag options (kept for backwards compatibility) ---
