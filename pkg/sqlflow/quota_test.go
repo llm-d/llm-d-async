@@ -151,7 +151,7 @@ func TestQuotaStoresAdmitExactlyTheRateLimitTogether(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for range rounds {
-					ok, err := q.Admit(ctx, "k", limit, time.Hour)
+					_, ok, err := q.Admit(ctx, "k", limit, time.Hour)
 					if !assert.NoError(t, err) {
 						return
 					}
@@ -173,15 +173,15 @@ func TestQuotaStoreRateLimitWindowSlides(t *testing.T) {
 	ctx := context.Background()
 	const window = 500 * time.Millisecond
 	for i := range 2 {
-		ok, err := q.Admit(ctx, "k", 2, window)
+		_, ok, err := q.Admit(ctx, "k", 2, window)
 		require.NoError(t, err)
 		require.True(t, ok, "admit %d", i)
 	}
-	ok, err := q.Admit(ctx, "k", 2, window)
+	_, ok, err := q.Admit(ctx, "k", 2, window)
 	require.NoError(t, err)
 	require.False(t, ok)
 	time.Sleep(window + 50*time.Millisecond)
-	ok, err = q.Admit(ctx, "k", 2, window)
+	_, ok, err = q.Admit(ctx, "k", 2, window)
 	require.NoError(t, err)
 	require.True(t, ok)
 }
@@ -564,7 +564,7 @@ func TestQuotaStoreHeartbeatReapsIdleRows(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	release()
-	admitted, err := q.Admit(ctx, "rate", 5, 10*time.Millisecond)
+	_, admitted, err := q.Admit(ctx, "rate", 5, 10*time.Millisecond)
 	require.NoError(t, err)
 	require.True(t, admitted)
 

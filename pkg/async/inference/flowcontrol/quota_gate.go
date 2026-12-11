@@ -25,8 +25,9 @@ type QuotaStore interface {
 	// every slot is held; release returns the slot.
 	AcquireSlot(ctx context.Context, key string, limit int) (release func(), ok bool, err error)
 	// Admit counts one request for key unless limit requests were admitted in
-	// the trailing window.
-	Admit(ctx context.Context, key string, limit int, window time.Duration) (bool, error)
+	// the trailing window, in which case ok is false. undo takes the request out
+	// of the count; it is nil when the store cannot do that.
+	Admit(ctx context.Context, key string, limit int, window time.Duration) (undo func(), ok bool, err error)
 }
 
 // QuotaGate limits requests per value of a request metadata attribute.
@@ -65,6 +66,12 @@ func (g *QuotaGate) Budget(ctx context.Context) float64 {
 
 // Apply implements pipeline.Gate. A request without the attribute is not limited.
 func (g *QuotaGate) Apply(ctx context.Context, msg *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	return g.ApplyWithRollback(ctx, msg, releases, nil)
+}
+
+// ApplyWithRollback implements pipeline.RollbackGate. A rate admission is rolled
+// back, never released: it counts for its whole window after the request completes.
+func (g *QuotaGate) ApplyWithRollback(ctx context.Context, msg *api.InternalRequest, releases, rollbacks *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
 	val, ok := msg.PublicRequest.ReqMetadata()[g.attribute]
 	if !ok {
 		return pipeline.Continue(), nil
@@ -72,13 +79,13 @@ func (g *QuotaGate) Apply(ctx context.Context, msg *api.InternalRequest, release
 	key := fmt.Sprintf("%s%s:%s", g.prefix, g.attribute, val)
 
 	var admitted bool
-	var release func()
+	var release, undo func()
 	var err error
 	switch g.mode {
 	case QuotaModeConcurrency:
 		release, admitted, err = g.store.AcquireSlot(ctx, key, g.limit)
 	case QuotaModeRateLimit:
-		admitted, err = g.store.Admit(ctx, key, g.limit, g.window)
+		undo, admitted, err = g.store.Admit(ctx, key, g.limit, g.window)
 	default:
 		return pipeline.Verdict{}, fmt.Errorf("quota gate: unknown mode %q", g.mode)
 	}
@@ -96,6 +103,9 @@ func (g *QuotaGate) Apply(ctx context.Context, msg *api.InternalRequest, release
 	msg.SetClassification(api.ClassificationReserved)
 	if release != nil && releases != nil {
 		*releases = append(*releases, release)
+	}
+	if undo != nil && rollbacks != nil {
+		*rollbacks = append(*rollbacks, undo)
 	}
 	return pipeline.Continue(), nil
 }
