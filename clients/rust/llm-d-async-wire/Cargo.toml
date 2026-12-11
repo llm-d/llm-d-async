@@ -1,0 +1,19 @@
+[package]
+name = "llm-d-async-wire"
+description = "Shared serde wire types for the llm-d-async v1 JSON protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2"
+
+[dev-dependencies]
+jsonschema = { version = "0.29", default-features = false }
