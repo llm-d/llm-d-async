@@ -1,0 +1,3 @@
+{"id":"req-1","status_code":200,"payload":"{\"object\":\"chat.completion\"}","content_type":"application/json","headers":{"x-request-id":"abc"},"request_token":"abababababababababababababababab"}
+{"id":"req-1","status_code":200,"payload":"/wD+","payload_encoding":"base64","content_type":"application/octet-stream","request_token":"abababababababababababababababab"}
+{"id":"req-1","payload":"{\"error\":\"cancelled\"}","error_code":"CANCELLED","error_message":"cancelled","request_token":"abababababababababababababababab"}
