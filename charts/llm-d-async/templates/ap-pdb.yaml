@@ -1,0 +1,14 @@
+{{- if .Values.ap.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "llm-d-async.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-async.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ int .Values.ap.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "llm-d-async.selectorLabels" . | nindent 6 }}
+{{- end }}

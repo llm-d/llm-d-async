@@ -23,9 +23,28 @@ participating in validation and can tolerate the limitations below.
 | Cross-replica merge fairness | Validation in progress | Balanced workloads verify early progress with three independent random-robin policies and strong early reserved-tier progress with three independent tier-priority policies. Neither is a global ordering guarantee. |
 | Other shared gates | Unvalidated | Do not infer support from the representative saturation and cache tests. |
 
-The chart intentionally keeps the Deployment at one replica while this matrix
-is incomplete. The E2E suite scales its dedicated test Deployment directly; it
-does not expose a production `replicaCount` setting.
+The chart defaults to one replica. For a validated transport configuration,
+set the replica count and optional disruption budget explicitly:
+
+```yaml
+ap:
+  replicaCount: 3
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2
+```
+
+Multi-replica Deployments use a rolling strategy with zero unavailable pods
+and one surge pod. They also receive a soft hostname topology-spread constraint
+so the scheduler prefers different nodes without making the Deployment
+unschedulable on a single-node cluster. Set `ap.topologySpread.enabled=false`
+to disable that default, or use `ap.affinity` when placement must be strict.
+
+The PDB is opt-in because it can block node maintenance when replacement
+capacity is unavailable. Its `minAvailable` value must be smaller than
+`replicaCount`. The chart rejects `redis-pubsub` with more than one replica;
+that deprecated transport broadcasts each request to every subscriber instead
+of sharing work between replicas.
 
 ## Concurrency and gates
 
@@ -121,11 +140,11 @@ The Redis/Valkey E2E exercises these invariants:
    successfully exactly once.
 
 These checks establish focused Redis/Valkey evidence. They do not yet cover
-cross-version upgrades or rollback compatibility, production chart controls
-for replica count, PodDisruptionBudgets or topology spreading, involuntary node
-failure, or larger production topologies. A PDB constrains voluntary eviction;
-it does not place replicas on separate nodes, so production deployments also
-need an explicit topology-spread or anti-affinity policy.
+cross-version upgrades or rollback compatibility, involuntary node failure, or
+larger production topologies. A PDB constrains voluntary eviction; it does not
+guarantee that replicas run on separate nodes. The chart's soft topology spread
+is a placement preference, so deployments that require failure-domain
+separation need a stricter topology-spread or anti-affinity policy.
 
 ## Metrics aggregation
 

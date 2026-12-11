@@ -4,6 +4,45 @@ suite: transport validation
 templates:
   - templates/ap-deployments.yaml
 tests:
+  - it: should reject replica counts below one
+    set:
+      ap.replicaCount: 0
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.replicaCount must be at least 1."
+
+  - it: should reject multi-replica deprecated Redis PubSub
+    set:
+      ap.replicaCount: 2
+      ap.transport: redis-pubsub
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "redis-pubsub is unsupported with more than one Async Processor replica; use redis-sortedset or set ap.replicaCount=1."
+
+  - it: should reject a PDB for one replica
+    set:
+      ap.replicaCount: 1
+      ap.podDisruptionBudget.enabled: true
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.podDisruptionBudget.enabled requires ap.replicaCount of at least 2."
+
+  - it: should reject a PDB that blocks every voluntary disruption
+    set:
+      ap.replicaCount: 2
+      ap.podDisruptionBudget.enabled: true
+      ap.podDisruptionBudget.minAvailable: 2
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.podDisruptionBudget.minAvailable must be less than ap.replicaCount so voluntary disruptions can proceed."
+
   - it: should fail when no transport is configured at all
     asserts:
       - failedTemplate:
