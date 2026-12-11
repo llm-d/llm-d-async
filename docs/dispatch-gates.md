@@ -110,6 +110,12 @@ The available gate types, at a glance:
 ]
 ```
 
+> **Note:** A budget from a queue-level gate applies to that queue alone. Queues that target the same InferencePool each scale their own batch by the full budget. The budget is not split between them, so together they can dispatch more than one queue would.
+>
+> A pool-level gate is a single instance shared by every queue merged into that worker pool. It runs per message in the worker and returns a verdict, so it does not split a budget across queues either. A budget gate there refuses only when its budget is 0 or below; any positive budget, such as `0.3`, lets every message through. The exception is `endpoint-scrape` with `admission: counted`, which counts each message it admits. An admission gate there does cap those queues together. `local-max-concurrency` does so on each replica and does not reach queues on other worker pools; the Redis- and SQL-backed admission gates count across replicas.
+>
+> Dividing a budget across queues that target one InferencePool might require a custom gating strategy.
+
 ## Budget gates
 
 - `constant`: Always returns budget 1.0 (fully open). No parameters.
