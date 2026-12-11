@@ -73,6 +73,7 @@ var (
 	pubsubImage      = getEnvString("PUBSUB_IMAGE", "gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators")
 	kindNodeImage    = getEnvString("KIND_NODE_IMAGE", "kindest/node:v1.32.2@sha256:f226345927d7e348497136874b6d207e0b32cc52154ad8323129352923a3142f")
 	multiReplicaOnly = getEnvString("E2E_MULTI_REPLICA_ONLY", "false") == "true"
+	pubsubOnly       = getEnvString("E2E_PUBSUB_ONLY", "false") == "true"
 	gaieRoot         = os.Getenv("GAIE_ROOT")
 	routerRoot       = os.Getenv("ROUTER_ROOT")
 	// Router main is required for EndpointPickerConfig at llm-d.ai/v1.
@@ -218,7 +219,7 @@ func setupK8sCluster() {
 		gomega.Eventually(session).WithTimeout(600 * time.Second).Should(gexec.Exit(0))
 		kindLoadImageOnAllNodes(apImage)
 		loadEPPImage()
-		if !multiReplicaOnly {
+		if !multiReplicaOnly && !pubsubOnly {
 			pullIfMissing(oldAPImage)
 			kindLoadImage(oldAPImage)
 		}
@@ -275,7 +276,7 @@ func setupK8sCluster() {
 	kindLoadImageOnAllNodes(apImage)
 	kindLoadImage(simImage)
 
-	if !multiReplicaOnly {
+	if !multiReplicaOnly && !pubsubOnly {
 		pullIfMissing(oldAPImage)
 		kindLoadImage(oldAPImage)
 	}
@@ -540,6 +541,10 @@ func applyManifests() {
 			{"mt-merge", helmValuesDir + "/mt-merge.yaml"},
 			{"saturation", helmValuesDir + "/saturation.yaml"},
 		}
+	} else if pubsubOnly {
+		releases = []struct{ name, values string }{
+			{"pubsub", helmValuesDir + "/pubsub.yaml"},
+		}
 	}
 	for _, r := range releases {
 		helmInstall(r.name, r.values, map[string]string{
@@ -547,7 +552,7 @@ func applyManifests() {
 			"ap.image.tag":        imageTag,
 		})
 	}
-	if !multiReplicaOnly {
+	if !multiReplicaOnly && !pubsubOnly {
 		oldRepo, oldTag := splitImage(oldAPImage)
 		helmInstall("old-dispatcher", helmValuesDir+"/old-dispatcher.yaml", map[string]string{
 			"ap.image.repository": oldRepo,
@@ -781,6 +786,8 @@ func doRedeployEPPWithFlowControl() {
 			"mt-merge-llm-d-async",
 			"saturation-llm-d-async",
 		}
+	} else if pubsubOnly {
+		processorDeployments = []string{"pubsub-llm-d-async"}
 	}
 	for _, deploy := range processorDeployments {
 		cmd := exec.Command("kubectl", "--kubeconfig", kindKubeconfig,
