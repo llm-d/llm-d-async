@@ -655,3 +655,43 @@ func TestSendRequest_oversizedBodyWithReadError(t *testing.T) {
 		t.Errorf("err = %v (category %s), want the non-retryable size error", err, ce.Category())
 	}
 }
+
+func TestSendRequest_FlowQueueDuration(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		headerVal    string
+		setHeader    bool
+		wantDuration time.Duration
+	}{
+		{name: "positive_ms", headerVal: " 250 ", setHeader: true, wantDuration: 250 * time.Millisecond},
+		{name: "zero_ms", headerVal: "0", setHeader: true, wantDuration: 0},
+		{name: "negative_ignored", headerVal: "-5", setHeader: true, wantDuration: 0},
+		{name: "overflow_ignored", headerVal: "9223372036854775807", setHeader: true, wantDuration: 0},
+		{name: "invalid_ignored", headerVal: "abc", setHeader: true, wantDuration: 0},
+		{name: "absent", setHeader: false, wantDuration: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewHTTPInferenceClient(NewTestClient(func(*http.Request) (*http.Response, error) {
+				h := make(http.Header)
+				if tc.setHeader {
+					h.Set(asyncapi.FlowQueueDurationHeader, tc.headerVal)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(bytes.NewBufferString(`{"ok":true}`)),
+					Header:     h,
+				}, nil
+			}))
+			resp, err := client.SendRequest(t.Context(), "http://localhost/v1/completions", nil, []byte(`{}`))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if resp.FlowQueueDuration != tc.wantDuration {
+				t.Errorf("FlowQueueDuration = %v, want %v", resp.FlowQueueDuration, tc.wantDuration)
+			}
+			if _, leaked := resp.Headers[asyncapi.FlowQueueDurationHeader]; leaked {
+				t.Errorf("FlowQueueDurationHeader unexpectedly forwarded into ResultMessage headers: %v", resp.Headers)
+			}
+		})
+	}
+}

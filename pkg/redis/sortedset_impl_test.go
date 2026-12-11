@@ -2402,3 +2402,168 @@ func TestRedisSortedSetFlowShutdownClosesClient(t *testing.T) {
 		t.Fatal("Redis client remained usable after flow shutdown")
 	}
 }
+
+type stubPreClaimPoolGate struct {
+	mu       sync.Mutex
+	inFlight int
+	limit    int
+}
+
+var _ pipeline.Gate = (*stubPreClaimPoolGate)(nil)
+
+func (g *stubPreClaimPoolGate) Budget(context.Context) float64 { return 1.0 }
+func (g *stubPreClaimPoolGate) Apply(_ context.Context, _ *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inFlight >= g.limit {
+		return pipeline.Refuse().WithReason(metrics.ReasonGateClosed), nil
+	}
+	g.inFlight++
+	if releases != nil {
+		*releases = append(*releases, func() {
+			g.mu.Lock()
+			if g.inFlight > 0 {
+				g.inFlight--
+			}
+			g.mu.Unlock()
+		})
+	}
+	return pipeline.Continue(), nil
+}
+
+type stubCountingQueueGate struct {
+	mu         sync.Mutex
+	acquired   int
+	released   int
+	releasedCh chan struct{}
+}
+
+var _ pipeline.Gate = (*stubCountingQueueGate)(nil)
+
+func (g *stubCountingQueueGate) Budget(context.Context) float64 { return 1.0 }
+func (g *stubCountingQueueGate) Apply(_ context.Context, _ *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	g.mu.Lock()
+	g.acquired++
+	g.mu.Unlock()
+	if releases != nil {
+		*releases = append(*releases, func() {
+			g.mu.Lock()
+			g.released++
+			g.mu.Unlock()
+			if g.releasedCh != nil {
+				select {
+				case g.releasedCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+	}
+	return pipeline.Continue(), nil
+}
+
+func TestSortedSetFlow_PreClaimPoolGateRollsBackQueueGateAndWakes(t *testing.T) {
+	server, rdb, ctx, cancel := setupTest(t)
+	defer server.Close()
+	defer rdb.Close() // nolint:errcheck
+	defer cancel()
+
+	cfg := SortedSetConfig{
+		URL:            "redis://" + server.Addr(),
+		PollIntervalMs: 1500, // Long enough to distinguish wake-on-release from periodic polling.
+		BatchSize:      4,
+		Queues: []SortedSetQueueConfig{{
+			ID:           "q1",
+			QueueName:    "preclaim-req",
+			WorkerPoolID: "pool-a",
+			IGWBaseURL:   "http://gateway",
+		}},
+	}
+	cfg.ApplyDefaults()
+
+	flow, err := NewRedisSortedSetFlow(cfg, []pipeline.WorkerPoolConfig{{ID: "pool-a", Workers: 4}}, nil)
+	if err != nil {
+		t.Fatalf("create flow: %v", err)
+	}
+	t.Cleanup(func() {
+		flow.StopConsuming()
+		flow.Shutdown()
+	})
+
+	qGate := &stubCountingQueueGate{releasedCh: make(chan struct{}, 4)}
+	flow.queues["q1"].data.gate = qGate
+
+	poolGate := &stubPreClaimPoolGate{limit: 1}
+	if flow.RegisterPreClaimPoolGate("", poolGate) || flow.RegisterPreClaimPoolGate("pool-a", nil) {
+		t.Fatal("expected empty poolID or nil gate to be rejected")
+	}
+	if !flow.RegisterPreClaimPoolGate("pool-a", poolGate) {
+		t.Fatal("expected valid pool gate registration to succeed")
+	}
+
+	for _, id := range []string{"m1", "m2", "m3"} {
+		msg := api.RequestMessage{
+			ID:       id,
+			Created:  time.Now().Unix(),
+			Deadline: time.Now().Add(time.Minute).Unix(),
+			Payload:  testPayload(map[string]any{"model": "test"}),
+		}
+		if err := rdb.ZAdd(ctx, "preclaim-req", redis.Z{Score: float64(msg.Deadline), Member: envelopeJSON(msg)}).Err(); err != nil {
+			t.Fatalf("zadd %s: %v", id, err)
+		}
+	}
+
+	flow.Start(ctx)
+	reqCh := flow.RequestChannels()[0].Channel
+
+	var first *api.InternalRequest
+	select {
+	case first = <-reqCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for first message")
+	}
+
+	// Remaining messages in the batch are refused pre-claim after first dispatches,
+	// immediately rolling back the queue gate without claiming from Redis.
+	select {
+	case <-qGate.releasedCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timeout waiting for pre-claim queue gate rollback")
+	}
+	qGate.mu.Lock()
+	acquired, released := qGate.acquired, qGate.released
+	qGate.mu.Unlock()
+	if acquired < 2 || released != acquired-1 {
+		t.Fatalf("queue gate rollback mismatch: acquired=%d released=%d", acquired, released)
+	}
+	if depth, _ := rdb.ZCard(ctx, "preclaim-req").Result(); depth != 2 {
+		t.Fatalf("expected 2 unclaimed messages remaining in Redis, got %d", depth)
+	}
+
+	// Completing first message releases the pre-claim slot and wakes the queue well before 1500ms pollInterval.
+	flow.ResultChannel() <- api.NewHTTPResult(first.PublicRequest, first.InternalRouting, 200, []byte(`{}`))
+
+	var second *api.InternalRequest
+	select {
+	case second = <-reqCh:
+		if second.PublicRequest.ReqID() == first.PublicRequest.ReqID() {
+			t.Fatalf("expected distinct second message, got %s", second.PublicRequest.ReqID())
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timeout waiting for wake-on-result dispatch of second message")
+	}
+
+	// Retrying second message with future backoff also releases the slot and wakes the queue for m3.
+	flow.RetryChannel() <- pipeline.RetryMessage{
+		EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{InternalRequest: second},
+		BackoffDurationSeconds:   30,
+	}
+
+	select {
+	case third := <-reqCh:
+		if third.PublicRequest.ReqID() == first.PublicRequest.ReqID() || third.PublicRequest.ReqID() == second.PublicRequest.ReqID() {
+			t.Fatalf("expected distinct third message on wake-on-retry, got %s", third.PublicRequest.ReqID())
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timeout waiting for wake-on-retry dispatch of third message")
+	}
+}

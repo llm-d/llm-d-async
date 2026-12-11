@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/llm-d/llm-d-async/api"
 	"github.com/llm-d/llm-d-async/internal/health"
 	"github.com/llm-d/llm-d-async/internal/logging"
 	uotel "github.com/llm-d/llm-d-async/internal/otel"
@@ -146,6 +147,11 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 	dispatch := policy.MergeRequestChannels(flow.RequestChannels(), poolsMap)
 
 	poolGates := make(map[string]pipeline.Gate)
+	defer func() {
+		for _, gate := range poolGates {
+			metrics.RetireGateMetrics(gate)
+		}
+	}()
 	for poolID, pool := range poolsMap {
 		if pool.GateType != "" {
 			gate, err := gateFactory.CreateGate(pipeline.GateConfig{
@@ -153,7 +159,8 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 				GateParams: pool.GateParams,
 				// A pool gate covers every queue merged into the pool, so it has
 				// no single queue to name; pool_name alone identifies it.
-				Owner: pipeline.GateOwner{WorkerPoolID: poolID},
+				Owner:       pipeline.GateOwner{WorkerPoolID: poolID},
+				PoolWorkers: pool.Workers,
 			})
 			if err != nil {
 				return fmt.Errorf("failed to create pool gate for pool %q (type %q): %w", poolID, pool.GateType, err)
@@ -163,12 +170,22 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 			setupLog.Info("Created pool gate", "poolID", poolID, "gateType", pool.GateType, "gateParams", pool.GateParams)
 		}
 	}
+	workerPoolGates := make(map[string]pipeline.Gate, len(poolGates))
+	preClaimConsumer, _ := flow.(preClaimPoolGateConsumer)
+	for poolID, gate := range poolGates {
+		if rf, ok := gate.(*flowcontrol.ResponseFeedbackGate); ok && preClaimConsumer != nil && preClaimConsumer.RegisterPreClaimPoolGate(poolID, rf) {
+			workerPoolGates[poolID] = observeOnlyGate{obs: rf}
+			setupLog.Info("Registered pre-claim pool gate with transport", "poolID", poolID)
+		} else {
+			workerPoolGates[poolID] = gate
+		}
+	}
 
 	var wg sync.WaitGroup
 	for poolID, mergedChan := range dispatch.Channels {
 		pool := poolsMap[poolID]
 		workersCount := pool.Workers
-		poolGate := poolGates[poolID]
+		poolGate := workerPoolGates[poolID]
 
 		setupLog.Info("Spawning workers for pool", "poolID", poolID, "workers", workersCount, "hasGate", poolGate != nil)
 		for w := 1; w <= workersCount; w++ {
@@ -487,6 +504,35 @@ func buildTLSConfig(cfg TLSConfig) (*tls.Config, error) {
 	}
 
 	return tlsConfig, nil
+}
+
+// preClaimPoolGateConsumer is a flow that can evaluate a worker-pool gate
+// before claiming messages from the broker, avoiding lease/requeue churn.
+type preClaimPoolGateConsumer interface {
+	RegisterPreClaimPoolGate(poolID string, gate pipeline.Gate) bool
+}
+
+var _ preClaimPoolGateConsumer = (*redis.RedisSortedSetFlow)(nil)
+
+// observeOnlyGate passes worker-side Apply calls through while still reporting
+// dispatch outcomes to a pool gate whose admission runs pre-claim in the transport.
+type observeOnlyGate struct {
+	obs pipeline.FeedbackObserver
+}
+
+var (
+	_ pipeline.Gate             = observeOnlyGate{}
+	_ pipeline.FeedbackObserver = observeOnlyGate{}
+)
+
+func (observeOnlyGate) Budget(context.Context) float64 { return 1.0 }
+
+func (observeOnlyGate) Apply(context.Context, *api.InternalRequest, *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	return pipeline.Continue(), nil
+}
+
+func (g observeOnlyGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, out pipeline.DispatchOutcome) {
+	g.obs.ObserveOutcome(msg, sentAt, out)
 }
 
 // deadlineScalingSource is a flow whose queues can carry deadline_scaling

@@ -3,13 +3,17 @@ package flowcontrol
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/llm-d/llm-d-async/api"
 	"github.com/llm-d/llm-d-async/pipeline"
 	"github.com/llm-d/llm-d-async/pkg/metrics"
 )
 
-var _ pipeline.Gate = (*WaitOnRefuseGate)(nil)
+var (
+	_ pipeline.Gate             = (*WaitOnRefuseGate)(nil)
+	_ pipeline.FeedbackObserver = (*WaitOnRefuseGate)(nil)
+)
 
 // WaitOnRefuseGate wraps a single inner gate and converts any ActionRefuse
 // verdict from the inner gate into ActionWait.
@@ -24,6 +28,13 @@ func NewWaitOnRefuseGate(inner pipeline.Gate) *WaitOnRefuseGate {
 
 func (w *WaitOnRefuseGate) RetireGateMetrics() {
 	metrics.RetireGateMetrics(w.inner)
+}
+
+// ObserveOutcome forwards dispatch feedback to the wrapped gate if it observes outcomes.
+func (w *WaitOnRefuseGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, outcome pipeline.DispatchOutcome) {
+	if obs, ok := w.inner.(pipeline.FeedbackObserver); ok {
+		obs.ObserveOutcome(msg, sentAt, outcome)
+	}
 }
 
 // Budget implements pipeline.Gate.

@@ -3704,3 +3704,343 @@ func testPayload(m map[string]any) json.RawMessage {
 	}
 	return b
 }
+
+type recordingFeedbackGate struct {
+	mu       sync.Mutex
+	outcomes []pipeline.DispatchOutcome
+}
+
+var (
+	_ pipeline.Gate             = (*recordingFeedbackGate)(nil)
+	_ pipeline.FeedbackObserver = (*recordingFeedbackGate)(nil)
+)
+
+func (*recordingFeedbackGate) Budget(context.Context) float64 { return 1.0 }
+func (*recordingFeedbackGate) Apply(context.Context, *asyncapi.InternalRequest, *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	return pipeline.Continue(), nil
+}
+func (r *recordingFeedbackGate) ObserveOutcome(_ *asyncapi.InternalRequest, _ time.Time, out pipeline.DispatchOutcome) {
+	r.mu.Lock()
+	r.outcomes = append(r.outcomes, out)
+	r.mu.Unlock()
+}
+
+func (r *recordingFeedbackGate) snapshot() []pipeline.DispatchOutcome {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]pipeline.DispatchOutcome(nil), r.outcomes...)
+}
+
+func TestWorker_ObservePoolFeedback(t *testing.T) {
+	t.Run("forwards_flow_queue_duration_on_200", func(t *testing.T) {
+		gate := &recordingFeedbackGate{}
+
+		httpclient := NewTestClient(func(*http.Request) (*http.Response, error) {
+			h := make(http.Header)
+			h.Set(asyncapi.FlowQueueDurationHeader, "420")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewBufferString(`{"ok":true}`)),
+				Header:     h,
+			}, nil
+		})
+		inferenceClient := NewHTTPInferenceClient(httpclient)
+		requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+		retryChannel := make(chan pipeline.RetryMessage, 1)
+		resultChannel := make(chan asyncapi.ResultMessage, 1)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go WorkerWithGate(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, nil, gate)
+
+		requestChannel <- newEmb(asyncapi.RequestMessage{
+			ID: "fb-ok", Created: time.Now().Unix(), Deadline: time.Now().Add(time.Minute).Unix(),
+			Payload: testPayload(map[string]any{"model": "m"}),
+		}, "http://localhost:30800/v1/completions", nil)
+
+		select {
+		case res := <-resultChannel:
+			if _, leaked := res.Headers[asyncapi.FlowQueueDurationHeader]; leaked {
+				t.Fatalf("unexpected header leak in ResultMessage: %v", res.Headers)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timeout waiting for result")
+		}
+
+		got := gate.snapshot()
+		if len(got) != 1 || got[0].StatusCode != http.StatusOK || got[0].QueueDuration != 420*time.Millisecond || got[0].Duration <= 0 {
+			t.Fatalf("observed outcomes = %+v, want single 200 with QueueDuration=420ms and Duration>0", got)
+		}
+	})
+
+	t.Run("unpacks_429_dropped_reason_and_retry_after", func(t *testing.T) {
+		gate := &recordingFeedbackGate{}
+
+		httpclient := NewTestClient(func(*http.Request) (*http.Response, error) {
+			h := make(http.Header)
+			h.Set(asyncapi.DroppedReasonHeader, "rejected-saturated")
+			h.Set("Retry-After", "3")
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Body:       io.NopCloser(bytes.NewBufferString(`{"error":"busy"}`)),
+				Header:     h,
+			}, nil
+		})
+		inferenceClient := NewHTTPInferenceClient(httpclient)
+		requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+		retryChannel := make(chan pipeline.RetryMessage, 1)
+		resultChannel := make(chan asyncapi.ResultMessage, 1)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go WorkerWithGate(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, nil, gate)
+
+		requestChannel <- newEmb(asyncapi.RequestMessage{
+			ID: "fb-429", Created: time.Now().Unix(), Deadline: time.Now().Add(time.Minute).Unix(),
+			Payload: testPayload(map[string]any{"model": "m"}),
+		}, "http://localhost:30800/v1/completions", nil)
+
+		select {
+		case <-retryChannel:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timeout waiting for retry")
+		}
+
+		got := gate.snapshot()
+		if len(got) != 1 || got[0].StatusCode != http.StatusTooManyRequests || got[0].DroppedReason != "rejected-saturated" || got[0].RetryAfter != 3*time.Second || got[0].ServerError {
+			t.Fatalf("observed outcomes = %+v, want 429 rejected-saturated RetryAfter=3s ServerError=false", got)
+		}
+	})
+
+	t.Run("unpacks_503_no_endpoints_and_server_error", func(t *testing.T) {
+		gate := &recordingFeedbackGate{}
+
+		httpclient := NewTestClient(func(*http.Request) (*http.Response, error) {
+			h := make(http.Header)
+			h.Set(asyncapi.DroppedReasonHeader, "rejected-no-endpoints")
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Body:       io.NopCloser(bytes.NewBufferString(`{"error":"no endpoints"}`)),
+				Header:     h,
+			}, nil
+		})
+		inferenceClient := NewHTTPInferenceClient(httpclient)
+		requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+		retryChannel := make(chan pipeline.RetryMessage, 1)
+		resultChannel := make(chan asyncapi.ResultMessage, 1)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go WorkerWithGate(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, nil, gate)
+
+		requestChannel <- newEmb(asyncapi.RequestMessage{
+			ID: "fb-503", Created: time.Now().Unix(), Deadline: time.Now().Add(time.Minute).Unix(),
+			Payload: testPayload(map[string]any{"model": "m"}),
+		}, "http://localhost:30800/v1/completions", nil)
+
+		select {
+		case <-retryChannel:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timeout waiting for retry")
+		}
+
+		got := gate.snapshot()
+		if len(got) != 1 || got[0].StatusCode != http.StatusServiceUnavailable || got[0].DroppedReason != "rejected-no-endpoints" || !got[0].ServerError {
+			t.Fatalf("observed outcomes = %+v, want 503 rejected-no-endpoints ServerError=true", got)
+		}
+	})
+
+	t.Run("preserves_429_response_arriving_right_at_deadline_expiry", func(t *testing.T) {
+		gate := &recordingFeedbackGate{}
+
+		httpclient := NewTestClient(func(req *http.Request) (*http.Response, error) {
+			<-req.Context().Done()
+			h := make(http.Header)
+			h.Set(asyncapi.DroppedReasonHeader, "rejected-saturated")
+			h.Set("Retry-After", "4")
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Body:       io.NopCloser(bytes.NewBufferString(`{"error":"busy"}`)),
+				Header:     h,
+			}, nil
+		})
+		inferenceClient := NewHTTPInferenceClient(httpclient)
+		requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+		retryChannel := make(chan pipeline.RetryMessage, 1)
+		resultChannel := make(chan asyncapi.ResultMessage, 1)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go WorkerWithGate(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, nil, gate)
+
+		requestChannel <- newEmb(asyncapi.RequestMessage{
+			ID: "fb-race-429", Created: time.Now().Unix(), Deadline: time.Now().Add(1 * time.Second).Unix(),
+			Payload: testPayload(map[string]any{"model": "m"}),
+		}, "http://localhost:30800/v1/completions", nil)
+
+		select {
+		case <-resultChannel:
+		case <-retryChannel:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timeout waiting for worker completion")
+		}
+
+		got := gate.snapshot()
+		if len(got) != 1 || got[0].StatusCode != http.StatusTooManyRequests || got[0].DroppedReason != "rejected-saturated" || got[0].RetryAfter != 4*time.Second {
+			t.Fatalf("observed outcomes = %+v, want completed 429 preserved despite concurrent deadline expiry", got)
+		}
+	})
+
+	t.Run("skips_feedback_on_caller_deadline_exceeded", func(t *testing.T) {
+		gate := &recordingFeedbackGate{}
+
+		httpclient := NewTestClient(func(req *http.Request) (*http.Response, error) {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+		inferenceClient := NewHTTPInferenceClient(httpclient)
+		requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+		retryChannel := make(chan pipeline.RetryMessage, 1)
+		resultChannel := make(chan asyncapi.ResultMessage, 1)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go WorkerWithGate(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, nil, gate)
+
+		requestChannel <- newEmb(asyncapi.RequestMessage{
+			ID: "fb-deadline", Created: time.Now().Unix(), Deadline: time.Now().Add(1 * time.Second).Unix(),
+			Payload: testPayload(map[string]any{"model": "m"}),
+		}, "http://localhost:30800/v1/completions", nil)
+
+		select {
+		case res := <-resultChannel:
+			if res.ErrorCode != asyncapi.ErrCodeDeadlineExceeded {
+				t.Fatalf("expected DEADLINE_EXCEEDED, got %q", res.ErrorCode)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timeout waiting for deadline result")
+		}
+
+		if got := gate.snapshot(); len(got) != 0 {
+			t.Fatalf("expected caller deadline abort to skip feedback observation, got %+v", got)
+		}
+	})
+
+	t.Run("skips_feedback_on_inflight_cancellation_watcher", func(t *testing.T) {
+		gate := &recordingFeedbackGate{}
+
+		const (
+			reqID = "fb-cancel-inflight"
+			token = "tok-cancel-inflight"
+		)
+		checker := &stubCancellationChecker{}
+		started := make(chan struct{})
+		httpclient := NewTestClient(func(req *http.Request) (*http.Response, error) {
+			close(started)
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+		inferenceClient := NewHTTPInferenceClient(httpclient)
+		requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+		retryChannel := make(chan pipeline.RetryMessage, 1)
+		resultChannel := make(chan asyncapi.ResultMessage, 1)
+
+		ctx, cancel := context.WithCancel(WithCancellationChecker(t.Context(), checker))
+		defer cancel()
+		go WorkerWithGate(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, nil, gate)
+
+		emb := newEmb(asyncapi.RequestMessage{
+			ID: reqID, Created: time.Now().Unix(), Deadline: time.Now().Add(time.Minute).Unix(),
+			Payload: testPayload(map[string]any{"model": "m"}),
+		}, "http://localhost:30800/v1/completions", nil)
+		emb.RequestToken = token
+		requestChannel <- emb
+
+		<-started
+		checker.setCancelled(reqID, token, true)
+
+		select {
+		case res := <-resultChannel:
+			if res.ErrorCode != asyncapi.ErrCodeCancelled {
+				t.Fatalf("expected CANCELLED, got %q", res.ErrorCode)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timeout waiting for cancelled result")
+		}
+
+		if got := gate.snapshot(); len(got) != 0 {
+			t.Fatalf("expected inflight cancellation to skip feedback observation, got %+v", got)
+		}
+	})
+
+	t.Run("reports_server_error_on_per_attempt_request_timeout", func(t *testing.T) {
+		gate := &recordingFeedbackGate{}
+
+		httpclient := NewTestClient(func(req *http.Request) (*http.Response, error) {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+		inferenceClient := NewHTTPInferenceClient(httpclient)
+		requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+		retryChannel := make(chan pipeline.RetryMessage, 1)
+		resultChannel := make(chan asyncapi.ResultMessage, 1)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		// Short per-attempt requestTimeout (150ms) with a far-future caller deadline (1m).
+		go WorkerWithGate(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, 150*time.Millisecond, nil, gate)
+
+		requestChannel <- newEmb(asyncapi.RequestMessage{
+			ID: "fb-attempt-timeout", Created: time.Now().Unix(), Deadline: time.Now().Add(time.Minute).Unix(),
+			Payload: testPayload(map[string]any{"model": "m"}),
+		}, "http://localhost:30800/v1/completions", nil)
+
+		select {
+		case <-retryChannel:
+		case <-resultChannel:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timeout waiting for worker completion after per-attempt timeout")
+		}
+
+		got := gate.snapshot()
+		if len(got) != 1 || !got[0].ServerError || got[0].DroppedReason != "" || got[0].Duration <= 0 {
+			t.Fatalf("observed outcomes = %+v, want single ServerError=true outcome with Duration>0", got)
+		}
+	})
+
+	t.Run("skips_feedback_on_worker_shutdown", func(t *testing.T) {
+		gate := &recordingFeedbackGate{}
+
+		started := make(chan struct{})
+		httpclient := NewTestClient(func(req *http.Request) (*http.Response, error) {
+			close(started)
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+		inferenceClient := NewHTTPInferenceClient(httpclient)
+		requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+		retryChannel := make(chan pipeline.RetryMessage, 1)
+		resultChannel := make(chan asyncapi.ResultMessage, 1)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		go WorkerWithGate(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, nil, gate)
+
+		requestChannel <- newEmb(asyncapi.RequestMessage{
+			ID: "fb-shutdown", Created: time.Now().Unix(), Deadline: time.Now().Add(time.Minute).Unix(),
+			Payload: testPayload(map[string]any{"model": "m"}),
+		}, "http://localhost:30800/v1/completions", nil)
+
+		<-started
+		cancel()
+
+		select {
+		case <-retryChannel:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timeout waiting for shutdown retry requeue")
+		}
+
+		if got := gate.snapshot(); len(got) != 0 {
+			t.Fatalf("expected shutdown abort to skip feedback observation, got %+v", got)
+		}
+	})
+}

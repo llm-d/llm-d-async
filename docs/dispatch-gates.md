@@ -17,6 +17,7 @@ The available gate types, at a glance:
 | `redis-quota` | admission | Per-attribute quota (rate limit or concurrency) via Redis. |
 | `sql-quota` | admission | `redis-quota` counted in the `sql` transport's Postgres database (**experimental**). |
 | `tier-priority-admission` | admission | Three-way verdict from saturation × tier × classification. |
+| `response-feedback` | admission | Paces per-band concurrency from router HTTP responses (queue delay, evictions, `429`/`502`/`503`/`504`, and `Retry-After`) without Prometheus. Evaluates before claiming on `redis-sortedset`. |
 | `composite` | combinator | Combines multiple gates: minimum budget across all inner dispatch gates, all-or-nothing quota acquisition across inner attribute gates. |
 | `wait-on-refuse` | combinator | Wraps an inner gate and converts `ActionRefuse` into `ActionWait` (parking in-memory instead of broker redelivery). |
 
@@ -393,6 +394,24 @@ The available gate types, at a glance:
   - `saturation_gate` (**required**): The type string of the inner gate used to evaluate pool saturation (e.g. `"prometheus-query"`).
   - `saturation_gate_params` (optional): JSON-serialized string of parameters for the inner saturation gate.
   - `tier_label` (optional): The label key to check the queue's SLA tier. Default is `"tier"`.
+
+- `response-feedback`: Worker-pool concurrency gate (pool-level only, not supported on individual queues) that paces each `(classification, tier)` band from live `llm-d-router` HTTP responses (`x-llm-d-flow-queue-duration-ms`, `429` evictions and `Retry-After`, and `502`/`503`/`504`) without Prometheus or fixed latency targets. On `redis-sortedset`, a direct `response-feedback` pool gate evaluates before claiming messages from Redis; `sql`, `gcp-pubsub`, and combinator wrappers (`composite`, `wait-on-refuse`, `tier-priority-admission`) run on workers and forward response feedback. See [docs/response-feedback.md](response-feedback.md) for the control laws, worked example, and failure modes.
+  - `min_window` (optional): Minimum concurrency window per band. Default is `1`.
+  - `max_window` (optional): Maximum concurrency window per band. Defaults to the owning worker pool's configured `workers` (fallback `16`).
+  - `max_retry_after` (optional): Upper bound on the base pause duration for `429`/`502`/`503`/`504` responses (Go duration string; `+0-25%` jitter is applied after clamping, so effective pauses reach up to `1.25x`). Default is `"5s"`.
+  - `tier_label` (optional): Queue label key combined with request classification to form the band key (`classification:tier`). Default is `"tier"`.
+
+  Minimal `worker-pools.json` entry (zero required `gate_params`):
+
+  ```json
+  [
+    {
+      "id": "teams",
+      "workers": 16,
+      "gate_type": "response-feedback"
+    }
+  ]
+  ```
 
 ## Combinator gates
 

@@ -29,6 +29,7 @@ const (
 	LabelInferencePool = "inference_pool"
 	LabelGateType      = "gate_type"
 	LabelGateIndex     = "gate_index"
+	LabelBand          = "band"
 )
 
 var queueLabels = []string{LabelQueueID, LabelQueueName, LabelPoolName}
@@ -194,6 +195,14 @@ var (
 		Subsystem: SchedulerSubsystem, Name: "async_gate_instance_metric_source_available",
 		Help: "1 when the gate instance obtained a usable metric reading, or 0 when it used its fallback.",
 	}, gateInstanceLabels)
+	FeedbackWindow = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Subsystem: SchedulerSubsystem, Name: "async_feedback_window",
+		Help: "Current per-band concurrency window maintained by a response-feedback pool gate.",
+	}, []string{LabelPoolName, LabelBand})
+	FeedbackPaused = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Subsystem: SchedulerSubsystem, Name: "async_feedback_paused",
+		Help: "1 when a response-feedback pool gate band was paused on its last admission check or outcome, 0 otherwise (updated on activity, not by a background timer).",
+	}, []string{LabelPoolName, LabelBand})
 )
 
 // Gate decision reason label values for async_gate_decisions_total.
@@ -581,6 +590,29 @@ func SetGateMetricSourceAvailable(available bool, queueID, queueName, poolName, 
 	GateMetricSourceAvailable.WithLabelValues(queueID, queueName, poolName, inferencePool).Set(v)
 }
 
+// SetFeedbackBandState updates the live window and pause gauges for one band
+// of a response-feedback pool gate.
+func SetFeedbackBandState(poolName, band string, window float64, paused bool) {
+	if poolName == "" || band == "" {
+		return
+	}
+	FeedbackWindow.WithLabelValues(poolName, band).Set(window)
+	p := 0.0
+	if paused {
+		p = 1.0
+	}
+	FeedbackPaused.WithLabelValues(poolName, band).Set(p)
+}
+
+// DeleteFeedbackBandState removes the feedback gauges for a retired band.
+func DeleteFeedbackBandState(poolName, band string) {
+	if poolName == "" || band == "" {
+		return
+	}
+	FeedbackWindow.DeleteLabelValues(poolName, band)
+	FeedbackPaused.DeleteLabelValues(poolName, band)
+}
+
 // GetCollectors returns all custom collectors for the async processor.
 func GetAsyncProcessorCollectors(supportsMessageLatency bool) []prometheus.Collector {
 	collectors := []prometheus.Collector{
@@ -591,6 +623,7 @@ func GetAsyncProcessorCollectors(supportsMessageLatency bool) []prometheus.Colle
 		DrainLimitRPS, DrainLimitLeaseValid, DrainLimitValidUntil, GateDecisions,
 		GateMetricValue, GateMetricThreshold, GateMetricSourceAvailable,
 		gateInstanceValue, gateInstanceThreshold, gateInstanceSourceAvailable,
+		FeedbackWindow, FeedbackPaused,
 	}
 	if supportsMessageLatency {
 		collectors = append(collectors, MessageLatencyTime)

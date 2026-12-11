@@ -61,6 +61,7 @@ type queueRuntime struct {
 	config  SortedSetQueueConfig
 	cancel  context.CancelFunc
 	done    chan struct{}
+	wakeCh  chan struct{}
 	started bool
 }
 
@@ -117,6 +118,7 @@ type RedisSortedSetFlow struct {
 	activeReleases      sync.Map
 	gate                pipeline.Gate
 	gateFactory         pipeline.GateFactory
+	poolGates           map[string]pipeline.Gate
 
 	// queueMu guards the complete live queue state: queues, queueOrder,
 	// configMap, defaultRequestQueueName and stopped. consumeWg.Add for a
@@ -342,7 +344,7 @@ func NewRedisSortedSetFlow(cfg SortedSetConfig, workerPools []pipeline.WorkerPoo
 			return nil, err
 		}
 		r.configMap[queueCfg.ID] = queueCfg
-		r.queues[queueCfg.ID] = &queueRuntime{data: data, config: queueCfg, done: make(chan struct{})}
+		r.queues[queueCfg.ID] = &queueRuntime{data: data, config: queueCfg, done: make(chan struct{}), wakeCh: make(chan struct{}, 1)}
 		r.queueOrder = append(r.queueOrder, queueCfg.ID)
 	}
 
@@ -489,7 +491,7 @@ func (r *RedisSortedSetFlow) ReconfigureQueues(queues []SortedSetQueueConfig, be
 		if err != nil {
 			return QueueReconfigureResult{}, err
 		}
-		prepared[queueCfg.ID] = &queueRuntime{data: data, config: queueCfg}
+		prepared[queueCfg.ID] = &queueRuntime{data: data, config: queueCfg, wakeCh: make(chan struct{}, 1)}
 	}
 
 	newConfigMap := make(map[string]SortedSetQueueConfig, len(normalized))
@@ -787,6 +789,8 @@ func (r *RedisSortedSetFlow) requestWorker(ctx context.Context, entry *queueRunt
 			return
 		case <-ticker.C:
 			r.processMessagesWithConfig(ctx, d.channel.Channel, d.queueName, d.queueID, gate, logger, cfg)
+		case <-entry.wakeCh:
+			r.processMessagesWithConfig(ctx, d.channel.Channel, d.queueName, d.queueID, gate, logger, cfg)
 		}
 	}
 }
@@ -953,9 +957,14 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			continue
 		}
 
-		// Apply gate
+		// Apply queue gate plus any opt-in pre-claim pool gate before claiming.
 		var releases []pipeline.GateReleaseFunc
-		verdict, err := gate.Apply(ctx, ir, &releases)
+		var verdict pipeline.Verdict
+		if pg := r.preClaimPoolGate(poolName); pg != nil {
+			verdict, err = pipeline.ApplyChain(ctx, ir, []pipeline.Gate{gate, pg}, &releases)
+		} else {
+			verdict, err = gate.Apply(ctx, ir, &releases)
+		}
 		if err != nil {
 			logger.V(logutil.DEFAULT).Error(err, "Gating failed")
 			metrics.RecordGateDecision(metrics.ReasonError, queueID, queueName, poolName)
@@ -965,7 +974,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			continue
 		}
 
-		if verdict.Action == pipeline.ActionRefuse {
+		if verdict.Action == pipeline.ActionRefuse || verdict.Action == pipeline.ActionWait {
 			reason := verdict.Reason
 			if reason == "" {
 				reason = metrics.ReasonGateClosed
@@ -1052,6 +1061,55 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 		}
 		handled++
 	}
+}
+
+// RegisterPreClaimPoolGate registers a worker-pool gate to run together with
+// each queue's gate before claiming a message from Redis, rolling back the
+// queue gate on refusal and waking the queue loop on completion or retry.
+// Returns false if poolID is empty or gate is nil.
+func (r *RedisSortedSetFlow) RegisterPreClaimPoolGate(poolID string, gate pipeline.Gate) bool {
+	if poolID == "" || gate == nil {
+		return false
+	}
+	r.queueMu.Lock()
+	if r.poolGates == nil {
+		r.poolGates = make(map[string]pipeline.Gate)
+	}
+	r.poolGates[poolID] = gate
+	r.queueMu.Unlock()
+	return true
+}
+
+func (r *RedisSortedSetFlow) wakePoolByQueueID(queueID string) {
+	r.queueMu.RLock()
+	if len(r.poolGates) == 0 {
+		r.queueMu.RUnlock()
+		return
+	}
+	poolName := ""
+	if cfg, ok := r.configMap[queueID]; ok {
+		poolName = cfg.WorkerPoolID
+	}
+	if poolName == "" || r.poolGates[poolName] == nil {
+		r.queueMu.RUnlock()
+		return
+	}
+	for _, entry := range r.queues {
+		if entry.wakeCh != nil && entry.config.WorkerPoolID == poolName {
+			select {
+			case entry.wakeCh <- struct{}{}:
+			default:
+			}
+		}
+	}
+	r.queueMu.RUnlock()
+}
+
+func (r *RedisSortedSetFlow) preClaimPoolGate(poolName string) pipeline.Gate {
+	r.queueMu.RLock()
+	pg := r.poolGates[poolName]
+	r.queueMu.RUnlock()
+	return pg
 }
 
 // dispatch hands a claimed request downstream, reporting false when ctx ends
@@ -1191,6 +1249,7 @@ func (r *RedisSortedSetFlow) retryWorker(ctx context.Context) {
 		// BEFORE re-enqueue: a re-dispatch can only occur after flushRetryBatch's
 		// ZAdd, so releasing first prevents the reservation from being overwritten
 		// and orphaned.
+		wokeQueues := make(map[string]struct{})
 		for _, m := range batch {
 			if m.InternalRequest == nil || m.PublicRequest == nil {
 				continue
@@ -1198,10 +1257,14 @@ func (r *RedisSortedSetFlow) retryWorker(ctx context.Context) {
 			if val, ok := r.activeReleases.LoadAndDelete(m.PublicRequest.ReqID()); ok {
 				if rels, ok := val.([]pipeline.GateReleaseFunc); ok {
 					pipeline.ReleaseGateReleases(rels)
+					wokeQueues[m.QueueID] = struct{}{}
 				}
 			}
 		}
 		r.flushRetryBatch(processCtx, batch)
+		for qid := range wokeQueues {
+			r.wakePoolByQueueID(qid)
+		}
 	}
 
 	for {
@@ -1325,14 +1388,19 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 func (r *RedisSortedSetFlow) resultWorker(ctx context.Context) {
 	processMsg := func(flushCtx context.Context, msg api.ResultMessage) {
 		batch := drainBatch(msg, r.resultChannel, maxBatchSize)
+		wokeQueues := make(map[string]struct{})
 		for _, m := range batch {
 			if val, ok := r.activeReleases.LoadAndDelete(m.ID); ok {
 				if rels, ok := val.([]pipeline.GateReleaseFunc); ok {
 					pipeline.ReleaseGateReleases(rels)
+					wokeQueues[m.Routing.QueueID] = struct{}{}
 				}
 			}
 		}
 		r.flushResultBatch(flushCtx, batch)
+		for qid := range wokeQueues {
+			r.wakePoolByQueueID(qid)
+		}
 	}
 
 	for {

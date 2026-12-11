@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	asyncapi "github.com/llm-d/llm-d-async/api"
 	"github.com/llm-d/llm-d-async/pkg/util"
@@ -110,10 +112,11 @@ func (h *HTTPInferenceClient) SendRequest(ctx context.Context, url string, heade
 		}
 	}
 	resp := &asyncapi.InferenceResponse{
-		StatusCode:  result.StatusCode,
-		Body:        body,
-		ContentType: result.Header.Get("Content-Type"),
-		Headers:     h.forwardedHeaders(result.Header),
+		StatusCode:        result.StatusCode,
+		Body:              body,
+		ContentType:       result.Header.Get("Content-Type"),
+		Headers:           h.forwardedHeaders(result.Header),
+		FlowQueueDuration: parseFlowQueueDuration(result.Header.Get(asyncapi.FlowQueueDurationHeader)),
 	}
 	if err != nil {
 		return resp, &asyncapi.ClientError{
@@ -176,6 +179,17 @@ func transportErrorCategory(err error) asyncapi.ErrorCategory {
 	default:
 		return asyncapi.ErrCategoryUnknown
 	}
+}
+
+func parseFlowQueueDuration(raw string) time.Duration {
+	if raw == "" {
+		return 0
+	}
+	ms, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || ms <= 0 || ms > int64(math.MaxInt64/time.Millisecond) {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 var errResponseTooLarge = errors.New("response body too large")
