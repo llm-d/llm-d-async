@@ -208,6 +208,10 @@ Producers can inject W3C Trace Context (`traceparent`/`tracestate`) and Baggage 
 
 The processor also injects trace context into outgoing inference requests via W3C headers, so `llm-d-router` can continue the trace.
 
+**Log correlation:**
+
+From the start of its `process-request` span, a request's log lines carry the span's `trace_id` and `span_id`, the keys `llm-d-router` logs, so a query by `trace_id` returns the lines of both components for one request. With tracing disabled the keys are absent.
+
 **Configuration:**
 
 Tracing is controlled via standard OpenTelemetry environment variables. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to enable; leave it empty to disable (no-op).
