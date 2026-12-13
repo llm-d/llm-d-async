@@ -1,9 +1,13 @@
 package producer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -482,22 +486,185 @@ func TestCancelRequests_UnknownRequestIDIsNoOp(t *testing.T) {
 	assert.False(t, mr.Exists(api.RequestCancellationKey("unknown-request")))
 }
 
-func TestSubmitRequest_ClearsStaleCancellationMarker(t *testing.T) {
+func TestSubmitRequest_ReusedIDKeepsTheEarlierCancel(t *testing.T) {
 	producer, mr := setupTestProducer(t)
 
 	ctx := context.Background()
 	requestID := "reused-id"
-	mr.Set(api.RequestCancellationKey(requestID), "1")
+	submit := func() string {
+		t.Helper()
+		require.NoError(t, producer.SubmitRequest(ctx, &api.RequestMessage{
+			ID:       requestID,
+			Created:  time.Now().Unix(),
+			Deadline: time.Now().Add(1 * time.Hour).Unix(),
+			Payload:  testPayload(map[string]any{"model": "test"}),
+		}))
+		token, err := mr.Get(api.RequestActiveTokenKey(requestID))
+		require.NoError(t, err)
+		return token
+	}
 
-	err := producer.SubmitRequest(ctx, &api.RequestMessage{
-		ID:       requestID,
+	first := submit()
+	require.NoError(t, producer.CancelRequests(ctx, []string{requestID}))
+	second := submit()
+	assert.NotEqual(t, first, second)
+
+	marker, err := mr.Get(api.RequestCancellationKey(requestID))
+	require.NoError(t, err)
+	assert.Equal(t, first, marker, "the queued first generation stays cancelled")
+}
+
+// Write substrings that pick which reply dropReplyConn loses.
+const (
+	// dropEnqueueScript matches the EVAL of the enqueue script.
+	dropEnqueueScript = "\r\neval\r\n"
+	// dropClusterPipeline matches the pipeline that enqueueCluster sends
+	// before the enqueue script: only it names the active-token key.
+	dropClusterPipeline = "request-active:"
+)
+
+// dropReplyConn fails the reply read of the first write containing dropOn
+// with io.EOF after the server has answered, as a connection reset after the
+// commands ran would. go-redis then retries the write. onDrop runs between
+// the two attempts.
+type dropReplyConn struct {
+	net.Conn
+	dropOn []byte
+	armed  *atomic.Bool
+	onDrop func()
+	drop   bool
+}
+
+func (c *dropReplyConn) Write(b []byte) (int, error) {
+	if bytes.Contains(bytes.ToLower(b), c.dropOn) && c.armed.CompareAndSwap(true, false) {
+		c.drop = true
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *dropReplyConn) Read(b []byte) (int, error) {
+	if c.drop {
+		_, _ = c.Conn.Read(b) // the reply arrived, so the script ran
+		_ = c.Close()
+		if c.onDrop != nil {
+			c.onDrop()
+		}
+		return 0, io.EOF
+	}
+	return c.Conn.Read(b)
+}
+
+// submitWithLostReply submits r1 through a client that loses the reply to the
+// first write containing dropOn, and requires that the loss happened.
+func submitWithLostReply(t *testing.T, mr *miniredis.Miniredis, cluster bool, deadline int64, dropOn string, onDrop func(*RedisSortedSetProducer)) {
+	t.Helper()
+	var armed atomic.Bool
+	armed.Store(true)
+	var producer *RedisSortedSetProducer
+	dialer := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &dropReplyConn{Conn: conn, dropOn: []byte(dropOn), armed: &armed, onDrop: func() {
+			if onDrop != nil {
+				onDrop(producer)
+			}
+		}}, nil
+	}
+	var client redis.UniversalClient = redis.NewClient(&redis.Options{Addr: mr.Addr(), Dialer: dialer})
+	if cluster {
+		client = redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{mr.Addr()}, Dialer: dialer})
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	var err error
+	producer, err = NewRedisSortedSetProducer(RedisSortedSetConfig{
+		RequestQueueName: "requests",
+		ResultQueueName:  "results",
+	}, WithRedisClient(client))
+	require.NoError(t, err)
+
+	err = producer.SubmitRequest(context.Background(), &api.RequestMessage{
+		ID:       "r1",
 		Created:  time.Now().Unix(),
-		Deadline: time.Now().Add(1 * time.Hour).Unix(),
+		Deadline: deadline,
 		Payload:  testPayload(map[string]any{"model": "test"}),
 	})
 	require.NoError(t, err)
-	assert.False(t, mr.Exists(api.RequestCancellationKey(requestID)))
-	assert.True(t, mr.Exists(api.RequestActiveTokenKey(requestID)))
+	require.False(t, armed.Load(), "the reply was dropped")
+}
+
+func TestSubmitRequest_RetryAfterLostReplyEnqueuesOnce(t *testing.T) {
+	for name, cluster := range map[string]bool{"standalone": false, "cluster": true} {
+		t.Run(name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			deadline := time.Now().Add(time.Hour).Unix()
+			submitWithLostReply(t, mr, cluster, deadline, dropEnqueueScript, nil)
+
+			members, err := mr.ZMembers("requests")
+			require.NoError(t, err)
+			assert.Len(t, members, 1)
+			seq, err := mr.Get(enqueueSeqKey("requests", deadline, cluster))
+			require.NoError(t, err)
+			assert.Equal(t, "1", seq)
+		})
+	}
+}
+
+func TestSubmitRequest_RetryAfterLostReplyKeepsACancel(t *testing.T) {
+	tests := []struct {
+		name    string
+		cluster bool
+		dropOn  string
+	}{
+		{"standalone", false, dropEnqueueScript},
+		{"cluster", true, dropEnqueueScript},
+		{"cluster pipeline", true, dropClusterPipeline},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			submitWithLostReply(t, mr, tt.cluster, time.Now().Add(time.Hour).Unix(), tt.dropOn, func(p *RedisSortedSetProducer) {
+				assert.NoError(t, p.CancelRequests(context.Background(), []string{"r1"}))
+			})
+
+			token, err := mr.Get(api.RequestActiveTokenKey("r1"))
+			require.NoError(t, err)
+			marker, err := mr.Get(api.RequestCancellationKey("r1"))
+			require.NoError(t, err)
+			assert.Equal(t, token, marker)
+		})
+	}
+}
+
+func TestSubmitRequest_RetryAfterLostReplyEnqueuesOnceWhenTheServerClockPassedTheDeadline(t *testing.T) {
+	for name, cluster := range map[string]bool{"standalone": false, "cluster": true} {
+		t.Run(name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			// Past the deadline, short of the sequence counter's grace.
+			mr.SetTime(time.Now().Add(time.Hour + enqueueSeqGrace/2))
+			submitWithLostReply(t, mr, cluster, time.Now().Add(time.Hour).Unix(), dropEnqueueScript, func(*RedisSortedSetProducer) {
+				mr.FastForward(time.Second) // the retry backoff
+			})
+
+			members, err := mr.ZMembers("requests")
+			require.NoError(t, err)
+			assert.Len(t, members, 1)
+		})
+	}
+}
+
+func TestSubmitRequest_EnqueueGuardTTLDoesNotFollowTheDeadline(t *testing.T) {
+	for name, cluster := range map[string]bool{"standalone": false, "cluster": true} {
+		t.Run(name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			submitWithLostReply(t, mr, cluster, time.Now().Add(24*time.Hour).Unix(), dropEnqueueScript, nil)
+
+			token, err := mr.Get(api.RequestActiveTokenKey("r1"))
+			require.NoError(t, err)
+			assert.Equal(t, enqueueGuardTTL, mr.TTL(enqueueGuardKey("requests", token, cluster)))
+		})
+	}
 }
 
 func TestGetResult(t *testing.T) {

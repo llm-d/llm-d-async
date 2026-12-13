@@ -43,24 +43,31 @@ const (
 // submitRequestScript assigns the enqueue sequence and enqueues the request
 // as ARGV[4] .. seq .. ARGV[5], scored as api.InternalRequest.QueueScore.
 // Standalone only: its keys span several cluster slots.
+// KEYS[4] is the enqueue guard (see enqueueGuardKey).
 var submitRequestScript = redis.NewScript(`
+if not redis.call("SET", KEYS[4], "1", "NX", "PX", ARGV[7]) then
+  return 0
+end
 local seq = redis.call("INCR", KEYS[1])
 redis.call("EXPIREAT", KEYS[1], ARGV[3])
-redis.call("DEL", KEYS[2])
-redis.call("SET", KEYS[3], ARGV[1], "PX", ARGV[2])
+redis.call("SET", KEYS[2], ARGV[1], "PX", ARGV[2])
 local score = tonumber(ARGV[6]) + math.min(seq, 2097151) / 2097152
-redis.call("ZADD", KEYS[4], string.format("%.17g", score), ARGV[4] .. seq .. ARGV[5])
+redis.call("ZADD", KEYS[3], string.format("%.17g", score), ARGV[4] .. seq .. ARGV[5])
 if KEYS[5] then
-  redis.call("SET", KEYS[5], ARGV[7], "PX", ARGV[8])
+  redis.call("SET", KEYS[5], ARGV[8], "PX", ARGV[9])
 end
 return seq
 `)
 
 // enqueueRequestScript is the cluster-mode half of submitRequestScript: the
-// sequence counter and the queue share a slot, while the per-request markers
-// are written beforehand with single-key commands.
-// KEYS: seq, queue. ARGV: seqExpireAt, jsonBefore, jsonAfter, deadline.
+// sequence counter, the enqueue guard and the queue share a slot, while the
+// per-request markers are written beforehand with single-key commands.
+// KEYS: seq, queue, guard. ARGV: seqExpireAt, jsonBefore, jsonAfter, deadline,
+// guardTTLMillis.
 var enqueueRequestScript = redis.NewScript(`
+if not redis.call("SET", KEYS[3], "1", "NX", "PX", ARGV[5]) then
+  return 0
+end
 local seq = redis.call("INCR", KEYS[1])
 redis.call("EXPIREAT", KEYS[1], ARGV[1])
 local score = tonumber(ARGV[4]) + math.min(seq, 2097151) / 2097152
@@ -73,6 +80,16 @@ const (
 	enqueueSeqFieldJSON       = `"enqueue_seq":`
 	enqueueSeqPlaceholderJSON = enqueueSeqFieldJSON + "-1"
 	enqueueSeqGrace           = time.Hour
+	// enqueueGuardTTL outlasts the retries of one script run. Under the
+	// go-redis defaults the last retry runs at most about 53s after the first
+	// attempt: the first attempt's 5s read timeout, then three retries of up
+	// to 16s each (pool wait, dial and write timeouts). A read_timeout above
+	// about 14s or a larger max_retries in the Redis URL can push the retries
+	// past this TTL. It is relative and independent of the deadline: a server
+	// clock ahead of the producer cannot expire the guard before a retry, and
+	// guards do not accumulate for the length of a long deadline after their
+	// requests complete.
+	enqueueGuardTTL = 2 * time.Minute
 )
 
 // enqueueSeqKey names the per-queue, per-deadline sequence counter. In
@@ -80,6 +97,14 @@ const (
 // queue's slot and the enqueue stays atomic.
 func enqueueSeqKey(queueName string, deadline int64, cluster bool) string {
 	return fmt.Sprintf("request-seq:%s:%d", slotKey(queueName, cluster), deadline)
+}
+
+// enqueueGuardKey marks that the submit holding token has enqueued. go-redis
+// retries a command whose reply was lost, so the enqueue script can run twice
+// for one SubmitRequest; the guard keeps the retry from adding a second queue
+// member. It shares the queue's slot like the sequence counter.
+func enqueueGuardKey(queueName, token string, cluster bool) string {
+	return fmt.Sprintf("request-enqueued:%s:%s", slotKey(queueName, cluster), token)
 }
 
 // ProducerOption is a functional option for NewRedisSortedSetProducer.
@@ -318,9 +343,12 @@ func (p *RedisSortedSetProducer) SubmitRequest(ctx context.Context, req api.Requ
 		return errors.New("marshaled request is missing the enqueue_seq placeholder")
 	}
 
-	// Clear any stale cancellation marker for this request ID before enqueue.
-	// This prevents a previously cancelled/completed request ID from poisoning
-	// a later submission that legitimately reuses the same ID.
+	// Neither path deletes a cancellation marker left by an earlier generation
+	// of this request ID. The marker holds that generation's token, which the
+	// dispatcher does not match against this request, and expires after
+	// cancellationMarkerTTL. Deleting it would un-cancel the earlier generation
+	// while it is still queued, and a retried cluster pipeline could remove a
+	// cancel issued between the attempts.
 	targetQueue := ir.RequestQueueName
 	seqExpireAt := time.Unix(deadline, 0).Add(enqueueSeqGrace).Unix()
 	payloadTTL := activeTTL + payloadTTLGrace
@@ -331,9 +359,9 @@ func (p *RedisSortedSetProducer) SubmitRequest(ctx context.Context, req api.Requ
 	} else {
 		keys := []string{
 			enqueueSeqKey(targetQueue, deadline, false),
-			api.RequestCancellationKey(r.ReqID()),
 			api.RequestActiveTokenKey(r.ReqID()),
 			targetQueue,
+			enqueueGuardKey(targetQueue, ir.RequestToken, false),
 		}
 		args := []any{
 			ir.RequestToken,
@@ -342,6 +370,7 @@ func (p *RedisSortedSetProducer) SubmitRequest(ctx context.Context, req api.Requ
 			envelope[:at+len(enqueueSeqFieldJSON)],
 			envelope[at+len(enqueueSeqPlaceholderJSON):],
 			deadline,
+			enqueueGuardTTL.Milliseconds(),
 		}
 		if ir.PayloadRef != "" {
 			keys = append(keys, ir.PayloadRef)
@@ -357,13 +386,12 @@ func (p *RedisSortedSetProducer) SubmitRequest(ctx context.Context, req api.Requ
 }
 
 // enqueueCluster is SubmitRequest's write path when the keys cannot share a
-// slot. The markers and the payload are written first with single-key
-// commands, then the sequence stamp and ZADD run in one script on the queue's
-// slot. If the script fails, the marker and payload merely outlive a request
-// that never enqueued, and expire with the deadline.
+// slot. The active-token marker and the payload are written first with
+// single-key commands, then the sequence stamp and ZADD run in one script on
+// the queue's slot. If the script fails, the marker and payload merely outlive
+// a request that never enqueued, and expire with the deadline.
 func (p *RedisSortedSetProducer) enqueueCluster(ctx context.Context, reqID, token, queue string, deadline int64, activeTTL time.Duration, seqExpireAt int64, jsonBefore, jsonAfter []byte, payloadRef string, payload []byte, payloadTTL time.Duration) error {
 	pipe := p.client.Pipeline()
-	pipe.Del(ctx, api.RequestCancellationKey(reqID))
 	pipe.Set(ctx, api.RequestActiveTokenKey(reqID), token, activeTTL)
 	if payloadRef != "" {
 		pipe.Set(ctx, payloadRef, payload, payloadTTL)
@@ -372,8 +400,8 @@ func (p *RedisSortedSetProducer) enqueueCluster(ctx context.Context, reqID, toke
 		return err
 	}
 	return enqueueRequestScript.Run(ctx, p.client,
-		[]string{enqueueSeqKey(queue, deadline, true), queue},
-		seqExpireAt, jsonBefore, jsonAfter, deadline,
+		[]string{enqueueSeqKey(queue, deadline, true), queue, enqueueGuardKey(queue, token, true)},
+		seqExpireAt, jsonBefore, jsonAfter, deadline, enqueueGuardTTL.Milliseconds(),
 	).Err()
 }
 

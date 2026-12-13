@@ -179,6 +179,9 @@ func TestValidate(t *testing.T) {
 	}{
 		{"future expiry ok", fmt.Sprintf(`{"gcs_uri":%q}`, v4SignedURL(deadline.Add(time.Hour))), whisper, false},
 		{"expired before deadline", fmt.Sprintf(`{"gcs_uri":%q}`, v4SignedURL(deadline.Add(-time.Minute))), whisper, true},
+		{"duplicate expiry with different casing", fmt.Sprintf(`{"gcs_uri":%q}`, v4SignedURL(deadline.Add(time.Hour))+"&x-goog-expires=1"), whisper, true},
+		{"duplicate exact expiry key", fmt.Sprintf(`{"gcs_uri":%q}`, v4SignedURL(deadline.Add(time.Hour))+"&X-Goog-Expires=1"), whisper, true},
+		{"duplicate date with different casing", fmt.Sprintf(`{"gcs_uri":%q}`, v4SignedURL(deadline.Add(time.Hour))+"&x-goog-date=20260618T110000Z"), whisper, true},
 		{"no gcs_uri", `{"model":"whisper-1"}`, whisper, false},
 		{"provider mismatch", fmt.Sprintf(`{"gcs_uri":%q}`, v4SignedURL(deadline.Add(-time.Minute))), map[string]string{"provider": "other"}, false},
 		{"unparsable expiry", `{"gcs_uri":"https://signed/url?sig=x"}`, whisper, false},
@@ -228,24 +231,39 @@ func TestNew_ParamValidation(t *testing.T) {
 func TestSignedURLExpiry(t *testing.T) {
 	ref := time.Date(2026, 6, 18, 12, 0, 0, 0, time.UTC)
 	tests := []struct {
-		name string
-		url  string
-		want time.Time
-		ok   bool
+		name    string
+		url     string
+		want    time.Time
+		found   bool
+		wantErr bool
 	}{
-		{"v4", "https://x/o?X-Goog-Date=20260618T110000Z&X-Goog-Expires=3600", ref, true},
-		{"v2", fmt.Sprintf("https://x/o?Expires=%d", ref.Unix()), ref, true},
-		{"none", "https://x/o?sig=abc", time.Time{}, false},
-		{"v4 bad date", "https://x/o?X-Goog-Date=nope&X-Goog-Expires=3600", time.Time{}, false},
-		{"v4 bad expires", "https://x/o?X-Goog-Date=20260618T110000Z&X-Goog-Expires=abc", time.Time{}, false},
+		{name: "v4", url: "https://x/o?X-Goog-Date=20260618T110000Z&X-Goog-Expires=3600", want: ref, found: true},
+		{name: "v4 lowercase keys", url: "https://x/o?x-goog-date=20260618T110000Z&x-goog-expires=3600", want: ref, found: true},
+		{name: "v4 uppercase keys", url: "https://x/o?X-GOOG-DATE=20260618T110000Z&X-GOOG-EXPIRES=3600", want: ref, found: true},
+		{name: "v4 mixed casing", url: "https://x/o?X-Goog-Date=20260618T110000Z&x-goog-expires=3600", want: ref, found: true},
+		{name: "v4 duplicate key with different casing", url: "https://x/o?X-Goog-Date=20260618T110000Z&X-Goog-Expires=3600&x-goog-expires=7200", wantErr: true},
+		{name: "v4 repeated exact key", url: "https://x/o?X-Goog-Date=20260618T110000Z&X-Goog-Expires=3600&X-Goog-Expires=7200", wantErr: true},
+		{name: "v2", url: fmt.Sprintf("https://x/o?Expires=%d", ref.Unix()), want: ref, found: true},
+		{name: "none", url: "https://x/o?sig=abc"},
+		{name: "v4 bad date", url: "https://x/o?X-Goog-Date=nope&X-Goog-Expires=3600"},
+		{name: "v4 bad expires", url: "https://x/o?X-Goog-Date=20260618T110000Z&X-Goog-Expires=abc"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := signedURLExpiry(tc.url)
-			if ok != tc.ok {
-				t.Fatalf("ok = %v, want %v", ok, tc.ok)
+			got, found, err := signedURLExpiry(tc.url)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("error = nil, want error")
+				}
+				return
 			}
-			if ok && !got.Equal(tc.want) {
+			if err != nil {
+				t.Fatalf("signedURLExpiry() error = %v", err)
+			}
+			if found != tc.found {
+				t.Fatalf("found = %v, want %v", found, tc.found)
+			}
+			if found && !got.Equal(tc.want) {
 				t.Errorf("expiry = %s, want %s", got, tc.want)
 			}
 		})

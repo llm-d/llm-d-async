@@ -2,6 +2,8 @@
 package metrics
 
 import (
+	"context"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -25,14 +27,21 @@ const (
 	// series — several worker pools may gate on one InferencePool, and one
 	// worker pool may serve several.
 	LabelInferencePool = "inference_pool"
+	LabelGateType      = "gate_type"
+	LabelGateIndex     = "gate_index"
 )
 
 var queueLabels = []string{LabelQueueID, LabelQueueName, LabelPoolName}
+
+// queueOnlyLabels leaves out pool_name, for a per-queue value that over-counts
+// when summed by pool.
+var queueOnlyLabels = []string{LabelQueueID, LabelQueueName}
 
 // gateLabels is queueLabels plus the queried InferencePool. Gate gauges carry
 // the full queue triple so they join with the queue's other series; a
 // pool-level gate leaves queue_id and queue_name empty.
 var gateLabels = []string{LabelQueueID, LabelQueueName, LabelPoolName, LabelInferencePool}
+var gateInstanceLabels = slices.Concat(gateLabels, []string{LabelGateType, LabelGateIndex})
 
 var (
 	Retries = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -123,8 +132,8 @@ var (
 	}, queueLabels)
 	DeadlineRequiredReplicas = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_deadline_required_replicas",
-		Help: "Replicas needed to finish the queue's queued items before their deadlines, from the latest deadline-proximity snapshot and the queue's deadline_scaling settings: the maximum over horizons t of B(t) / (throughput_rps * (t - cold_start_seconds) * safety_factor), where B(t) leaves out expired items, rounded up and capped at max_replicas. Only set for queues with deadline_scaling, on brokers that expose per-item deadlines, and not after a failed deadline read.",
-	}, queueLabels)
+		Help: "Experimental. Replicas needed to finish the queue's queued items before their deadlines, from the latest deadline-proximity snapshot and the queue's deadline_scaling settings: the maximum over horizons t of B(t) / (throughput_rps * (t - cold_start_seconds) * safety_factor), where B(t) leaves out expired items, rounded up and capped at max_replicas. Only set for queues with deadline_scaling, on brokers that expose per-item deadlines, and not after a failed deadline read.",
+	}, queueOnlyLabels)
 	BrokerBacklogSourceAvailable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_broker_backlog_source_available",
 		Help: "1 when the most recent broker-backlog read for the queue succeeded; 0 when the source was unavailable or returned an error.",
@@ -177,6 +186,18 @@ var (
 		Subsystem: SchedulerSubsystem, Name: "async_gate_metric_source_available",
 		Help: "1 when a metric-based dispatch gate's last evaluation got a usable reading from its metric source, 0 when it fell back to the configured 'fallback' budget (query error, no samples, or NaN/Inf). Distinguishes a fallback budget from a real reading of the same number: async_dispatch_budget 0 with this at 1 means a saturated pool, at 0 means unreadable metrics. async_gate_metric_value is stale whenever this is 0.",
 	}, gateLabels)
+	gateInstanceValue = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Subsystem: SchedulerSubsystem, Name: "async_gate_instance_metric_value",
+		Help: "Last usable metric value for a configured gate instance.",
+	}, gateInstanceLabels)
+	gateInstanceThreshold = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Subsystem: SchedulerSubsystem, Name: "async_gate_instance_metric_threshold",
+		Help: "Threshold the configured gate instance compares its metric value against.",
+	}, gateInstanceLabels)
+	gateInstanceSourceAvailable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Subsystem: SchedulerSubsystem, Name: "async_gate_instance_metric_source_available",
+		Help: "1 when the gate instance obtained a usable metric reading, or 0 when it used its fallback.",
+	}, gateInstanceLabels)
 )
 
 // Gate decision reason label values for async_gate_decisions_total.
@@ -400,9 +421,10 @@ func RecordMessageLatency(millis float64, queueID, queueName, poolName string) {
 	MessageLatencyTime.WithLabelValues(queueID, queueName, poolName).Observe(millis)
 }
 
-// RecordInferenceLatency observes the time spent calling the inference gateway.
-func RecordInferenceLatency(millis float64, queueID, queueName, poolName string) {
-	InferenceLatencyTime.WithLabelValues(queueID, queueName, poolName).Observe(millis)
+// RecordInferenceLatency observes the time spent calling the inference gateway,
+// with the request's trace in ctx as an exemplar.
+func RecordInferenceLatency(ctx context.Context, millis float64, queueID, queueName, poolName string) {
+	observeWithTraceExemplar(ctx, InferenceLatencyTime.WithLabelValues(queueID, queueName, poolName), millis)
 }
 
 // RecordQueueResidenceTime observes the time a message spent buffered in-process
@@ -466,14 +488,14 @@ func SetBrokerBacklog(queueID, queueName, poolName string, n float64) {
 }
 
 // SetDeadlineRequiredReplicas sets the replicas a queue needs to meet its deadlines.
-func SetDeadlineRequiredReplicas(queueID, queueName, poolName string, replicas int) {
-	DeadlineRequiredReplicas.WithLabelValues(queueID, queueName, poolName).Set(float64(replicas))
+func SetDeadlineRequiredReplicas(queueID, queueName string, replicas int) {
+	DeadlineRequiredReplicas.WithLabelValues(queueID, queueName).Set(float64(replicas))
 }
 
 // RemoveDeadlineRequiredReplicas deletes the series of a queue whose
 // deadline_scaling settings were removed.
-func RemoveDeadlineRequiredReplicas(queueID, queueName, poolName string) {
-	DeadlineRequiredReplicas.DeleteLabelValues(queueID, queueName, poolName)
+func RemoveDeadlineRequiredReplicas(queueID, queueName string) {
+	DeadlineRequiredReplicas.DeleteLabelValues(queueID, queueName)
 }
 
 // SetBrokerBacklogSourceAvailable records whether the most recent broker-side
@@ -498,7 +520,7 @@ func RemoveQueueSnapshots(queueID, queueName, poolName string) {
 	BrokerBacklogSourceAvailable.DeleteLabelValues(queueID, queueName, poolName)
 	DispatchBudget.DeleteLabelValues(queueID, queueName, poolName)
 	DeadlineProximity.Delete(queueID, queueName, poolName)
-	DeadlineRequiredReplicas.DeleteLabelValues(queueID, queueName, poolName)
+	DeadlineRequiredReplicas.DeleteLabelValues(queueID, queueName)
 }
 
 // SetPoolWorkerLimit sets the configured worker concurrency limit for a pool.
@@ -583,6 +605,7 @@ func GetAsyncProcessorCollectors(supportsMessageLatency bool) []prometheus.Colle
 		DispatchBudget, PoolWorkerLimit, PoolDeadlineRequiredReplicas, QueueConfigReloads, QueueConfigLastSuccess,
 		DrainLimitRPS, DrainLimitLeaseValid, DrainLimitValidUntil, GateDecisions,
 		GateMetricValue, GateMetricThreshold, GateMetricSourceAvailable,
+		gateInstanceValue, gateInstanceThreshold, gateInstanceSourceAvailable,
 	}
 	if supportsMessageLatency {
 		collectors = append(collectors, MessageLatencyTime)

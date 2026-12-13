@@ -6,7 +6,9 @@ import (
 
 	"github.com/llm-d/llm-d-async/pkg/server"
 	// Register the built-in request body-transform plugins.
+	_ "github.com/llm-d/llm-d-async/pkg/asyncworker/transform/gcsfilemultipart"
 	_ "github.com/llm-d/llm-d-async/pkg/asyncworker/transform/gcsmultipart"
+	_ "github.com/llm-d/llm-d-async/pkg/asyncworker/transform/s3multipart"
 	"github.com/spf13/pflag"
 	ctrl "sigs.k8s.io/controller-runtime"
 )

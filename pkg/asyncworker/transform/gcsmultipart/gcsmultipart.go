@@ -19,6 +19,7 @@ package gcsmultipart
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/url"
@@ -28,6 +29,7 @@ import (
 	asyncapi "github.com/llm-d/llm-d-async/api"
 	"github.com/llm-d/llm-d-async/pkg/asyncworker/transform"
 	"github.com/llm-d/llm-d-async/pkg/plugins"
+	"github.com/llm-d/llm-d-async/pkg/util"
 )
 
 // PluginType is the registry key under which this plugin's factory is registered.
@@ -119,8 +121,11 @@ func (p *Plugin) Validate(payload []byte, metadata map[string]string, reqDeadlin
 		return nil
 	}
 
-	expiry, ok := signedURLExpiry(signedURL)
-	if !ok {
+	expiry, found, err := signedURLExpiry(signedURL)
+	if err != nil {
+		return fatalf("%v", err)
+	}
+	if !found {
 		// No parseable expiry: nothing to preflight, leave it to dispatch.
 		return nil
 	}
@@ -212,39 +217,43 @@ func asFormValue(raw json.RawMessage) string {
 
 // signedURLExpiry extracts the absolute expiry time of a signed object URL.
 // It supports V4 signing (X-Goog-Date + X-Goog-Expires seconds) and V2 signing
-// (Expires as Unix seconds). It returns ok=false if no expiry can be determined.
-func signedURLExpiry(signedURL string) (time.Time, bool) {
+// (Expires as Unix seconds). It returns found=false if no expiry can be
+// determined. A non-nil error means the V4 expiry keys are ambiguous.
+func signedURLExpiry(signedURL string) (time.Time, bool, error) {
 	u, err := url.Parse(signedURL)
 	if err != nil {
-		return time.Time{}, false
+		return time.Time{}, false, nil
 	}
 	q := u.Query()
 
 	// V4: X-Goog-Date (yyyymmddThhmmssZ) + X-Goog-Expires (seconds).
-	if date := q.Get("X-Goog-Date"); date != "" {
-		if expires := q.Get("X-Goog-Expires"); expires != "" {
-			start, err := time.Parse("20060102T150405Z", date)
-			if err != nil {
-				return time.Time{}, false
-			}
-			secs, err := strconv.Atoi(expires)
-			if err != nil {
-				return time.Time{}, false
-			}
-			return start.Add(time.Duration(secs) * time.Second), true
+	dates := util.QueryValuesFold(q, "X-Goog-Date")
+	expires := util.QueryValuesFold(q, "X-Goog-Expires")
+	if len(dates) > 1 || len(expires) > 1 {
+		return time.Time{}, false, errors.New("signed URL has duplicate V4 expiry query keys")
+	}
+	if len(dates) == 1 && len(expires) == 1 {
+		start, err := time.Parse("20060102T150405Z", dates[0])
+		if err != nil {
+			return time.Time{}, false, nil
 		}
+		secs, err := strconv.Atoi(expires[0])
+		if err != nil {
+			return time.Time{}, false, nil
+		}
+		return start.Add(time.Duration(secs) * time.Second), true, nil
 	}
 
 	// V2: Expires as absolute Unix seconds.
 	if expires := q.Get("Expires"); expires != "" {
 		secs, err := strconv.ParseInt(expires, 10, 64)
 		if err != nil {
-			return time.Time{}, false
+			return time.Time{}, false, nil
 		}
-		return time.Unix(secs, 0), true
+		return time.Unix(secs, 0), true, nil
 	}
 
-	return time.Time{}, false
+	return time.Time{}, false, nil
 }
 
 // fatalf builds a non-retryable invalid-request error. The worker treats any

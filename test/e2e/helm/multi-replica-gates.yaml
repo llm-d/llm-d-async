@@ -1,0 +1,68 @@
+ap:
+  imagePullPolicy: Never
+  prometheusCacheTTL: "0s"
+  transport: redis-sortedset
+  transportConfig:
+    result_queue_name: "multi-gate-default-results"
+    poll_interval_ms: 100
+    batch_size: 16
+    queues:
+      - queue_name: "multi-gate-leased-rate"
+        worker_pool_id: "leased-rate"
+        result_queue_name: "multi-gate-leased-rate-results"
+        request_path_url: "/v1/completions"
+        igw_base_url: "http://envoy.e2e-integration.svc.cluster.local:8081"
+      - queue_name: "multi-gate-quota-concurrency"
+        worker_pool_id: "quota-concurrency"
+        result_queue_name: "multi-gate-quota-concurrency-results"
+        request_path_url: "/v1/completions"
+        igw_base_url: "http://envoy.e2e-integration.svc.cluster.local:8081"
+        gate_type: "redis-quota"
+        gate_params:
+          address: "redis.e2e-integration.svc.cluster.local:6379"
+          attribute: "tenant"
+          mode: "concurrency"
+          limit: "2"
+          prefix: "e2e:multi:concurrency:"
+      - queue_name: "multi-gate-quota-rate"
+        worker_pool_id: "quota-rate"
+        result_queue_name: "multi-gate-quota-rate-results"
+        request_path_url: "/v1/completions"
+        igw_base_url: "http://envoy.e2e-integration.svc.cluster.local:8081"
+        gate_type: "redis-quota"
+        gate_params:
+          address: "redis.e2e-integration.svc.cluster.local:6379"
+          attribute: "tenant"
+          mode: "rate-limit"
+          limit: "4"
+          window: "4s"
+          prefix: "e2e:multi:rate:"
+      - queue_name: "multi-gate-local-concurrency"
+        worker_pool_id: "local-concurrency"
+        result_queue_name: "multi-gate-local-concurrency-results"
+        request_path_url: "/v1/completions"
+        igw_base_url: "http://envoy.e2e-integration.svc.cluster.local:8081"
+        gate_type: "local-max-concurrency"
+        gate_params:
+          limit: "2"
+  workerPools:
+    - id: "leased-rate"
+      workers: 4
+      gate_type: "wait-on-refuse"
+      gate_params:
+        gate: |
+          {"gate_type":"redis-leased-rate","gate_params":{"address":"redis.e2e-integration.svc.cluster.local:6379","control_key":"e2e:multi:leased-rate:control","state_key":"e2e:multi:leased-rate:state","pool_id":"leased-rate","burst_seconds":"0.5"}}
+    - id: "quota-concurrency"
+      workers: 4
+    - id: "quota-rate"
+      workers: 4
+    - id: "local-concurrency"
+      workers: 4
+  metrics:
+    enabled: true
+    port: 9090
+    secure: false
+  redis:
+    url: "redis://redis.e2e-integration.svc.cluster.local:6379"
+  modelServerMonitor:
+    enabled: false

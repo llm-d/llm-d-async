@@ -23,7 +23,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	logutil "sigs.k8s.io/gateway-api-inference-extension/pkg/epp/util/logging"
+	logutil "sigs.k8s.io/gateway-api-inference-extension/pkg/common/observability/logging"
 )
 
 const (
@@ -319,24 +319,101 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 
 					// Apply the request body-transform chain. If a transform handles
 					// the message we send its body and Content-Type; otherwise the
-					// default JSON payload is sent unchanged. A transform error is
-					// fatal/non-retryable.
+					// default JSON payload is sent unchanged. Transforms run under
+					// reqCtx, so their I/O ends at the attempt deadline. If a cancellation
+					// checker is available, the worker also cancels the transform context
+					// when the producer cancels the request. A transform error carrying a
+					// InferenceError category is retried like a retryable send
+					// failure; any other error is fatal.
 					sendPayload := payloadBytes
 					sendHeaders := msg.HttpHeaders
-					if body, contentType, handled, terr := transforms.Apply(payloadBytes, msg.PublicRequest.ReqMetadata()); terr != nil {
-						span.RecordError(terr)
-						span.SetStatus(codes.Error, "request transform failed")
-						span.SetAttributes(
-							attribute.String(uotel.AttrErrorCategory, string(asyncapi.ErrCategoryInvalidReq)),
-							attribute.String(uotel.LegacyAttrErrorCategory, string(asyncapi.ErrCategoryInvalidReq)),
-						)
-						metrics.RecordFailedReq(queueID, queueName, msg.WorkerPoolID)
+					transformCtx, stopTransformCancellationWatch := watchInflightCancellation(reqCtx, logger, msg)
+					body, contentType, handled, terr := transforms.ApplyContext(transformCtx, payloadBytes, msg.PublicRequest.ReqMetadata(), msg.RequestURL)
+					cancelledDuringTransform := stopTransformCancellationWatch()
+					if cancelledDuringTransform {
 						select {
-						case resultChannel <- asyncapi.NewErrorResult(msg.PublicRequest, msg.InternalRouting, asyncapi.ErrCodeInvalidRequest, fmt.Sprintf("Failed to transform request body: %s", terr.Error())):
+						case resultChannel <- asyncapi.NewCancelledResult(msg.PublicRequest, msg.InternalRouting):
 						case <-requestCtx.Done():
 						}
 						return
-					} else if handled {
+					}
+					if terr != nil {
+						if requestCtx.Err() != nil {
+							// Shutdown interrupted the transform: re-enqueue without
+							// counting an attempt, as for an interrupted send.
+							retryChannel <- pipeline.RetryMessage{EmbelishedRequestMessage: msg}
+							return
+						}
+						if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+							// reqCtx ends at the earlier of request-timeout (one
+							// attempt) and the request's own deadline. Only the
+							// deadline ends the request; when the attempt timeout
+							// fired first, retry, as #584 does for a timed-out send.
+							// terr is not recorded: once ctx is done, a plugin may
+							// return a raw SDK error.
+							if requestDeadlineReached(msg.PublicRequest, time.Now()) {
+								span.RecordError(errors.New("request transform did not finish before the request deadline"))
+								span.SetStatus(codes.Error, "request transform hit the request deadline")
+								metrics.RecordExceededDeadlineReq(queueID, queueName, msg.WorkerPoolID)
+								select {
+								case resultChannel <- asyncapi.NewDeadlineExceededResult(msg.PublicRequest, msg.InternalRouting):
+								case <-requestCtx.Done():
+								}
+								return
+							}
+							span.RecordError(errors.New("request transform did not finish before request-timeout"))
+							span.SetStatus(codes.Error, "request transform hit request-timeout; retrying")
+							span.SetAttributes(
+								attribute.String(uotel.AttrErrorCategory, string(asyncapi.ErrCategoryServer)),
+								attribute.String(uotel.LegacyAttrErrorCategory, string(asyncapi.ErrCategoryServer)),
+							)
+							logger.V(logutil.DEBUG).Info("Retrying request after the transform hit request-timeout", "id", msg.PublicRequest.ReqID())
+							retryMessage(requestCtx, msg, retryChannel, resultChannel, 0, asyncapi.InferenceResponse{})
+							return
+						}
+						summary := transformErrorSummary(terr)
+						var inferenceErr asyncapi.InferenceError
+						if errors.As(terr, &inferenceErr) && !inferenceErr.Category().Fatal() {
+							span.RecordError(errors.New(summary))
+							span.SetStatus(codes.Error, "request transform failed; retrying")
+							// As on the send path: a store answering "slow down"
+							// counts as a shed request.
+							if inferenceErr.Category().Sheddable() {
+								metrics.RecordSheddedReq(queueID, queueName, msg.WorkerPoolID)
+							}
+							span.SetAttributes(
+								attribute.String(uotel.AttrErrorCategory, string(inferenceErr.Category())),
+								attribute.String(uotel.LegacyAttrErrorCategory, string(inferenceErr.Category())),
+							)
+							logger.V(logutil.DEBUG).Info("Retrying request after a transform error", "id", msg.PublicRequest.ReqID(), "error", summary)
+							var retryAfter time.Duration
+							var clientErr *asyncapi.ClientError
+							if errors.As(terr, &clientErr) {
+								retryAfter = clientErr.RetryAfter
+							}
+							retryMessage(requestCtx, msg, retryChannel, resultChannel, retryAfter, asyncapi.InferenceResponse{})
+							return
+						}
+						// The result keeps the documented INVALID_REQUEST code; the
+						// span records the transform's own category.
+						category := asyncapi.ErrCategoryInvalidReq
+						if inferenceErr != nil {
+							category = inferenceErr.Category()
+						}
+						span.RecordError(errors.New(summary))
+						span.SetStatus(codes.Error, "request transform failed")
+						span.SetAttributes(
+							attribute.String(uotel.AttrErrorCategory, string(category)),
+							attribute.String(uotel.LegacyAttrErrorCategory, string(category)),
+						)
+						metrics.RecordFailedReq(queueID, queueName, msg.WorkerPoolID)
+						select {
+						case resultChannel <- asyncapi.NewErrorResult(msg.PublicRequest, msg.InternalRouting, asyncapi.ErrCodeInvalidRequest, "Failed to transform request body: "+summary):
+						case <-requestCtx.Done():
+						}
+						return
+					}
+					if handled {
 						sendPayload = body
 						sendHeaders = headersWithContentType(msg.HttpHeaders, contentType)
 					}
@@ -351,7 +428,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 					sendCtx, stopCancellationWatch := watchInflightCancellation(reqCtx, logger, msg)
 					resp, err := client.SendRequest(sendCtx, msg.RequestURL, sendHeaders, sendPayload)
 					cancelledInFlight := stopCancellationWatch()
-					metrics.RecordInferenceLatency(float64(time.Since(inferenceStart).Milliseconds()), queueID, queueName, msg.WorkerPoolID)
+					metrics.RecordInferenceLatency(reqCtx, float64(time.Since(inferenceStart).Milliseconds()), queueID, queueName, msg.WorkerPoolID)
 
 					if err == nil {
 						metrics.RecordSuccessfulReq(queueID, queueName, msg.WorkerPoolID)
@@ -364,7 +441,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 							}
 						}
 						select {
-						case resultChannel <- asyncapi.NewHTTPResult(msg.PublicRequest, msg.InternalRouting, resp.StatusCode, resp.Body):
+						case resultChannel <- asyncapi.NewResponseResult(msg.PublicRequest, msg.InternalRouting, *resp):
 						case <-requestCtx.Done():
 						}
 						return
@@ -421,7 +498,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 
 						var resultMsg asyncapi.ResultMessage
 						if resp != nil && resp.StatusCode > 0 {
-							resultMsg = asyncapi.NewHTTPResult(msg.PublicRequest, msg.InternalRouting, resp.StatusCode, resp.Body)
+							resultMsg = asyncapi.NewResponseResult(msg.PublicRequest, msg.InternalRouting, *resp)
 						} else {
 							resultMsg = asyncapi.NewErrorResult(msg.PublicRequest, msg.InternalRouting,
 								asyncapi.ErrCodeInferenceError,
@@ -582,9 +659,26 @@ func retryMessage(ctx context.Context, msg pipeline.EmbelishedRequestMessage, re
 // actual status/body). Otherwise emit a non-HTTP deadline-exceeded error.
 func deadlineExhaustedResult(msg pipeline.EmbelishedRequestMessage, lastResp asyncapi.InferenceResponse) asyncapi.ResultMessage {
 	if lastResp.StatusCode > 0 {
-		return asyncapi.NewHTTPResult(msg.PublicRequest, msg.InternalRouting, lastResp.StatusCode, lastResp.Body)
+		return asyncapi.NewResponseResult(msg.PublicRequest, msg.InternalRouting, lastResp)
 	}
 	return asyncapi.NewDeadlineExceededResult(msg.PublicRequest, msg.InternalRouting)
+}
+
+// transformErrorSummary describes a transform error for the error result, the
+// span and the log. A ClientError contributes its category and its own message,
+// keeping any prefix the chain or plugin wrapped around it, but not the raw
+// cause it carries: storage SDK errors can include response bodies and URLs.
+// Any other error is reported as it is.
+func transformErrorSummary(err error) string {
+	var clientErr *asyncapi.ClientError
+	if !errors.As(err, &clientErr) {
+		return err.Error()
+	}
+	prefix := ""
+	if full, inner := err.Error(), clientErr.Error(); strings.HasSuffix(full, inner) {
+		prefix = strings.TrimSuffix(full, inner)
+	}
+	return fmt.Sprintf("%s%s: %s", prefix, clientErr.ErrorCategory, clientErr.Message)
 }
 
 // headersWithContentType returns a copy of headers with Content-Type set to
@@ -634,12 +728,21 @@ func emitCancelledResultIfNeeded(
 		*nextCheck = now.Add(cancellationCheckPollInterval)
 	}
 	if err != nil {
-		logger.Error(err, "Failed to check request cancellation", "id", msg.PublicRequest.ReqID())
-		select {
-		case retryChannel <- pipeline.RetryMessage{
+		retry := pipeline.RetryMessage{
 			EmbelishedRequestMessage: msg,
 			BackoffDurationSeconds:   cancellationCheckRetryAfterSecond,
-		}:
+		}
+		if ctx.Err() != nil {
+			// Shutdown cancelled ctx, so the check failed for that reason. Send the
+			// retry directly; selecting on ctx.Done() here could drop the request.
+			// The retry worker outlives this worker.
+			retry.BackoffDurationSeconds = 0
+			retryChannel <- retry
+			return true
+		}
+		logger.Error(err, "Failed to check request cancellation", "id", msg.PublicRequest.ReqID())
+		select {
+		case retryChannel <- retry:
 		case <-ctx.Done():
 		}
 		return true
@@ -654,11 +757,11 @@ func emitCancelledResultIfNeeded(
 	return true
 }
 
-// watchInflightCancellation polls the request's cancellation marker while
-// inference is executing and cancels the returned context once the marker for
-// this request generation appears. The returned stop function ends polling and
-// reports whether the watcher cancelled the send; it must be called once the
-// send returns. Without a cancellation checker, ctx is returned unchanged.
+// watchInflightCancellation polls the request's cancellation marker while its
+// transform and inference request are executing. It cancels the returned context
+// once the marker for this request generation appears. The returned stop
+// function ends polling and reports whether the watcher cancelled the operation.
+// Without a cancellation checker, ctx is returned unchanged.
 func watchInflightCancellation(ctx context.Context, logger logr.Logger, msg pipeline.EmbelishedRequestMessage) (context.Context, func() bool) {
 	checker := cancellationCheckerFromContext(ctx)
 	if checker == nil || msg.PublicRequest == nil {
