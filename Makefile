@@ -174,10 +174,10 @@ undeploy-ap-on-k8s:
 # Optional env vars:
 #   GAIE_ROOT        — GAIE checkout for InferencePool CRDs
 #   ROUTER_ROOT      — router checkout for local EPP build and router CRDs
-#   ROUTER_VERSION   — router ref for CRD fetch        (default: main; must match EPP_IMAGE)
+#   ROUTER_VERSION   — router ref for CRD fetch        (default: v1.1.0; must match EPP_IMAGE)
 #   SIM_ROOT         — llm-d-inference-sim checkout; enables local sim build
 #   AP_IMAGE         — async-processor image tag        (default: $(IMAGE_TAG_BASE)/llm-d-async:e2e-test)
-#   EPP_IMAGE        — EPP image tag                    (default: ghcr.io/llm-d/llm-d-router-endpoint-picker:main)
+#   EPP_IMAGE        — EPP image tag                    (default: ghcr.io/llm-d/llm-d-router-endpoint-picker:v1.1.0)
 #   GAIE_VERSION     — GAIE release for CRD fetch       (default: v1.6.2; must match the EPP image's pinned gaie)
 #   SIM_IMAGE        — inference-sim image tag          (default: ghcr.io/llm-d/llm-d-inference-sim:v0.0.0-test)
 #   REDIS_IMAGE      — Redis/Valkey image for E2E MQ    (default: valkey/valkey:8-alpine)
