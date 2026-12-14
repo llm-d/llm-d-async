@@ -52,6 +52,8 @@ ap:
   # re-enqueueing it. Independent of the downstream request timeout; 0 waits
   # until the request's own deadline.
   gateWaitTimeout: "5m"
+  # How long the processor keeps draining in-flight requests after SIGTERM, as
+  # a Go duration. The pod's terminationGracePeriodSeconds is this plus 10s.
   drainTimeout: "2m"
   # Inference response header name prefixes (case-insensitive) copied into each
   # result's headers, e.g. ["x-vllm-omni-", "x-audio-"] for vllm-omni speech usage.

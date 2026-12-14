@@ -37,6 +37,15 @@
 {{- fail "Cannot set both queuesConfig and gateType. Use queuesConfig with per-queue gate_type instead." }}
 {{- end }}
 {{- end }}
+{{- /* The pod's grace period is the drain plus 10s to cancel what is left,
+       hand it back for retry and stop. mustDateModify parses ap.drainTimeout
+       with time.ParseDuration, the parser behind --drain-timeout. */ -}}
+{{- $drainTimeout := toString (.Values.ap.drainTimeout | default "2m") }}
+{{- $t0 := toDate "2006-01-02" "2000-01-01" }}
+{{- $drainSeconds := sub (mustDateModify $drainTimeout $t0).Unix $t0.Unix }}
+{{- if lt $drainSeconds 0 }}
+{{- fail (printf "ap.drainTimeout must not be negative, got %q." $drainTimeout) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -95,7 +104,7 @@ spec:
           {{- end }}
           - --concurrency={{ .Values.ap.concurrency | default 64 }}
           - --gate-wait-timeout={{ .Values.ap.gateWaitTimeout }}
-          - --drain-timeout={{ .Values.ap.drainTimeout | default "2m" }}
+          - --drain-timeout={{ $drainTimeout }}
           {{- with .Values.ap.resultHeaderPrefixes }}
           - --result-header-prefixes={{ join "," . }}
           {{- end }}
@@ -206,7 +215,7 @@ spec:
           {{- end }}
         {{- end }}
       serviceAccountName: {{ include "llm-d-async.fullname" . }}
-      terminationGracePeriodSeconds: 130
+      terminationGracePeriodSeconds: {{ add $drainSeconds 10 }}
       {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig .Values.ap.tls.secretName }}
       volumes:
         {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig }}
