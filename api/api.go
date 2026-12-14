@@ -157,6 +157,18 @@ func RequestActiveTokenKey(requestID string) string {
 	return "request-active:" + requestID
 }
 
+// RequestGenerationsKey returns the Redis key of the set holding the token of
+// every generation submitted under a request ID.
+func RequestGenerationsKey(requestID string) string {
+	return "request-generations:" + requestID
+}
+
+// RequestCancelledGenerationsKey returns the Redis key of the set holding the
+// tokens of the generations a cancellation of the request ID covers.
+func RequestCancelledGenerationsKey(requestID string) string {
+	return "request-cancelled-generations:" + requestID
+}
+
 // RequestPayloadKey returns the Redis key holding the payload of one request generation.
 func RequestPayloadKey(requestID, requestToken string) string {
 	return "request-payload:" + requestID + ":" + requestToken
