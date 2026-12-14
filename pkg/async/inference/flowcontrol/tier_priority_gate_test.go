@@ -55,7 +55,7 @@ func TestTierPriorityAdmissionGate_Apply(t *testing.T) {
 			Labels: map[string]string{
 				"tier": "interactive",
 			},
-		}, &api.RequestMessage{ID: "req"})
+		}, &api.RequestMessage{ID: "req", Metadata: map[string]string{"userid": "u1"}})
 		msg.SetClassification(api.ClassificationOverflow)
 
 		var releases []pipeline.GateReleaseFunc
@@ -64,6 +64,12 @@ func TestTierPriorityAdmissionGate_Apply(t *testing.T) {
 		assert.Equal(t, pipeline.ActionDrop, res.Action)
 		assert.NotNil(t, res.Result)
 		assert.Contains(t, res.Result.Payload, `"code": 429`)
+		// Without an HTTP status, error_code is what tells a consumer why the
+		// request failed; consumers map GATE_DROPPED to HTTP 429.
+		assert.Zero(t, res.Result.StatusCode)
+		assert.Equal(t, api.ErrCodeGateDropped, res.Result.ErrorCode)
+		assert.Equal(t, "Too Many Requests", res.Result.ErrorMessage)
+		assert.Equal(t, map[string]string{"userid": "u1"}, res.Result.Metadata)
 	})
 
 	t.Run("Saturated - Overflow Async - Refuse", func(t *testing.T) {
