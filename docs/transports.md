@@ -264,6 +264,8 @@ The `redis`, `redis-quota` and `redis-leased-rate` gates reuse this transport's 
 
 A persisted implementation based on Redis SortedSets. Recommended for production: it offers persistence, priority sorting, and per-queue dispatch gates.
 
+Each poll takes up to `batch_size` requests in deadline order. A request its queue gate refuses stays in the queue, and the poll reads on past it, up to ten pages of `batch_size` entries, so refused requests at the head of the queue do not block the ones behind them unless they fill all ten pages.
+
 ![Async Processor - Redis Sorted Set architecture](/docs/images/redis_sortedset_architecture.png "AP - Redis SortedSet")
 
 #### Payload storage
