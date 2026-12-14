@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package dashboards
+package metrics
 
 import (
 	"encoding/json"
@@ -24,7 +24,7 @@ import (
 )
 
 func TestSharedStateDashboardQueriesDeduplicateReplicas(t *testing.T) {
-	data, err := os.ReadFile("llm-d-async.json")
+	data, err := os.ReadFile("../../charts/llm-d-async/dashboards/llm-d-async.json")
 	if err != nil {
 		t.Fatal(err)
 	}
