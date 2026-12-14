@@ -157,10 +157,11 @@ var _ = ginkgo.Describe("Multi-replica gate limits E2E", ginkgo.Ordered, func() 
 		availabilityByPod := waitForMetricOnPods(pods, "llm_d_async_async_broker_backlog_source_available", multiReplicaRequestQueue, 1)
 		gomega.Expect(metricSum(backlogByPod)).To(gomega.Equal(float64(len(pods)*requests)),
 			"summing independently polled shared backlog must demonstrate replica multiplication")
-		gomega.Expect(metricMax(backlogByPod)).To(gomega.Equal(float64(requests)),
-			"max must deduplicate the stable shared backlog observations in this paused scenario")
 		gomega.Expect(availabilityByPod).To(gomega.HaveLen(len(pods)),
 			"every current pod must report a successful backlog read")
+		gomega.Expect(deduplicatedBacklogForPods(pods, multiReplicaRequestQueue)).To(
+			gomega.HaveKeyWithValue(multiReplicaRequestQueue, float64(requests)),
+			"the documented PromQL must filter unavailable sources and deduplicate replica observations")
 		gomega.Consistently(func() int64 {
 			return getResultCount(ctx, rdb, multiReplicaResultQueue)
 		}, 2*time.Second, 200*time.Millisecond).Should(gomega.Equal(int64(0)))
@@ -283,10 +284,12 @@ func metricSum(values map[string]float64) float64 {
 	return total
 }
 
-func metricMax(values map[string]float64) float64 {
-	maximum := math.Inf(-1)
-	for _, value := range values {
-		maximum = math.Max(maximum, value)
-	}
-	return maximum
+func deduplicatedBacklogForPods(pods []string, queue string) map[string]float64 {
+	matcher := podNameMatcher(pods)
+	query := fmt.Sprintf(`max by (queue_id, queue_name, pool_name) (
+		llm_d_async_async_broker_backlog{job="async-processors",pod=~"%s",queue_name=%q}
+		and on (pod, queue_id, queue_name, pool_name)
+		(llm_d_async_async_broker_backlog_source_available{job="async-processors",pod=~"%s",queue_name=%q} == 1)
+	)`, matcher, queue, matcher, queue)
+	return queryPromVectorByLabel(promURL, query, "queue_name")
 }

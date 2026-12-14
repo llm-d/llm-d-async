@@ -12,9 +12,16 @@ label. During rollout or scale transitions, also restrict queries to current
 Kubernetes pods; an instance-prefix pod regex can include series retained from
 terminated pods.
 
+The bundled Grafana dashboard uses this release label. The chart's
+`PrometheusRule` remains namespace-scoped because it can be enabled with an
+external scrape configuration that does not attach `llm_d_async_instance`.
+Avoid installing duplicate copies of those rules in one namespace, and scope
+custom alerts with an equivalent stable deployment label when multiple Async
+Processor releases share a namespace.
+
 | Metric family | Meaning across replicas | Aggregate |
 |---|---|---|
-| Request, dispatch, result, retry, shed, token, and gate-decision counters | Each event belongs to the pod that handled it. | `sum` after `rate`/`increase` |
+| Request, dispatch, result, retry, requeue, shed, token, and gate-decision counters | Each event belongs to the pod that handled it. This includes `async_gate_wait_requeues_total`. | `sum` after `rate`/`increase` |
 | Latency and residence histograms | Each observation belongs to the pod that handled it. | `sum` buckets by `le` before `histogram_quantile` |
 | `async_queue_depth` | In-process buffered requests. | `sum` |
 | `async_gate_waiting_requests` | In-process gate waiters. | `sum` |
@@ -23,8 +30,10 @@ terminated pods.
 | `async_broker_backlog` | Each replica independently polls the same logical broker queue. | After filtering for a successful source, use `max` by queue to avoid replica multiplication. This is a de-duplicated snapshot estimate, not an exact instantaneous depth or guaranteed bound. |
 | `async_broker_backlog_source_available` | Success of each pod's most recent backlog read. | Keep `pod` for diagnosis. `min` describes the selected series only; separately verify that every expected current replica has a series. |
 | `async_deadline_proximity_millis` | Each replica independently polls deadline buckets from the same Redis sorted-set or SQL queue. | Use `max` for matching buckets to avoid replica multiplication. Independently timed snapshots are not exact current queue state. |
+| `async_deadline_required_replicas` | Each replica independently derives a per-queue requirement from its latest deadline snapshot. It is keyed by `(queue_id, queue_name)`, without `pool_name`. | Use `max` by queue to de-duplicate independently timed replica snapshots. Do not sum queues that share a deployment. |
 | `async_dispatch_budget` | Last normalized budget returned by this replica's queue-gate evaluation and applied locally by that replica. | Keep `pod`; do not sum. `min` may be used only to find the smallest observed budget among a complete current replica set. |
-| Gate metric value and threshold gauges | The last value and comparison threshold recorded independently by each pod and gate instance. | Keep `pod` and the complete gate identity. Do not aggregate value and threshold separately; compare `value <= threshold` per pod and gate instance. |
+| Budget-style gate metric value and threshold gauges | The last value and comparison threshold recorded independently by each pod and `MetricDispatchGate` instance. | Keep `pod` and the complete gate identity. Do not aggregate value and threshold separately; compare `value <= threshold` per pod and gate instance. |
+| Counted `endpoint-scrape` value and threshold gauges | The value is the free-slot estimate from the last successful scrape and the threshold is `0`. Local claims against `floor(value)` determine when the gate closes, so the recorded value is not a live unclaimed-slot count. | Keep `pod` and the complete gate identity. Do not infer current closure from `value <= threshold`; inspect `async_dispatch_budget` for the locally applied open/closed state. |
 | Gate metric source-availability gauges | Whether a pod's last gate evaluation used a real reading or its configured fallback. | Keep `pod`; `0` is a distinct fallback state, not a more restrictive reading. The value gauge is stale while this is `0`; inspect the resulting dispatch budget and fallback configuration. |
 | Drain-limit gauges | Replicated observation of one leased command. | Do not sum. Keep `pod` to detect stale or disagreeing replicas. |
 | Queue-config reload counters | Reload attempts made independently by each pod. | `sum` for fleet attempts; keep `pod` for rollout diagnosis. |
@@ -77,7 +86,8 @@ min by (queue_id, queue_name, pool_name) (
   }
 )
 
-# Gate closure from a real reading, evaluated per pod and matching gate labels.
+# Budget-style MetricDispatchGate closure from a real reading, evaluated per
+# pod and matching gate labels. This does not apply to counted endpoint-scrape.
 (
   llm_d_async_async_gate_metric_value{
     namespace="$namespace", llm_d_async_instance=~"$instance"
