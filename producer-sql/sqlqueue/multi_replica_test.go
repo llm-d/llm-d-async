@@ -20,7 +20,10 @@ func TestMultiReplicaLifecycle(t *testing.T) {
 	ctx := context.Background()
 	dsn := isolatedDSN(t)
 
-	const replicas = 3
+	const (
+		replicas       = 3
+		handoffTimeout = 30 * time.Second
+	)
 	stores := make([]*Store, replicas)
 	errs := make([]error, replicas)
 	var wg sync.WaitGroup
@@ -46,7 +49,7 @@ func TestMultiReplicaLifecycle(t *testing.T) {
 	now := time.Now().Truncate(time.Millisecond)
 	consumers := make([]*Consumer, replicas)
 	for i := range replicas {
-		consumers[i] = NewConsumer(stores[i], "q", fmt.Sprintf("replica-%d", i), leaseTTL, drainTimeout)
+		consumers[i] = NewConsumer(stores[i], "q", fmt.Sprintf("replica-%d", i), leaseTTL, handoffTimeout)
 	}
 	rebalanceGroup(t, consumers, now, 5)
 	assertEvenExclusiveOwnership(t, consumers)
@@ -59,24 +62,76 @@ func TestMultiReplicaLifecycle(t *testing.T) {
 		dispatched = append(dispatched, poll(t, consumer, now)...)
 	}
 	assert.Equal(t, sorted(want), sorted(dispatched))
-	for _, consumer := range consumers {
+	for _, consumer := range consumers[:2] {
 		for _, id := range consumerIDs(consumer) {
 			assert.True(t, ack(t, consumer, id))
 		}
 	}
 
-	// A graceful departure releases idle partitions immediately. The two live
-	// replicas converge on 32 partitions each without waiting for lease expiry.
+	// A graceful departure releases idle partitions immediately but keeps busy
+	// partitions draining until the handoff timeout. Keep all of replica 2's
+	// work in flight to prove survivors cannot take it early, then must redeliver
+	// it after the bounded handoff and fence the old owner's late completions.
+	departingIDs := consumerIDs(consumers[2])
+	require.NotEmpty(t, departingIDs)
+	departingPartitions, departingDraining := owned(consumers[2])
+	assert.Empty(t, departingDraining)
+	require.Len(t, departingIDs, len(departingPartitions))
+
+	stopAt := now.Add(10 * time.Second)
 	consumers[2].Stop()
-	rebalance(t, consumers[2], now.Add(10*time.Second))
-	rebalanceGroup(t, consumers[:2], now.Add(10*time.Second), 3)
+	rebalance(t, consumers[2], stopAt)
+	rebalanceGroup(t, consumers[:2], stopAt, 3)
 	active, draining := owned(consumers[2])
 	assert.Empty(t, active)
-	assert.Empty(t, draining)
+	require.Equal(t, departingPartitions, draining)
+	assert.Empty(t, poll(t, consumers[0], stopAt.Add(2*time.Second)))
+	assert.Empty(t, poll(t, consumers[1], stopAt.Add(2*time.Second)))
+
+	handoffAt := stopAt.Add(handoffTimeout)
+	for at := stopAt.Add(10 * time.Second); at.Before(handoffAt); at = at.Add(10 * time.Second) {
+		rebalance(t, consumers[2], at)
+		for _, consumer := range consumers[:2] {
+			rebalance(t, consumer, at)
+		}
+		_, draining = owned(consumers[2])
+		require.Equal(t, departingPartitions, draining, "busy partitions must not move before handoff timeout")
+	}
+	beforeHandoff := handoffAt.Add(-time.Second)
+	rebalance(t, consumers[2], beforeHandoff)
 	for _, consumer := range consumers[:2] {
-		active, draining = owned(consumer)
-		assert.Len(t, active, Partitions/2)
-		assert.Empty(t, draining)
+		rebalance(t, consumer, beforeHandoff)
+	}
+	_, draining = owned(consumers[2])
+	require.Equal(t, departingPartitions, draining, "busy partitions must remain until handoff timeout")
+	survivorPartitions := make(map[int]struct{}, Partitions-len(departingPartitions))
+	for _, consumer := range consumers[:2] {
+		active, _ = owned(consumer)
+		for _, partition := range active {
+			assert.NotContains(t, departingPartitions, partition, "survivor took draining partition before handoff timeout")
+			survivorPartitions[partition] = struct{}{}
+		}
+	}
+	assert.Len(t, survivorPartitions, Partitions-len(departingPartitions))
+
+	afterHandoff := handoffAt.Add(time.Second)
+	rebalance(t, consumers[2], afterHandoff)
+	rebalanceGroup(t, consumers[:2], afterHandoff, 3)
+	_, draining = owned(consumers[2])
+	assert.Empty(t, draining)
+	assertEvenExclusiveOwnership(t, consumers[:2])
+	var redelivered []string
+	for _, consumer := range consumers[:2] {
+		redelivered = append(redelivered, poll(t, consumer, afterHandoff.Add(2*time.Second))...)
+	}
+	assert.Equal(t, departingIDs, sorted(redelivered))
+	for _, id := range departingIDs {
+		assert.False(t, ack(t, consumers[2], id), "the departed replica's late result is fenced")
+	}
+	for _, consumer := range consumers[:2] {
+		for _, id := range consumerIDs(consumer) {
+			assert.True(t, ack(t, consumer, id))
+		}
 	}
 
 	// Stop heartbeating replica 0 after it has dispatched a request. Replica 1
@@ -84,7 +139,8 @@ func TestMultiReplicaLifecycle(t *testing.T) {
 	// old owner's late completion is fenced by the new partition epoch.
 	ownedByZero, _ := owned(consumers[0])
 	require.NotEmpty(t, ownedByZero)
-	crashAt := now.Add(12 * time.Second)
+	crashAt := afterHandoff.Add(5 * time.Second)
+	rebalance(t, consumers[0], crashAt)
 	orphan := idInPartition(t, "crash-takeover", ownedByZero[0])
 	require.NoError(t, stores[0].Enqueue(ctx, req(orphan, now.Unix()+3600)))
 	require.Equal(t, []string{orphan}, poll(t, consumers[0], crashAt))

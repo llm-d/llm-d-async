@@ -11,7 +11,7 @@ participating in validation and can tolerate the limitations below.
 | `redis-sortedset` with Valkey 8 | Validation in progress | E2E runs 2–3 replicas, scales during active dispatch, kills a claim owner, and checks simulator dispatches and terminal records by request ID. |
 | `redis-sortedset` with Redis 8 | Validation in progress | The same nightly E2E suite runs against Redis. |
 | `gcp-pubsub` | Validation in progress | Emulator E2E runs three ready subscribers against one subscription, bounds an active subscriber by its outstanding-message limit, and force-deletes a confirmed owner of an unacked request to verify survivor redelivery and a unique terminal result. The emulator evidence does not establish concurrent load distribution or production-GCP behavior. |
-| `sql` | Validation in progress/experimental | A Postgres-backed test starts three independent connections concurrently on an empty schema, verifies exclusive even partition ownership, graceful scale-down, and crash takeover only after lease expiry with stale-result fencing. |
+| `sql` | Validation in progress/experimental | A Postgres-backed store-level test starts three independent connections concurrently on an empty schema, verifies exclusive even partition ownership, bounds in-flight graceful handoff by its configured timeout, and permits crash takeover only after lease expiry with stale-result fencing. Processor/simulator E2E remains unvalidated. |
 | `redis-pubsub` | Unsupported | The transport is deprecated and is intentionally excluded from multi-replica validation. |
 | `prometheus-saturation` | Validation in progress | A representative metric-gate E2E verifies that three replicas leave the full batch pending and unclaimed, then complete it when saturation clears. |
 | `redis` budget | Validation in progress | Every replica observes the same budget key. The value is a normalized per-replica dispatch budget, not an absolute deployment-wide request limit. |
@@ -145,10 +145,11 @@ production-GCP run.
 
 The experimental SQL transport is also exercised with three independent stores
 sharing one Postgres schema, matching separate processor connection pools. The
-test covers concurrent migrations, 1-to-3 partition rebalance, a graceful
-3-to-2 handoff, and takeover of an in-flight request after the dead owner's
-lease expires. It remains experimental and is not yet a production support
-claim.
+store-level test covers concurrent migrations, 1-to-3 partition rebalance, a
+bounded in-flight 3-to-2 handoff with redelivery and stale-owner fencing, and
+takeover of an in-flight request after the dead owner's lease expires. It does
+not exercise the full processor/simulator path, remains experimental, and is
+not yet a production support claim.
 
 ## Metrics aggregation
 
