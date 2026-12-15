@@ -1,8 +1,8 @@
 ap:
   imagePullPolicy: Never
-  # Keep the worker and subscriber limits equal so the E2E can prove that
-  # batch_size is enforced independently by every replica.
-  concurrency: 2
+  # Keep worker capacity above the subscriber limit so the E2E can distinguish
+  # the per-replica Pub/Sub batch_size cap from worker saturation.
+  concurrency: 3
   prometheusCacheTTL: "0s"
   otel:
     endpoint: "http://jaeger.e2e-integration.svc.cluster.local:4317"
