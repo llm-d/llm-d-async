@@ -13,7 +13,9 @@ import (
 	asyncapi "github.com/llm-d/llm-d-async/api"
 	"github.com/llm-d/llm-d-async/pipeline"
 	"github.com/llm-d/llm-d-async/pkg/asyncworker/transform"
+	"github.com/llm-d/llm-d-async/pkg/metrics"
 	"github.com/llm-d/llm-d-async/pkg/plugins"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 )
@@ -23,12 +25,15 @@ var _ transform.ResponseTransform = (*testResponseTransform)(nil)
 // testResponseTransform is a minimal ResponseTransform for worker tests. It
 // records the body and metadata it was called with.
 type testResponseTransform struct {
-	err         error
-	handled     bool
-	body        []byte
-	contentType string
-	started     chan struct{}
-	waitForCtx  bool
+	err            error
+	handled        bool
+	body           []byte
+	contentType    string
+	started        chan struct{}
+	release        chan struct{}
+	waitForCtx     bool
+	delay          time.Duration
+	mutateMetadata map[string]string
 
 	calls       int
 	gotInput    transform.ResponseInput
@@ -43,11 +48,29 @@ func (t *testResponseTransform) TransformResponse(ctx context.Context, in transf
 	t.calls++
 	t.gotInput = in
 	_, t.gotDeadline = ctx.Deadline()
+	for k, v := range t.mutateMetadata {
+		if in.Metadata != nil {
+			in.Metadata[k] = v
+		}
+	}
 	if t.started != nil {
 		close(t.started)
 	}
+	if t.delay > 0 {
+		select {
+		case <-time.After(t.delay):
+		case <-ctx.Done():
+			return nil, "", false, fmt.Errorf("delay: %w", ctx.Err())
+		}
+	}
+	if t.release != nil {
+		<-t.release
+	}
 	if t.waitForCtx {
 		<-ctx.Done()
+		if t.err != nil {
+			return nil, "", false, t.err
+		}
 		if t.handled {
 			return t.body, t.contentType, true, nil
 		}
@@ -232,7 +255,7 @@ func TestWorker_ResponseTransformTimesOut(t *testing.T) {
 		deadline       time.Duration
 		wantRetry      bool
 	}{
-		{name: "request deadline reached", requestTimeout: 10 * time.Second, deadline: time.Second},
+		{name: "request deadline reached", requestTimeout: 10 * time.Second, deadline: 2 * time.Second},
 		{name: "attempt timeout with time left", requestTimeout: 200 * time.Millisecond, deadline: 100 * time.Second, wantRetry: true},
 	}
 	for _, tc := range tests {
@@ -453,5 +476,264 @@ func TestWorker_ResponseTransformErrorRedactsRawError(t *testing.T) {
 				t.Errorf("span event %q attribute %s = %q, leaks the raw cause", ev.Name, kv.Key, kv.Value.String())
 			}
 		}
+	}
+}
+
+// TestWorker_ResponseTransformHasOwnTimeoutBudget verifies that a response
+// transform gets its own request-timeout budget (bounded by the request
+// deadline), so a slow inference call does not starve it into retrying.
+func TestWorker_ResponseTransformHasOwnTimeoutBudget(t *testing.T) {
+	const requestTimeout = 200 * time.Millisecond
+	inferenceClient := NewHTTPInferenceClient(NewTestClient(func(req *http.Request) (*http.Response, error) {
+		time.Sleep(150 * time.Millisecond)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"original":true}`)),
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+		}, nil
+	}))
+	rt := &testResponseTransform{
+		handled: true,
+		body:    []byte(`{"rewritten":true}`),
+		delay:   120 * time.Millisecond,
+	}
+	chain := transform.NewChainWithResponses(nil, []transform.ResponseTransform{rt})
+	requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+	retryChannel := make(chan pipeline.RetryMessage, 1)
+	resultChannel := make(chan asyncapi.ResultMessage, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	go Worker(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, requestTimeout, chain)
+
+	requestChannel <- newEmb(asyncapi.RequestMessage{
+		ID:       "own-budget",
+		Created:  time.Now().Unix(),
+		Deadline: time.Now().Add(30 * time.Second).Unix(),
+		Payload:  testPayload(map[string]any{"model": "m"}),
+	}, "http://localhost/v1/completions", nil)
+
+	select {
+	case res := <-resultChannel:
+		if res.ErrorCode != "" {
+			t.Fatalf("error code = %q, want empty", res.ErrorCode)
+		}
+		if res.Payload != `{"rewritten":true}` {
+			t.Errorf("result payload = %q, want rewritten body", res.Payload)
+		}
+	case <-retryChannel:
+		t.Fatal("response transform should have its own timeout budget and not retry")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for result")
+	}
+}
+
+// TestWorker_ResponseTransformNonContextErrorAfterDeadlineIsFatal verifies that
+// a deterministic plugin error returning after the timeout expires is published
+// as INFERENCE_ERROR rather than retried.
+func TestWorker_ResponseTransformNonContextErrorAfterDeadlineIsFatal(t *testing.T) {
+	inferenceClient := NewHTTPInferenceClient(NewTestClient(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("OK")), Header: make(http.Header)}, nil
+	}))
+	rt := &testResponseTransform{
+		waitForCtx: true,
+		err:        errors.New("invalid JSON envelope"),
+	}
+	chain := transform.NewChainWithResponses(nil, []transform.ResponseTransform{rt})
+	requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+	retryChannel := make(chan pipeline.RetryMessage, 1)
+	resultChannel := make(chan asyncapi.ResultMessage, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	go Worker(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, 100*time.Millisecond, chain)
+
+	requestChannel <- newEmb(asyncapi.RequestMessage{
+		ID:       "parse-err-after-timeout",
+		Created:  time.Now().Unix(),
+		Deadline: time.Now().Add(30 * time.Second).Unix(),
+		Payload:  testPayload(map[string]any{"model": "m"}),
+	}, "http://localhost/v1/completions", nil)
+
+	select {
+	case res := <-resultChannel:
+		if res.ErrorCode != asyncapi.ErrCodeInferenceError {
+			t.Errorf("error code = %q, want %q", res.ErrorCode, asyncapi.ErrCodeInferenceError)
+		}
+		if !strings.Contains(res.ErrorMessage, "invalid JSON envelope") {
+			t.Errorf("error message = %q, want deterministic plugin error", res.ErrorMessage)
+		}
+	case <-retryChannel:
+		t.Fatal("deterministic plugin error must not be retried even after context deadline")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for result")
+	}
+}
+
+// TestWorker_ResponseTransformShutdownBeatsProducerCancellation verifies that
+// when producer cancellation and worker shutdown coincide during a response
+// transform, shutdown re-enqueues the message instead of dropping it.
+func TestWorker_ResponseTransformShutdownBeatsProducerCancellation(t *testing.T) {
+	checker := &stubCancellationChecker{cancelled: map[string]bool{}}
+	consumeCtx, stopConsume := context.WithCancel(context.Background())
+	defer stopConsume()
+	requestCtx, shutdown := context.WithCancel(WithCancellationChecker(context.Background(), checker))
+	defer shutdown()
+
+	inferenceClient := NewHTTPInferenceClient(NewTestClient(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("OK")), Header: make(http.Header)}, nil
+	}))
+	started := make(chan struct{})
+	release := make(chan struct{})
+	chain := transform.NewChainWithResponses(nil, []transform.ResponseTransform{
+		&testResponseTransform{
+			waitForCtx: true,
+			started:    started,
+			release:    release,
+		},
+	})
+	requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+	retryChannel := make(chan pipeline.RetryMessage, 1)
+	// Unbuffered resultChannel ensures a race with requestCtx.Done() cannot silently succeed.
+	resultChannel := make(chan asyncapi.ResultMessage)
+
+	go Worker(consumeCtx, requestCtx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, chain)
+
+	const reqID = "shutdown-vs-cancel"
+	const reqToken = "token-shutdown-vs-cancel"
+	requestChannel <- newEmbR(asyncapi.InternalRouting{RequestToken: reqToken}, asyncapi.RequestMessage{
+		ID:       reqID,
+		Created:  time.Now().Unix(),
+		Deadline: time.Now().Add(30 * time.Second).Unix(),
+		Payload:  testPayload(map[string]any{"model": "m"}),
+	}, "http://localhost/v1/completions", nil)
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("response transform never started")
+	}
+
+	// Trigger producer cancellation first, wait for the watcher to observe it,
+	// then trigger shutdown before letting the transform return.
+	checker.setCancelled(reqID, reqToken, true)
+	time.Sleep(cancellationCheckPollInterval + 200*time.Millisecond)
+	shutdown()
+	close(release)
+
+	select {
+	case retry := <-retryChannel:
+		if retry.RetryCount != 0 {
+			t.Errorf("retry count = %d, want 0", retry.RetryCount)
+		}
+	case res := <-resultChannel:
+		t.Fatalf("shutdown must take precedence over producer cancellation, got result %q", res.ErrorCode)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for shutdown re-enqueue")
+	}
+}
+
+// TestWorker_ResponseTransformRecordsTokensOnlyOnSuccess verifies that token
+// metrics are parsed from the original backend response body and recorded only
+// when the response transform succeeds (not when it fails).
+func TestWorker_ResponseTransformRecordsTokensOnlyOnSuccess(t *testing.T) {
+	const usageBody = `{"choices":[],"usage":{"prompt_tokens":111,"completion_tokens":222}}`
+
+	runWithQueue := func(t *testing.T, queueID string, rt *testResponseTransform) {
+		t.Helper()
+		inferenceClient := NewHTTPInferenceClient(NewTestClient(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(usageBody)),
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+			}, nil
+		}))
+		requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+		retryChannel := make(chan pipeline.RetryMessage, 1)
+		resultChannel := make(chan asyncapi.ResultMessage, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		go Worker(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, defaultRequestTimeout, transform.NewChainWithResponses(nil, []transform.ResponseTransform{rt}))
+
+		emb := newEmb(asyncapi.RequestMessage{
+			ID:       "tokens-" + queueID,
+			Created:  time.Now().Unix(),
+			Deadline: time.Now().Add(30 * time.Second).Unix(),
+			Payload:  testPayload(map[string]any{"model": "m"}),
+		}, "http://localhost/v1/completions", nil)
+		emb.QueueID = queueID
+		emb.RequestQueueName = queueID
+		emb.WorkerPoolID = "pool-tokens"
+		requestChannel <- emb
+
+		select {
+		case <-resultChannel:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for result")
+		}
+	}
+
+	// Failing transform: tokens must not be recorded.
+	const failQ = "resp-tokens-fail"
+	runWithQueue(t, failQ, &testResponseTransform{err: errors.New("boom")})
+	if got := testutil.ToFloat64(metrics.Tokens.WithLabelValues(failQ, failQ, "pool-tokens", "input")); got != 0 {
+		t.Errorf("failed transform recorded %v input tokens, want 0", got)
+	}
+	if got := testutil.ToFloat64(metrics.Tokens.WithLabelValues(failQ, failQ, "pool-tokens", "output")); got != 0 {
+		t.Errorf("failed transform recorded %v output tokens, want 0", got)
+	}
+
+	// Succeeding transform that rewrites away the usage object: original tokens must be recorded once.
+	const okQ = "resp-tokens-ok"
+	runWithQueue(t, okQ, &testResponseTransform{handled: true, body: []byte(`{"rewritten":true}`)})
+	if got := testutil.ToFloat64(metrics.Tokens.WithLabelValues(okQ, okQ, "pool-tokens", "input")); got != 111 {
+		t.Errorf("succeeded transform recorded %v input tokens, want 111", got)
+	}
+	if got := testutil.ToFloat64(metrics.Tokens.WithLabelValues(okQ, okQ, "pool-tokens", "output")); got != 222 {
+		t.Errorf("succeeded transform recorded %v output tokens, want 222", got)
+	}
+}
+
+// TestWorker_ResponseTransformMetadataIsCloned verifies that a plugin mutating
+// ResponseInput.Metadata does not corrupt the message's metadata on retry.
+func TestWorker_ResponseTransformMetadataIsCloned(t *testing.T) {
+	inferenceClient := NewHTTPInferenceClient(NewTestClient(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("OK")), Header: make(http.Header)}, nil
+	}))
+	rt := &testResponseTransform{
+		waitForCtx:     true,
+		mutateMetadata: map[string]string{"provider": "mutated", "extra": "leak"},
+	}
+	chain := transform.NewChainWithResponses(nil, []transform.ResponseTransform{rt})
+	requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+	retryChannel := make(chan pipeline.RetryMessage, 1)
+	resultChannel := make(chan asyncapi.ResultMessage, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	go Worker(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel, 100*time.Millisecond, chain)
+
+	requestChannel <- newEmb(asyncapi.RequestMessage{
+		ID:       "cloned-metadata",
+		Created:  time.Now().Unix(),
+		Deadline: time.Now().Add(30 * time.Second).Unix(),
+		Payload:  testPayload(map[string]any{"model": "m"}),
+		Metadata: map[string]string{"provider": "p"},
+	}, "http://localhost/v1/completions", nil)
+
+	select {
+	case retry := <-retryChannel:
+		md := retry.PublicRequest.ReqMetadata()
+		if md["provider"] != "p" {
+			t.Errorf("re-enqueued metadata[provider] = %q, want %q", md["provider"], "p")
+		}
+		if _, leaked := md["extra"]; leaked {
+			t.Errorf("re-enqueued metadata leaked mutated key: %v", md)
+		}
+	case res := <-resultChannel:
+		t.Fatalf("expected retry on timeout, got result %q", res.ErrorCode)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for retry")
 	}
 }

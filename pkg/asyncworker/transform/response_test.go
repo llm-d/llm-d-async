@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/llm-d/llm-d-async/pkg/plugins"
@@ -271,5 +272,75 @@ func TestBuildChainFromConfig_Empty(t *testing.T) {
 	}
 	if chain.Len() != 0 || chain.ResponseLen() != 0 {
 		t.Errorf("empty chain Len = %d ResponseLen = %d, want 0/0", chain.Len(), chain.ResponseLen())
+	}
+}
+
+func TestBuildChainFromConfig_ErrorIncludesListName(t *testing.T) {
+	const reqTyp = "transform_test.errname.request"
+	const respTyp = "transform_test.errname.response"
+	registerFake(t, reqTyp)
+	registerFakeResponse(t, respTyp)
+
+	tests := []struct {
+		name     string
+		cfg      Config
+		wantPart string
+	}{
+		{
+			name: "response empty name",
+			cfg: Config{
+				RequestTransforms:  []PluginSpec{{Name: "r1", Type: reqTyp}},
+				ResponseTransforms: []PluginSpec{{Type: respTyp}},
+			},
+			wantPart: "responseTransforms[0]",
+		},
+		{
+			name: "response missing type",
+			cfg: Config{
+				ResponseTransforms: []PluginSpec{{Name: "bad"}},
+			},
+			wantPart: "responseTransforms[0]",
+		},
+		{
+			name: "response duplicate name",
+			cfg: Config{
+				RequestTransforms:  []PluginSpec{{Name: "dup", Type: reqTyp}},
+				ResponseTransforms: []PluginSpec{{Name: "dup", Type: respTyp}},
+			},
+			wantPart: "responseTransforms[0]",
+		},
+		{
+			name: "response unregistered type",
+			cfg: Config{
+				ResponseTransforms: []PluginSpec{{Name: "u", Type: "nope.nope"}},
+			},
+			wantPart: "responseTransforms[0]",
+		},
+		{
+			name: "response wrong interface",
+			cfg: Config{
+				ResponseTransforms: []PluginSpec{{Name: "wrong", Type: reqTyp}},
+			},
+			wantPart: "responseTransforms[0]",
+		},
+		{
+			name: "request empty name",
+			cfg: Config{
+				RequestTransforms: []PluginSpec{{Type: reqTyp}},
+			},
+			wantPart: "requestTransforms[0]",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := BuildChainFromConfig(tc.cfg, plugins.NewHandle(context.Background()))
+			if err == nil {
+				t.Fatalf("BuildChainFromConfig(%s) = nil, want error", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantPart) {
+				t.Errorf("error = %q, want it to contain %q", err.Error(), tc.wantPart)
+			}
+		})
 	}
 }

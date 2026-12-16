@@ -71,7 +71,7 @@ func BuildChainFromConfig(cfg Config, handle plugins.Handle) (*Chain, error) {
 	seen := make(map[string]bool, len(cfg.RequestTransforms)+len(cfg.ResponseTransforms))
 
 	requests := make([]RequestTransform, 0, len(cfg.RequestTransforms))
-	if err := buildPlugins(cfg.RequestTransforms, handle, seen, "RequestTransform", func(p plugins.Plugin) bool {
+	if err := buildPlugins("requestTransforms", cfg.RequestTransforms, handle, seen, "RequestTransform", func(p plugins.Plugin) bool {
 		t, ok := p.(RequestTransform)
 		if ok {
 			requests = append(requests, t)
@@ -82,7 +82,7 @@ func BuildChainFromConfig(cfg Config, handle plugins.Handle) (*Chain, error) {
 	}
 
 	responses := make([]ResponseTransform, 0, len(cfg.ResponseTransforms))
-	if err := buildPlugins(cfg.ResponseTransforms, handle, seen, "ResponseTransform", func(p plugins.Plugin) bool {
+	if err := buildPlugins("responseTransforms", cfg.ResponseTransforms, handle, seen, "ResponseTransform", func(p plugins.Plugin) bool {
 		t, ok := p.(ResponseTransform)
 		if ok {
 			responses = append(responses, t)
@@ -98,31 +98,31 @@ func BuildChainFromConfig(cfg Config, handle plugins.Handle) (*Chain, error) {
 // buildPlugins instantiates specs in order and registers each plugin on handle.
 // accept reports whether a plugin implements the capability required for its
 // direction, and keeps it when it does. seen tracks names across directions.
-func buildPlugins(specs []PluginSpec, handle plugins.Handle, seen map[string]bool, capability string, accept func(plugins.Plugin) bool) error {
+func buildPlugins(listName string, specs []PluginSpec, handle plugins.Handle, seen map[string]bool, capability string, accept func(plugins.Plugin) bool) error {
 	for i, spec := range specs {
 		if spec.Name == "" {
-			return fmt.Errorf("transform plugin at index %d has an empty name", i)
+			return fmt.Errorf("%s[%d] has an empty name", listName, i)
 		}
 		if spec.Type == "" {
-			return fmt.Errorf("transform plugin %q is missing a type", spec.Name)
+			return fmt.Errorf("%s[%d] (%q) is missing a type", listName, i, spec.Name)
 		}
 		if seen[spec.Name] {
-			return fmt.Errorf("duplicate transform plugin name %q", spec.Name)
+			return fmt.Errorf("%s[%d]: duplicate transform plugin name %q", listName, i, spec.Name)
 		}
 		seen[spec.Name] = true
 
 		factory, ok := plugins.Lookup(spec.Type)
 		if !ok {
-			return fmt.Errorf("transform plugin %q has unregistered type %q", spec.Name, spec.Type)
+			return fmt.Errorf("%s[%d] (%q) has unregistered type %q", listName, i, spec.Name, spec.Type)
 		}
 
 		plugin, err := factory(spec.Name, spec.Parameters, handle)
 		if err != nil {
-			return fmt.Errorf("failed to create transform plugin %q (type %q): %w", spec.Name, spec.Type, err)
+			return fmt.Errorf("%s[%d]: failed to create transform plugin %q (type %q): %w", listName, i, spec.Name, spec.Type, err)
 		}
 
 		if !accept(plugin) {
-			return fmt.Errorf("transform plugin %q (type %q) does not implement %s", spec.Name, spec.Type, capability)
+			return fmt.Errorf("%s[%d] (%q, type %q) does not implement %s", listName, i, spec.Name, spec.Type, capability)
 		}
 		handle.AddPlugin(spec.Name, plugin)
 	}

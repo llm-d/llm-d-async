@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"strings"
@@ -308,6 +309,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 						}
 					}
 
+					spanCtx := reqCtx
 					reqDeadline := time.Now().Add(requestTimeout)
 					if dline := msg.PublicRequest.ReqDeadline(); dline > 0 {
 						if msgDeadline := time.Unix(dline, 0); msgDeadline.Before(reqDeadline) {
@@ -435,87 +437,100 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 						// recording and response transforms are gated on a
 						// strict 2xx: only real completions are rewritten.
 						if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-							if input, output, ok := ParseUsage(resp.Body, msg.RequestURL); ok {
-								metrics.RecordTokens(input, output, queueID, queueName, msg.WorkerPoolID)
-							}
+							inputTokens, outputTokens, hasUsage := ParseUsage(resp.Body, msg.RequestURL)
 							// A response plugin error is fatal: the inference call
-							// already succeeded. A done context is handled like the
-							// send and request-transform paths. As on the send path,
-							// a successful transform wins over a producer cancellation
-							// noticed meanwhile: CANCELLED is published only when the
-							// transform returned an error.
-							responseCtx := reqCtx
-							stopResponseCancellationWatch := func() bool { return false }
+							// already succeeded. The response transform gets its own
+							// request-timeout budget bounded by the request's own
+							// deadline so a slow inference call does not starve it.
+							// Only a context error on an expired deadline triggers a
+							// retry or DEADLINE_EXCEEDED; a deterministic plugin error
+							// is published as INFERENCE_ERROR. As on the send path,
+							// shutdown takes precedence over producer cancellation,
+							// and a successful transform wins over a producer
+							// cancellation noticed meanwhile.
 							if transforms.ResponseLen() > 0 {
-								responseCtx, stopResponseCancellationWatch = watchInflightCancellation(reqCtx, logger, msg)
-							}
-							body, contentType, handled, terr := transforms.ApplyResponse(responseCtx, transform.ResponseInput{
-								Body:        resp.Body,
-								ContentType: resp.ContentType,
-								StatusCode:  resp.StatusCode,
-								RequestURL:  msg.RequestURL,
-								Metadata:    msg.PublicRequest.ReqMetadata(),
-							})
-							cancelledDuringResponse := stopResponseCancellationWatch()
-							if terr != nil && cancelledDuringResponse {
-								select {
-								case resultChannel <- asyncapi.NewCancelledResult(msg.PublicRequest, msg.InternalRouting):
-								case <-requestCtx.Done():
+								respDeadline := time.Now().Add(requestTimeout)
+								if dline := msg.PublicRequest.ReqDeadline(); dline > 0 {
+									if msgDeadline := time.Unix(dline, 0); msgDeadline.Before(respDeadline) {
+										respDeadline = msgDeadline
+									}
 								}
-								return
-							}
-							if terr != nil {
-								if requestCtx.Err() != nil {
-									retryChannel <- pipeline.RetryMessage{EmbelishedRequestMessage: msg}
-									return
-								}
-								if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-									// As for request transforms, terr is not recorded: once
-									// ctx is done, a plugin may return a raw SDK error.
-									if requestDeadlineReached(msg.PublicRequest, time.Now()) {
-										span.RecordError(errors.New("response transform did not finish before the request deadline"))
-										span.SetStatus(codes.Error, "response transform hit the request deadline")
-										metrics.RecordExceededDeadlineReq(queueID, queueName, msg.WorkerPoolID)
+								responseBaseCtx, cancelResponse := context.WithDeadline(spanCtx, respDeadline)
+								responseCtx, stopResponseCancellationWatch := watchInflightCancellation(responseBaseCtx, logger, msg)
+								body, contentType, handled, terr := transforms.ApplyResponse(responseCtx, transform.ResponseInput{
+									Body:        resp.Body,
+									ContentType: resp.ContentType,
+									StatusCode:  resp.StatusCode,
+									RequestURL:  msg.RequestURL,
+									Metadata:    maps.Clone(msg.PublicRequest.ReqMetadata()),
+								})
+								cancelledDuringResponse := stopResponseCancellationWatch()
+								cancelResponse()
+								if terr != nil {
+									if requestCtx.Err() != nil {
+										// Safe to block: retryWorker is guaranteed to outlive Workers
+										// (flow.Shutdown runs after wg.Wait in pkg/server/runner.go).
+										retryChannel <- pipeline.RetryMessage{EmbelishedRequestMessage: msg}
+										return
+									}
+									if cancelledDuringResponse {
 										select {
-										case resultChannel <- asyncapi.NewDeadlineExceededResult(msg.PublicRequest, msg.InternalRouting):
+										case resultChannel <- asyncapi.NewCancelledResult(msg.PublicRequest, msg.InternalRouting):
 										case <-requestCtx.Done():
 										}
 										return
 									}
-									span.RecordError(errors.New("response transform did not finish before request-timeout"))
-									span.SetStatus(codes.Error, "response transform hit request-timeout; retrying")
+									if errors.Is(responseBaseCtx.Err(), context.DeadlineExceeded) && (errors.Is(terr, context.DeadlineExceeded) || errors.Is(terr, context.Canceled)) {
+										// As for request transforms, terr is not recorded: once
+										// ctx is done, a plugin may return a raw SDK error.
+										if requestDeadlineReached(msg.PublicRequest, time.Now()) {
+											span.RecordError(errors.New("response transform did not finish before the request deadline"))
+											span.SetStatus(codes.Error, "response transform hit the request deadline")
+											metrics.RecordExceededDeadlineReq(queueID, queueName, msg.WorkerPoolID)
+											select {
+											case resultChannel <- asyncapi.NewDeadlineExceededResult(msg.PublicRequest, msg.InternalRouting):
+											case <-requestCtx.Done():
+											}
+											return
+										}
+										span.RecordError(errors.New("response transform did not finish before request-timeout"))
+										span.SetStatus(codes.Error, "response transform hit request-timeout; retrying")
+										span.SetAttributes(
+											attribute.String(uotel.AttrErrorCategory, string(asyncapi.ErrCategoryServer)),
+											attribute.String(uotel.LegacyAttrErrorCategory, string(asyncapi.ErrCategoryServer)),
+										)
+										logger.V(logutil.DEBUG).Info("Retrying request after the response transform hit request-timeout", "id", msg.PublicRequest.ReqID())
+										retryMessage(requestCtx, msg, retryChannel, resultChannel, 0, asyncapi.InferenceResponse{})
+										return
+									}
+									summary := transformErrorSummary(terr)
+									category := asyncapi.ErrCategoryParse
+									var inferenceErr asyncapi.InferenceError
+									if errors.As(terr, &inferenceErr) {
+										category = inferenceErr.Category()
+									}
+									span.RecordError(errors.New(summary))
+									span.SetStatus(codes.Error, "response transform failed")
 									span.SetAttributes(
-										attribute.String(uotel.AttrErrorCategory, string(asyncapi.ErrCategoryServer)),
-										attribute.String(uotel.LegacyAttrErrorCategory, string(asyncapi.ErrCategoryServer)),
+										attribute.String(uotel.AttrErrorCategory, string(category)),
+										attribute.String(uotel.LegacyAttrErrorCategory, string(category)),
 									)
-									logger.V(logutil.DEBUG).Info("Retrying request after the response transform hit request-timeout", "id", msg.PublicRequest.ReqID())
-									retryMessage(requestCtx, msg, retryChannel, resultChannel, 0, asyncapi.InferenceResponse{})
+									metrics.RecordFailedReq(queueID, queueName, msg.WorkerPoolID)
+									select {
+									case resultChannel <- asyncapi.NewErrorResult(msg.PublicRequest, msg.InternalRouting, asyncapi.ErrCodeInferenceError, fmt.Sprintf("Failed to transform response body: %s", summary)):
+									case <-requestCtx.Done():
+									}
 									return
 								}
-								summary := transformErrorSummary(terr)
-								category := asyncapi.ErrCategoryParse
-								var inferenceErr asyncapi.InferenceError
-								if errors.As(terr, &inferenceErr) {
-									category = inferenceErr.Category()
+								if handled {
+									resp.Body = body
+									if contentType != "" {
+										resp.ContentType = contentType
+									}
 								}
-								span.RecordError(errors.New(summary))
-								span.SetStatus(codes.Error, "response transform failed")
-								span.SetAttributes(
-									attribute.String(uotel.AttrErrorCategory, string(category)),
-									attribute.String(uotel.LegacyAttrErrorCategory, string(category)),
-								)
-								metrics.RecordFailedReq(queueID, queueName, msg.WorkerPoolID)
-								select {
-								case resultChannel <- asyncapi.NewErrorResult(msg.PublicRequest, msg.InternalRouting, asyncapi.ErrCodeInferenceError, fmt.Sprintf("Failed to transform response body: %s", summary)):
-								case <-requestCtx.Done():
-								}
-								return
 							}
-							if handled {
-								resp.Body = body
-								if contentType != "" {
-									resp.ContentType = contentType
-								}
+							if hasUsage {
+								metrics.RecordTokens(inputTokens, outputTokens, queueID, queueName, msg.WorkerPoolID)
 							}
 						}
 						metrics.RecordSuccessfulReq(queueID, queueName, msg.WorkerPoolID)

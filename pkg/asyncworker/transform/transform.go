@@ -73,11 +73,11 @@ type ContextTransform interface {
 // ResponseInput is what a ResponseTransform sees of a response. It is a struct
 // so fields can be added without changing the interface.
 type ResponseInput struct {
-	Body        []byte            // response body
+	Body        []byte            // response body; read-only
 	ContentType string            // response Content-Type
 	StatusCode  int               // always 2xx
 	RequestURL  string            // full URL the request was sent to
-	Metadata    map[string]string // the message's metadata; read-only
+	Metadata    map[string]string // copy of the message's metadata; read-only
 }
 
 // ResponseTransform is a post-dispatch body-transform plugin. The worker invokes
@@ -93,15 +93,16 @@ type ResponseTransform interface {
 	// keeps the response's. Otherwise it returns handled=false and the original
 	// body is published unchanged. It is named differently from
 	// RequestTransform.Transform so one type can implement both interfaces.
-	// ctx is the dispatch attempt's context: it ends at the earlier of
-	// request-timeout and the request's own deadline, so the inference call has
-	// already used part of that time, and it is cancelled on shutdown or when
-	// the producer cancels the request. A plugin error is fatal: the worker
-	// publishes an error result and does not retry, since the inference call
-	// already succeeded. If ctx ends mid-transform, the worker handles it like
-	// request transforms: shutdown re-enqueues the request, producer cancellation
-	// publishes CANCELLED, the request deadline publishes DEADLINE_EXCEEDED, and
-	// request-timeout retries the request. A transform that returns without an
-	// error is published even if the producer cancelled the request meanwhile.
+	// ctx gets its own request-timeout budget bounded by the request's own
+	// deadline (independent of the time the inference call used), and is
+	// cancelled on shutdown or when the producer cancels the request. A plugin
+	// error is fatal: the worker publishes an error result and does not retry,
+	// since the inference call already succeeded. If ctx ends mid-transform and
+	// the plugin returns a context error, shutdown re-enqueues the request,
+	// producer cancellation publishes CANCELLED, the request deadline publishes
+	// DEADLINE_EXCEEDED, and request-timeout retries the request. A non-context
+	// plugin error is still published as INFERENCE_ERROR even if the deadline
+	// passed meanwhile. A transform that returns without an error is published
+	// even if the producer cancelled the request meanwhile.
 	TransformResponse(ctx context.Context, in ResponseInput) (body []byte, contentType string, handled bool, err error)
 }
