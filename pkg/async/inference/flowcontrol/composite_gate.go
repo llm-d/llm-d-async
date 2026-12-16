@@ -21,13 +21,14 @@ import (
 	"time"
 
 	"github.com/llm-d/llm-d-async/api"
+	"github.com/llm-d/llm-d-async/internal/feedback"
 	pipeline "github.com/llm-d/llm-d-async/pipeline"
 	"github.com/llm-d/llm-d-async/pkg/metrics"
 )
 
 var (
-	_ pipeline.Gate             = (*CompositeGate)(nil)
-	_ pipeline.FeedbackObserver = (*CompositeGate)(nil)
+	_ pipeline.Gate     = (*CompositeGate)(nil)
+	_ feedback.Observer = (*CompositeGate)(nil)
 )
 
 // CompositeGate combines multiple pipeline.Gates.
@@ -49,9 +50,9 @@ func (c *CompositeGate) RetireGateMetrics() {
 }
 
 // ObserveOutcome forwards dispatch feedback to every inner gate that observes outcomes.
-func (c *CompositeGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, outcome pipeline.DispatchOutcome) {
+func (c *CompositeGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, outcome feedback.DispatchOutcome) {
 	for _, gate := range c.gates {
-		if obs, ok := gate.(pipeline.FeedbackObserver); ok {
+		if obs, ok := gate.(feedback.Observer); ok {
 			obs.ObserveOutcome(msg, sentAt, outcome)
 		}
 	}

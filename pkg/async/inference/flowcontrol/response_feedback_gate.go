@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/llm-d/llm-d-async/api"
+	"github.com/llm-d/llm-d-async/internal/feedback"
 	"github.com/llm-d/llm-d-async/pipeline"
 	"github.com/llm-d/llm-d-async/pkg/metrics"
 )
@@ -94,10 +95,10 @@ func (b *feedbackBand) serviceSeconds() float64 {
 	return 1.0
 }
 
-// staleAfterRecovery reports whether a pre-cut response arrived after the band
-// already paused for that cut (or a later one) and reopened.
+// staleAfterRecovery reports whether a pre-cut response arrived with no active
+// pause running (either after recovery or after a non-pausing cut).
 func (b *feedbackBand) staleAfterRecovery(afterCut bool, now time.Time) bool {
-	return !afterCut && !b.pausedUntil.Before(b.lastCutAt) && !now.Before(b.pausedUntil)
+	return !afterCut && !now.Before(b.pausedUntil)
 }
 
 // ResponseFeedbackGate limits in-flight requests per (classification, tier)
@@ -130,8 +131,8 @@ type ResponseFeedbackGate struct {
 }
 
 var (
-	_ pipeline.Gate             = (*ResponseFeedbackGate)(nil)
-	_ pipeline.FeedbackObserver = (*ResponseFeedbackGate)(nil)
+	_ pipeline.Gate     = (*ResponseFeedbackGate)(nil)
+	_ feedback.Observer = (*ResponseFeedbackGate)(nil)
 )
 
 // NewResponseFeedbackGate creates a ResponseFeedbackGate with defaults applied.
@@ -206,10 +207,22 @@ func (g *ResponseFeedbackGate) Apply(_ context.Context, msg *api.InternalRequest
 	return pipeline.Continue(), nil
 }
 
+// IsPaused reports whether msg's band is currently inside a backoff pause. It
+// does not allocate band state or emit metrics for an unseen band.
+func (g *ResponseFeedbackGate) IsPaused(msg *api.InternalRequest) bool {
+	key := g.bandKey(msg)
+	now := time.Now()
+	g.mu.Lock()
+	b, ok := g.bands[key]
+	paused := ok && now.Before(b.pausedUntil)
+	g.mu.Unlock()
+	return paused
+}
+
 // ObserveOutcome updates the band's window and pause timer from live router
 // feedback. Callers invoke it before running the request's release functions so
 // inFlight still includes the completing request.
-func (g *ResponseFeedbackGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, out pipeline.DispatchOutcome) {
+func (g *ResponseFeedbackGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, out feedback.DispatchOutcome) {
 	key := g.bandKey(msg)
 	now := time.Now()
 
@@ -226,8 +239,8 @@ func (g *ResponseFeedbackGate) ObserveOutcome(msg *api.InternalRequest, sentAt t
 
 	switch {
 	case reason == reasonRejectedNoEndpoints:
-		// Allow an in-progress outage pause (or non-pausing cut) to upgrade to
-		// a full minWindow reset, while ignoring stale responses after recovery.
+		// Allow an in-progress pause to upgrade to a full minWindow reset,
+		// while ignoring stale pre-cut responses when no pause is active.
 		if b.staleAfterRecovery(afterCut, now) {
 			return
 		}

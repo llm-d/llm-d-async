@@ -21,8 +21,10 @@ type InferenceResponse struct {
 	// Headers are the forwarded response headers, keyed by lowercase name.
 	Headers map[string]string
 	// FlowQueueDuration is the flow-control queue wait parsed from
-	// FlowQueueDurationHeader (0 when absent, zero, or unparseable). Not
-	// forwarded to ResultMessage.Headers.
+	// FlowQueueDurationHeader (0 when absent, zero, or unparseable). Parsed
+	// regardless of --result-header-prefixes; the raw header is copied into
+	// Headers (and ResultMessage.Headers) only when matched by a configured
+	// prefix.
 	FlowQueueDuration time.Duration
 }
 

@@ -6,13 +6,14 @@ import (
 	"time"
 
 	"github.com/llm-d/llm-d-async/api"
+	"github.com/llm-d/llm-d-async/internal/feedback"
 	"github.com/llm-d/llm-d-async/pipeline"
 	"github.com/llm-d/llm-d-async/pkg/metrics"
 )
 
 var (
-	_ pipeline.Gate             = (*WaitOnRefuseGate)(nil)
-	_ pipeline.FeedbackObserver = (*WaitOnRefuseGate)(nil)
+	_ pipeline.Gate     = (*WaitOnRefuseGate)(nil)
+	_ feedback.Observer = (*WaitOnRefuseGate)(nil)
 )
 
 // WaitOnRefuseGate wraps a single inner gate and converts any ActionRefuse
@@ -31,8 +32,8 @@ func (w *WaitOnRefuseGate) RetireGateMetrics() {
 }
 
 // ObserveOutcome forwards dispatch feedback to the wrapped gate if it observes outcomes.
-func (w *WaitOnRefuseGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, outcome pipeline.DispatchOutcome) {
-	if obs, ok := w.inner.(pipeline.FeedbackObserver); ok {
+func (w *WaitOnRefuseGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, outcome feedback.DispatchOutcome) {
+	if obs, ok := w.inner.(feedback.Observer); ok {
 		obs.ObserveOutcome(msg, sentAt, outcome)
 	}
 }

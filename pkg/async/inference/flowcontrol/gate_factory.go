@@ -23,6 +23,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -397,6 +398,9 @@ func (f *GateFactory) buildGate(cfg pipeline.GateConfig, index string) (pipeline
 		}, 0)
 		if err != nil {
 			return nil, fmt.Errorf("tier-priority-admission gate failed to create saturation gate %q: %w", satGateType, err)
+		}
+		if containsResponseFeedback(satGate) {
+			return nil, fmt.Errorf("tier-priority-admission gate cannot wrap response-feedback as saturation_gate: tier-priority-admission drops overflow interactive requests with 429 on any refusal, while response-feedback starts at min_window=1 and refuses on normal pacing")
 		}
 
 		tierLabel := paramString(params, "tier_label", "tier")
@@ -781,6 +785,21 @@ func (f *GateFactory) buildGate(cfg pipeline.GateConfig, index string) (pipeline
 	default:
 		// Unknown gate types default to open gate
 		return ConstOpenGate(), nil
+	}
+}
+
+func containsResponseFeedback(g pipeline.Gate) bool {
+	switch g := g.(type) {
+	case *ResponseFeedbackGate:
+		return true
+	case *CompositeGate:
+		return slices.ContainsFunc(g.gates, containsResponseFeedback)
+	case *WaitOnRefuseGate:
+		return containsResponseFeedback(g.inner)
+	case *TierPriorityAdmissionGate:
+		return containsResponseFeedback(g.saturationGate)
+	default:
+		return false
 	}
 }
 

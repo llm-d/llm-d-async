@@ -2522,18 +2522,20 @@ func TestSortedSetFlow_PreClaimPoolGateRollsBackQueueGateAndWakes(t *testing.T) 
 		t.Fatal("timeout waiting for first message")
 	}
 
-	// Remaining messages in the batch are refused pre-claim after first dispatches,
+	// Remaining messages in the batch (m2, m3) are refused pre-claim after first dispatches,
 	// immediately rolling back the queue gate without claiming from Redis.
-	select {
-	case <-qGate.releasedCh:
-	case <-time.After(1 * time.Second):
-		t.Fatal("timeout waiting for pre-claim queue gate rollback")
+	for range 2 {
+		select {
+		case <-qGate.releasedCh:
+		case <-time.After(1 * time.Second):
+			t.Fatal("timeout waiting for pre-claim queue gate rollback")
+		}
 	}
 	qGate.mu.Lock()
 	acquired, released := qGate.acquired, qGate.released
 	qGate.mu.Unlock()
-	if acquired < 2 || released != acquired-1 {
-		t.Fatalf("queue gate rollback mismatch: acquired=%d released=%d", acquired, released)
+	if acquired != 3 || released != 2 {
+		t.Fatalf("queue gate rollback mismatch: acquired=%d released=%d, want 3/2", acquired, released)
 	}
 	if depth, _ := rdb.ZCard(ctx, "preclaim-req").Result(); depth != 2 {
 		t.Fatalf("expected 2 unclaimed messages remaining in Redis, got %d", depth)

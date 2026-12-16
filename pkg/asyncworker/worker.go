@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-logr/logr"
 	asyncapi "github.com/llm-d/llm-d-async/api"
+	"github.com/llm-d/llm-d-async/internal/feedback"
 	uotel "github.com/llm-d/llm-d-async/internal/otel"
 	"github.com/llm-d/llm-d-async/pipeline"
 	"github.com/llm-d/llm-d-async/pkg/asyncworker/transform"
@@ -549,14 +550,18 @@ func observePoolFeedback(
 	if poolGate == nil || msg.InternalRequest == nil {
 		return
 	}
-	obs, ok := poolGate.(pipeline.FeedbackObserver)
+	obs, ok := poolGate.(feedback.Observer)
 	if !ok {
 		return
 	}
-	out := pipeline.DispatchOutcome{
+	out := feedback.DispatchOutcome{
 		Duration: time.Since(sentAt),
 	}
-	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+	var clientErr *asyncapi.ClientError
+	hasClientErr := errors.As(err, &clientErr)
+	incompleteResponse := (resp == nil || (hasClientErr && clientErr.RawError != nil)) &&
+		(!hasClientErr || clientErr.ErrorCategory != asyncapi.ErrCategoryInvalidReq)
+	if err != nil && incompleteResponse {
 		if requestCtx.Err() != nil || cancelledInFlight {
 			return
 		}
@@ -573,8 +578,7 @@ func observePoolFeedback(
 		out.StatusCode = resp.StatusCode
 		out.QueueDuration = resp.FlowQueueDuration
 	}
-	var clientErr *asyncapi.ClientError
-	if errors.As(err, &clientErr) {
+	if hasClientErr {
 		if out.StatusCode == 0 {
 			out.StatusCode = clientErr.StatusCode
 		}

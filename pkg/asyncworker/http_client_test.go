@@ -661,16 +661,24 @@ func TestSendRequest_FlowQueueDuration(t *testing.T) {
 		name         string
 		headerVal    string
 		setHeader    bool
+		prefixes     []string
 		wantDuration time.Duration
+		wantHeader   bool
 	}{
-		{name: "positive_ms", headerVal: " 250 ", setHeader: true, wantDuration: 250 * time.Millisecond},
+		{name: "positive_ms_not_forwarded_by_default", headerVal: " 250 ", setHeader: true, wantDuration: 250 * time.Millisecond},
+		{name: "positive_ms_forwarded_with_matching_prefix", headerVal: " 250 ", setHeader: true, prefixes: []string{"x-llm-d-"}, wantDuration: 250 * time.Millisecond, wantHeader: true},
 		{name: "zero_ms", headerVal: "0", setHeader: true, wantDuration: 0},
 		{name: "negative_ignored", headerVal: "-5", setHeader: true, wantDuration: 0},
 		{name: "overflow_ignored", headerVal: "9223372036854775807", setHeader: true, wantDuration: 0},
 		{name: "invalid_ignored", headerVal: "abc", setHeader: true, wantDuration: 0},
 		{name: "absent", setHeader: false, wantDuration: 0},
+		{name: "absent_with_matching_prefix", setHeader: false, prefixes: []string{"x-llm-d-"}, wantDuration: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var opts []HTTPClientOption
+			if len(tc.prefixes) > 0 {
+				opts = append(opts, WithResultHeaderPrefixes(tc.prefixes...))
+			}
 			client := NewHTTPInferenceClient(NewTestClient(func(*http.Request) (*http.Response, error) {
 				h := make(http.Header)
 				if tc.setHeader {
@@ -681,7 +689,7 @@ func TestSendRequest_FlowQueueDuration(t *testing.T) {
 					Body:       io.NopCloser(bytes.NewBufferString(`{"ok":true}`)),
 					Header:     h,
 				}, nil
-			}))
+			}), opts...)
 			resp, err := client.SendRequest(t.Context(), "http://localhost/v1/completions", nil, []byte(`{}`))
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
@@ -689,8 +697,9 @@ func TestSendRequest_FlowQueueDuration(t *testing.T) {
 			if resp.FlowQueueDuration != tc.wantDuration {
 				t.Errorf("FlowQueueDuration = %v, want %v", resp.FlowQueueDuration, tc.wantDuration)
 			}
-			if _, leaked := resp.Headers[asyncapi.FlowQueueDurationHeader]; leaked {
-				t.Errorf("FlowQueueDurationHeader unexpectedly forwarded into ResultMessage headers: %v", resp.Headers)
+			_, forwarded := resp.Headers[asyncapi.FlowQueueDurationHeader]
+			if forwarded != tc.wantHeader {
+				t.Errorf("FlowQueueDurationHeader forwarded = %v, want %v (headers: %v)", forwarded, tc.wantHeader, resp.Headers)
 			}
 		})
 	}

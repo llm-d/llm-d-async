@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/llm-d/llm-d-async/api"
+	"github.com/llm-d/llm-d-async/internal/feedback"
 	"github.com/llm-d/llm-d-async/pipeline"
 	"github.com/llm-d/llm-d-async/pkg/async/inference/flowcontrol"
 	"github.com/llm-d/llm-d-async/pkg/metrics"
@@ -67,7 +68,7 @@ func measureWindow(t *testing.T, g pipeline.Gate, msg *api.InternalRequest) int 
 func runPoolFlights(
 	t *testing.T,
 	g pipeline.Gate,
-	obs pipeline.FeedbackObserver,
+	obs feedback.Observer,
 	msg *api.InternalRequest,
 	flights int,
 	capSlots int,
@@ -85,7 +86,7 @@ func runPoolFlights(
 			qDur = time.Duration(float64(inFlight-capSlots) * float64(service) / float64(capSlots))
 		}
 		time.Sleep(qDur + service)
-		out := pipeline.DispatchOutcome{
+		out := feedback.DispatchOutcome{
 			StatusCode:    200,
 			QueueDuration: qDur,
 			Duration:      qDur + service,
@@ -105,16 +106,17 @@ func hasCollectorPoolSeries(t *testing.T, c prometheus.Collector, poolID string)
 		c.Collect(ch)
 		close(ch)
 	}()
+	found := false
 	for m := range ch {
 		var pb dto.Metric
 		require.NoError(t, m.Write(&pb))
 		for _, lp := range pb.GetLabel() {
 			if lp.GetName() == metrics.LabelPoolName && lp.GetValue() == poolID {
-				return true
+				found = true
 			}
 		}
 	}
-	return false
+	return found
 }
 
 func TestResponseFeedbackGate_SteadyStateEquilibrium(t *testing.T) {
@@ -221,7 +223,7 @@ func TestResponseFeedbackGate_ImbalancedMultiEPP(t *testing.T) {
 						} else if i%2 == 1 || inFlight == 1 {
 							q = qBusy
 						}
-						g.ObserveOutcome(msg, sentAt, pipeline.DispatchOutcome{
+						g.ObserveOutcome(msg, sentAt, feedback.DispatchOutcome{
 							StatusCode:    200,
 							QueueDuration: q,
 							Duration:      q + service,
@@ -263,7 +265,7 @@ func TestResponseFeedbackGate_MultiReplicaFairness(t *testing.T) {
 				qDur = time.Duration(float64(total-capSlots) * float64(service) / float64(capSlots))
 			}
 			time.Sleep(qDur + service)
-			out := pipeline.DispatchOutcome{
+			out := feedback.DispatchOutcome{
 				StatusCode:    200,
 				QueueDuration: qDur,
 				Duration:      qDur + service,
@@ -309,18 +311,18 @@ func TestResponseFeedbackGate_RetryAfterPauseAndCausalGuard(t *testing.T) {
 
 		// First rejected-saturated cuts window in half and pauses [3s, 3.75s].
 		time.Sleep(100 * time.Millisecond)
-		g.ObserveOutcome(msg, sentPreCut, pipeline.DispatchOutcome{
+		g.ObserveOutcome(msg, sentPreCut, feedback.DispatchOutcome{
 			StatusCode:    429,
 			DroppedReason: "rejected-saturated",
 			RetryAfter:    3 * time.Second,
 		})
 		// A second pre-cut 429 and a stale pre-cut 200 OK must NOT double-cut or alter window.
-		g.ObserveOutcome(msg, sentPreCut, pipeline.DispatchOutcome{
+		g.ObserveOutcome(msg, sentPreCut, feedback.DispatchOutcome{
 			StatusCode:    429,
 			DroppedReason: "rejected-saturated",
 			RetryAfter:    2 * time.Second,
 		})
-		g.ObserveOutcome(msg, sentPreCut, pipeline.DispatchOutcome{
+		g.ObserveOutcome(msg, sentPreCut, feedback.DispatchOutcome{
 			StatusCode: 200,
 			Duration:   time.Second,
 		})
@@ -338,12 +340,12 @@ func TestResponseFeedbackGate_RetryAfterPauseAndCausalGuard(t *testing.T) {
 		assert.InDelta(t, wantHalved, wAfter, 1.0, "pre-cut 429 burst must halve window once")
 
 		// Stale pre-cut 429 and 503 stragglers arriving after recovery must not re-pause or cut.
-		g.ObserveOutcome(msg, sentPreCut, pipeline.DispatchOutcome{
+		g.ObserveOutcome(msg, sentPreCut, feedback.DispatchOutcome{
 			StatusCode:    429,
 			DroppedReason: "rejected-saturated",
 			RetryAfter:    4 * time.Second,
 		})
-		g.ObserveOutcome(msg, sentPreCut, pipeline.DispatchOutcome{
+		g.ObserveOutcome(msg, sentPreCut, feedback.DispatchOutcome{
 			StatusCode:  503,
 			ServerError: true,
 		})
@@ -351,7 +353,7 @@ func TestResponseFeedbackGate_RetryAfterPauseAndCausalGuard(t *testing.T) {
 
 		// RetryAfter exceeding MaxRetryAfter (30s > 5s) must clamp to [5s, 6.25s].
 		time.Sleep(10 * time.Millisecond)
-		g.ObserveOutcome(msg, time.Now(), pipeline.DispatchOutcome{
+		g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
 			StatusCode:    429,
 			DroppedReason: "rejected-saturated",
 			RetryAfter:    30 * time.Second,
@@ -378,7 +380,7 @@ func TestResponseFeedbackGate_SubSecondRetryAfterNotFloored(t *testing.T) {
 		_ = runPoolFlights(t, g, g, msg, 4, 10, time.Second)
 
 		time.Sleep(10 * time.Millisecond)
-		g.ObserveOutcome(msg, time.Now(), pipeline.DispatchOutcome{
+		g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
 			StatusCode:    429,
 			DroppedReason: "rejected-saturated",
 			RetryAfter:    200 * time.Millisecond,
@@ -410,7 +412,7 @@ func TestResponseFeedbackGate_EvictionPullback(t *testing.T) {
 
 			// Brief micro-gap eviction (50ms << 2s service time): D/(D+S) ~ 0.024, must not collapse window.
 			time.Sleep(10 * time.Millisecond)
-			g.ObserveOutcome(msg, time.Now(), pipeline.DispatchOutcome{
+			g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
 				StatusCode:    429,
 				DroppedReason: "evicted",
 				Duration:      50 * time.Millisecond,
@@ -420,7 +422,7 @@ func TestResponseFeedbackGate_EvictionPullback(t *testing.T) {
 			// Sustained evictions under 100% RT preemption (D = 2s == S -> -0.5 each) drain cleanly to MinWindow.
 			for range 25 {
 				time.Sleep(10 * time.Millisecond)
-				g.ObserveOutcome(msg, time.Now(), pipeline.DispatchOutcome{
+				g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
 					StatusCode:    429,
 					DroppedReason: "evicted-priority",
 					Duration:      2 * time.Second,
@@ -444,7 +446,7 @@ func TestResponseFeedbackGate_EvictionPullback(t *testing.T) {
 
 			sentPreCut := time.Now()
 			time.Sleep(10 * time.Millisecond)
-			g.ObserveOutcome(msg, sentPreCut, pipeline.DispatchOutcome{
+			g.ObserveOutcome(msg, sentPreCut, feedback.DispatchOutcome{
 				StatusCode:    429,
 				DroppedReason: "rejected-ttl-expired",
 			})
@@ -452,7 +454,7 @@ func TestResponseFeedbackGate_EvictionPullback(t *testing.T) {
 
 			// Stale pre-cut eviction with huge duration must not reduce window further.
 			for range 5 {
-				g.ObserveOutcome(msg, sentPreCut, pipeline.DispatchOutcome{
+				g.ObserveOutcome(msg, sentPreCut, feedback.DispatchOutcome{
 					StatusCode:    429,
 					DroppedReason: "evicted-queue-pressure",
 					Duration:      10 * time.Second,
@@ -467,17 +469,40 @@ func TestResponseFeedbackGate_EvictionPullback(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			g := flowcontrol.NewResponseFeedbackGate(flowcontrol.ResponseFeedbackConfig{})
 			msg := makeBandMsg(api.ClassificationOverflow, "batch")
-			g.ObserveOutcome(msg, time.Now(), pipeline.DispatchOutcome{
+			g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
 				StatusCode:    429,
 				DroppedReason: "evicted",
 				Duration:      0,
 			})
-			g.ObserveOutcome(msg, time.Now(), pipeline.DispatchOutcome{
+			g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
 				StatusCode:    429,
 				DroppedReason: "evicted",
 				Duration:      time.Second,
 			})
 			assert.Equal(t, 1, measureWindow(t, g, msg))
+		})
+	})
+
+	t.Run("warm_band_non_positive_eviction_duration_leaves_window_unchanged", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			g := flowcontrol.NewResponseFeedbackGate(flowcontrol.ResponseFeedbackConfig{
+				MinWindow: 1,
+				MaxWindow: 16,
+			})
+			msg := makeBandMsg(api.ClassificationOverflow, "batch")
+			wWarm := runPoolFlights(t, g, g, msg, 6, 10, time.Second)
+			require.GreaterOrEqual(t, wWarm, 8)
+
+			time.Sleep(10 * time.Millisecond)
+			for _, dur := range []time.Duration{0, -time.Second} {
+				g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
+					StatusCode:    429,
+					DroppedReason: "evicted",
+					Duration:      dur,
+				})
+				assert.Equal(t, wWarm, measureWindow(t, g, msg))
+			}
 		})
 	})
 }
@@ -497,7 +522,7 @@ func TestResponseFeedbackGate_Non2xxReasonSemantics(t *testing.T) {
 
 		// Per-tenant quota/size rejections, router context cancels, and generic 400/500 must neither pause nor cut.
 		sent := time.Now()
-		for _, out := range []pipeline.DispatchOutcome{
+		for _, out := range []feedback.DispatchOutcome{
 			{StatusCode: 429, DroppedReason: "rejected-flow-limit"},
 			{StatusCode: 429, DroppedReason: "rejected-over-quota"},
 			{StatusCode: 429, DroppedReason: "rejected-size-limit"},
@@ -511,7 +536,7 @@ func TestResponseFeedbackGate_Non2xxReasonSemantics(t *testing.T) {
 
 		// rejected-ttl-expired halves without pausing.
 		time.Sleep(10 * time.Millisecond)
-		g.ObserveOutcome(msg, time.Now(), pipeline.DispatchOutcome{
+		g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
 			StatusCode:    429,
 			DroppedReason: "rejected-ttl-expired",
 		})
@@ -524,11 +549,11 @@ func TestResponseFeedbackGate_Non2xxReasonSemantics(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		waveSent := time.Now()
 		time.Sleep(10 * time.Millisecond)
-		g.ObserveOutcome(msg, waveSent, pipeline.DispatchOutcome{
+		g.ObserveOutcome(msg, waveSent, feedback.DispatchOutcome{
 			StatusCode:  503,
 			ServerError: true,
 		})
-		g.ObserveOutcome(msg, waveSent, pipeline.DispatchOutcome{
+		g.ObserveOutcome(msg, waveSent, feedback.DispatchOutcome{
 			StatusCode:    503,
 			DroppedReason: "rejected-no-endpoints",
 			ServerError:   true,
@@ -545,7 +570,7 @@ func TestResponseFeedbackGate_Non2xxReasonSemantics(t *testing.T) {
 		assert.GreaterOrEqual(t, wRec, 8)
 
 		// An ancient stale rejected-no-endpoints sent before recovery must not pause or reset the recovered band.
-		g.ObserveOutcome(msg, waveSent, pipeline.DispatchOutcome{
+		g.ObserveOutcome(msg, waveSent, feedback.DispatchOutcome{
 			StatusCode:    503,
 			DroppedReason: "rejected-no-endpoints",
 			ServerError:   true,
@@ -554,48 +579,140 @@ func TestResponseFeedbackGate_Non2xxReasonSemantics(t *testing.T) {
 	})
 }
 
+func TestResponseFeedbackGate_StaleStragglersAfterTTLExpiredAndIsPaused(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pre_cut_stragglers_after_ttl_expired_do_not_pause_or_reset", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			g := flowcontrol.NewResponseFeedbackGate(flowcontrol.ResponseFeedbackConfig{
+				MinWindow:     1,
+				MaxWindow:     16,
+				MaxRetryAfter: 5 * time.Second,
+			})
+			msg := makeBandMsg(api.ClassificationOverflow, "batch")
+			wBefore := runPoolFlights(t, g, g, msg, 6, 10, time.Second)
+			require.GreaterOrEqual(t, wBefore, 8)
+
+			sentPreCut := time.Now()
+			time.Sleep(10 * time.Millisecond)
+			g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
+				StatusCode:    429,
+				DroppedReason: "rejected-ttl-expired",
+			})
+			wAfterTTL := measureWindow(t, g, msg)
+			require.Greater(t, wAfterTTL, 1)
+			require.False(t, g.IsPaused(msg))
+
+			for _, out := range []feedback.DispatchOutcome{
+				{StatusCode: 429, DroppedReason: "rejected-saturated", RetryAfter: 3 * time.Second},
+				{StatusCode: 503, ServerError: true},
+				{StatusCode: 503, DroppedReason: "rejected-no-endpoints", ServerError: true},
+			} {
+				g.ObserveOutcome(msg, sentPreCut, out)
+				assert.False(t, g.IsPaused(msg))
+				assert.Equal(t, wAfterTTL, measureWindow(t, g, msg))
+			}
+
+			// A pausing cut followed by recovery and another rejected-ttl-expired also ignores pre-cut stragglers.
+			time.Sleep(10 * time.Millisecond)
+			g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
+				StatusCode:    429,
+				DroppedReason: "rejected-saturated",
+				RetryAfter:    500 * time.Millisecond,
+			})
+			time.Sleep(700 * time.Millisecond)
+			wRec := runPoolFlights(t, g, g, msg, 6, 10, time.Second)
+			require.GreaterOrEqual(t, wRec, 4)
+
+			sentBeforeSecondTTL := time.Now()
+			time.Sleep(10 * time.Millisecond)
+			g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
+				StatusCode:    429,
+				DroppedReason: "rejected-ttl-expired",
+			})
+			wAfterSecondTTL := measureWindow(t, g, msg)
+			require.Greater(t, wAfterSecondTTL, 1)
+
+			g.ObserveOutcome(msg, sentBeforeSecondTTL, feedback.DispatchOutcome{
+				StatusCode:    503,
+				DroppedReason: "rejected-no-endpoints",
+				ServerError:   true,
+			})
+			assert.False(t, g.IsPaused(msg))
+			assert.Equal(t, wAfterSecondTTL, measureWindow(t, g, msg))
+		})
+	})
+
+	t.Run("is_paused_reflects_pause_without_allocating_unseen_band", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			poolID := t.Name()
+			g := flowcontrol.NewResponseFeedbackGate(flowcontrol.ResponseFeedbackConfig{
+				MaxRetryAfter: 2 * time.Second,
+			}).WithOwner(pipeline.GateOwner{WorkerPoolID: poolID})
+			t.Cleanup(g.RetireGateMetrics)
+
+			msg := makeBandMsg(api.ClassificationOverflow, "batch")
+			assert.False(t, g.IsPaused(msg))
+			assert.False(t, hasCollectorPoolSeries(t, metrics.FeedbackWindow, poolID))
+			assert.False(t, hasCollectorPoolSeries(t, metrics.FeedbackPaused, poolID))
+
+			g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
+				StatusCode:    429,
+				DroppedReason: "rejected-saturated",
+				RetryAfter:    500 * time.Millisecond,
+			})
+			assert.True(t, g.IsPaused(msg))
+
+			time.Sleep(700 * time.Millisecond)
+			assert.False(t, g.IsPaused(msg))
+		})
+	})
+}
+
 func TestResponseFeedbackGate_ServerErrorBackoff(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name          string
 		maxRetryAfter time.Duration
-		outcome       pipeline.DispatchOutcome
+		outcome       feedback.DispatchOutcome
 		waitToReopen  time.Duration
 	}{
 		{
 			name:          "503_shutting_down_halves_and_pauses",
 			maxRetryAfter: 5 * time.Second,
-			outcome:       pipeline.DispatchOutcome{StatusCode: 503, DroppedReason: "rejected-shutting-down"},
+			outcome:       feedback.DispatchOutcome{StatusCode: 503, DroppedReason: "rejected-shutting-down"},
 			waitToReopen:  6300 * time.Millisecond,
 		},
 		{
 			name:          "502_bad_gateway_halves_and_pauses",
 			maxRetryAfter: 2 * time.Second,
-			outcome:       pipeline.DispatchOutcome{StatusCode: 502, ServerError: true},
+			outcome:       feedback.DispatchOutcome{StatusCode: 502, ServerError: true},
 			waitToReopen:  2600 * time.Millisecond,
 		},
 		{
 			name:          "504_gateway_timeout_halves_and_pauses",
 			maxRetryAfter: 2 * time.Second,
-			outcome:       pipeline.DispatchOutcome{StatusCode: 504, ServerError: true},
+			outcome:       feedback.DispatchOutcome{StatusCode: 504, ServerError: true},
 			waitToReopen:  2600 * time.Millisecond,
 		},
 		{
 			name:          "503_honors_shorter_retry_after",
 			maxRetryAfter: 5 * time.Second,
-			outcome:       pipeline.DispatchOutcome{StatusCode: 503, RetryAfter: 2 * time.Second},
+			outcome:       feedback.DispatchOutcome{StatusCode: 503, RetryAfter: 2 * time.Second},
 			waitToReopen:  2600 * time.Millisecond,
 		},
 		{
 			name:          "transport_error_status_zero_backs_off",
 			maxRetryAfter: 2 * time.Second,
-			outcome:       pipeline.DispatchOutcome{StatusCode: 0, ServerError: true},
+			outcome:       feedback.DispatchOutcome{StatusCode: 0, ServerError: true},
 			waitToReopen:  2600 * time.Millisecond,
 		},
 		{
 			name:          "http_200_mid_body_reset_clamps_subsecond_max_retry",
 			maxRetryAfter: 500 * time.Millisecond,
-			outcome:       pipeline.DispatchOutcome{StatusCode: 200, ServerError: true, Duration: time.Second},
+			outcome:       feedback.DispatchOutcome{StatusCode: 200, ServerError: true, Duration: time.Second},
 			waitToReopen:  700 * time.Millisecond,
 		},
 	}
@@ -647,7 +764,7 @@ func TestResponseFeedbackGate_ApplicationLimitedTrickle(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, pipeline.ActionContinue, v.Action)
 			time.Sleep(time.Second)
-			g.ObserveOutcome(msg, sentAt, pipeline.DispatchOutcome{
+			g.ObserveOutcome(msg, sentAt, feedback.DispatchOutcome{
 				StatusCode: 200,
 				Duration:   time.Second,
 			})
@@ -671,7 +788,7 @@ func TestResponseFeedbackGate_FlowControlDisabledFallback(t *testing.T) {
 		require.GreaterOrEqual(t, wRamped, 8)
 
 		time.Sleep(10 * time.Millisecond)
-		g.ObserveOutcome(msg, time.Now(), pipeline.DispatchOutcome{StatusCode: 429})
+		g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{StatusCode: 429})
 		time.Sleep(1300 * time.Millisecond)
 		wCut := measureWindow(t, g, msg)
 		assert.Less(t, wCut, wRamped)
@@ -699,7 +816,7 @@ func TestResponseFeedbackGate_BandIndependenceAndDefaultKeys(t *testing.T) {
 		resBefore := measureWindow(t, g, reserved)
 
 		// Pause and cut overflow:batch; reserved:interactive must remain unaffected.
-		g.ObserveOutcome(overflow, time.Now(), pipeline.DispatchOutcome{
+		g.ObserveOutcome(overflow, time.Now(), feedback.DispatchOutcome{
 			StatusCode:    429,
 			DroppedReason: "rejected-saturated",
 			RetryAfter:    3 * time.Second,
@@ -731,7 +848,7 @@ func TestResponseFeedbackGate_MetricsLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, pipeline.ActionContinue, v.Action)
 
-	g.ObserveOutcome(msg, time.Now(), pipeline.DispatchOutcome{
+	g.ObserveOutcome(msg, time.Now(), feedback.DispatchOutcome{
 		StatusCode: 200,
 		Duration:   time.Second,
 	})
@@ -793,7 +910,7 @@ func TestGateFactory_ResponseFeedback(t *testing.T) {
 			assert.Equal(t, 2, measureWindow(t, rf, msgB), "custom tier_label isolates bands")
 
 			time.Sleep(10 * time.Millisecond)
-			rf.ObserveOutcome(msgA, time.Now(), pipeline.DispatchOutcome{
+			rf.ObserveOutcome(msgA, time.Now(), feedback.DispatchOutcome{
 				StatusCode:    429,
 				DroppedReason: "rejected-saturated",
 			})
@@ -819,8 +936,8 @@ func TestGateFactory_ResponseFeedback(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { metrics.RetireGateMetrics(gate) })
 
-			obs, ok := gate.(pipeline.FeedbackObserver)
-			require.True(t, ok, "WaitOnRefuseGate/CompositeGate must implement FeedbackObserver")
+			obs, ok := gate.(feedback.Observer)
+			require.True(t, ok, "WaitOnRefuseGate/CompositeGate must implement feedback.Observer")
 
 			msg := makeBandMsg(api.ClassificationOverflow, "batch")
 			w := runPoolFlights(t, gate, obs, msg, 10, 40, time.Second)
@@ -829,28 +946,41 @@ func TestGateFactory_ResponseFeedback(t *testing.T) {
 		})
 	})
 
-	t.Run("tier_priority_admission_forwards_feedback_and_pool_workers", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			gate, err := factory.CreateGate(pipeline.GateConfig{
+	for _, tc := range []struct {
+		name   string
+		params map[string]any
+	}{
+		{
+			name:   "direct",
+			params: map[string]any{"saturation_gate": "response-feedback"},
+		},
+		{
+			name: "nested_in_composite",
+			params: map[string]any{
+				"saturation_gate":        "composite",
+				"saturation_gate_params": `{"gates":[{"gate_type":"constant"},{"gate_type":"response-feedback"}]}`,
+			},
+		},
+		{
+			name: "nested_in_wait_on_refuse",
+			params: map[string]any{
+				"saturation_gate":        "wait-on-refuse",
+				"saturation_gate_params": `{"gate":"{\"gate_type\":\"response-feedback\"}"}`,
+			},
+		},
+	} {
+		t.Run("tier_priority_admission_rejects_response_feedback_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := factory.CreateGate(pipeline.GateConfig{
 				GateType:    "tier-priority-admission",
 				PoolWorkers: 18,
 				Owner:       pipeline.GateOwner{WorkerPoolID: t.Name()},
-				GateParams: map[string]any{
-					"saturation_gate": "response-feedback",
-				},
+				GateParams:  tc.params,
 			})
-			require.NoError(t, err)
-			t.Cleanup(func() { metrics.RetireGateMetrics(gate) })
-
-			obs, ok := gate.(pipeline.FeedbackObserver)
-			require.True(t, ok, "TierPriorityAdmissionGate must implement FeedbackObserver")
-
-			msg := makeBandMsg(api.ClassificationOverflow, "batch")
-			w := runPoolFlights(t, gate, obs, msg, 10, 40, time.Second)
-			assert.Equal(t, 18, w, "tier-priority-admission must forward outcomes so inner window adapts")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "response-feedback")
 		})
-	})
+	}
 
 	t.Run("rejects_queue_scoped_owner", func(t *testing.T) {
 		t.Parallel()

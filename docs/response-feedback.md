@@ -103,8 +103,14 @@ replica:
 - **Pre-claim `rate-limit` quota interaction:** On `redis-sortedset`, a direct
   `response-feedback` pool gate evaluates inside `ApplyChain` after the queue
   gate before claiming from Redis, avoiding claim-and-requeue churn and waking
-  the queue loop on completion or retry. A `concurrency`-mode `redis-quota`
-  queue gate rolls back on refusal; a `rate-limit`-mode queue gate does not
-  undo its window charge on refusal. Transports without pre-claim support
-  (`sql`, `gcp-pubsub`) and combinators (`composite`, `wait-on-refuse`,
-  `tier-priority-admission`) run on workers and forward response feedback.
+  the queue loop on completion or retry; workers also refuse already-buffered
+  messages back to Redis while their band is actively paused. A
+  `concurrency`-mode `redis-quota` queue gate rolls back on refusal; a
+  `rate-limit`-mode queue gate does not undo its window charge on refusal.
+  Transports without pre-claim support (`sql`, `gcp-pubsub`) and supported
+  combinators (`composite`, `wait-on-refuse`) run on workers and forward
+  response feedback. `tier-priority-admission` rejects `response-feedback`
+  (direct or nested) as `saturation_gate` because it drops `overflow`
+  `interactive` requests with HTTP 429 on any refusal. Inside `composite`,
+  place `response-feedback` after any classifying quota gate so admission and
+  outcome observation share the same `(classification, tier)` band key.

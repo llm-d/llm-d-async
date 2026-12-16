@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/llm-d/llm-d-async/api"
+	"github.com/llm-d/llm-d-async/internal/feedback"
 	"github.com/llm-d/llm-d-async/internal/health"
 	"github.com/llm-d/llm-d-async/internal/logging"
 	uotel "github.com/llm-d/llm-d-async/internal/otel"
@@ -174,7 +175,7 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 	preClaimConsumer, _ := flow.(preClaimPoolGateConsumer)
 	for poolID, gate := range poolGates {
 		if rf, ok := gate.(*flowcontrol.ResponseFeedbackGate); ok && preClaimConsumer != nil && preClaimConsumer.RegisterPreClaimPoolGate(poolID, rf) {
-			workerPoolGates[poolID] = observeOnlyGate{obs: rf}
+			workerPoolGates[poolID] = observeOnlyGate{obs: rf, isPaused: rf.IsPaused}
 			setupLog.Info("Registered pre-claim pool gate with transport", "poolID", poolID)
 		} else {
 			workerPoolGates[poolID] = gate
@@ -514,24 +515,29 @@ type preClaimPoolGateConsumer interface {
 
 var _ preClaimPoolGateConsumer = (*redis.RedisSortedSetFlow)(nil)
 
-// observeOnlyGate passes worker-side Apply calls through while still reporting
-// dispatch outcomes to a pool gate whose admission runs pre-claim in the transport.
+// observeOnlyGate forwards worker-side dispatch outcomes to a pool gate whose
+// admission runs pre-claim in the transport, and refuses already-buffered
+// messages while their band is actively paused.
 type observeOnlyGate struct {
-	obs pipeline.FeedbackObserver
+	obs      feedback.Observer
+	isPaused func(*api.InternalRequest) bool
 }
 
 var (
-	_ pipeline.Gate             = observeOnlyGate{}
-	_ pipeline.FeedbackObserver = observeOnlyGate{}
+	_ pipeline.Gate     = observeOnlyGate{}
+	_ feedback.Observer = observeOnlyGate{}
 )
 
 func (observeOnlyGate) Budget(context.Context) float64 { return 1.0 }
 
-func (observeOnlyGate) Apply(context.Context, *api.InternalRequest, *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+func (g observeOnlyGate) Apply(_ context.Context, msg *api.InternalRequest, _ *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	if g.isPaused != nil && g.isPaused(msg) {
+		return pipeline.Refuse().WithReason(metrics.ReasonGateClosed), nil
+	}
 	return pipeline.Continue(), nil
 }
 
-func (g observeOnlyGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, out pipeline.DispatchOutcome) {
+func (g observeOnlyGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, out feedback.DispatchOutcome) {
 	g.obs.ObserveOutcome(msg, sentAt, out)
 }
 
