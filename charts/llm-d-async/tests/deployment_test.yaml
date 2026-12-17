@@ -186,6 +186,20 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --max-response-bytes=26214400
 
+  - it: should default the TLS minimum version to 1.3
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=1.3
+
+  - it: should allow TLS 1.2 as an explicit override
+    set:
+      ap.tls.minVersion: "1.2"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=1.2
+
   # --- Transport surface (ap.transport + ap.transportConfig) ---------------
   - it: should select the configured transport
     asserts:

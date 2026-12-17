@@ -93,13 +93,23 @@ func generateTestCert(t *testing.T, dir string) (caPath, certPath, keyPath strin
 	return caPath, certPath, keyPath
 }
 
-func TestBuildTLSConfig_noFlags(t *testing.T) {
+func TestBuildTLSConfig_defaultsToTLS13(t *testing.T) {
 	cfg, err := buildTLSConfig(TLSConfig{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	if cfg == nil || cfg.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("unexpected TLS config: %+v", cfg)
+	}
+}
+
+func TestBuildTLSConfig_TLS12Override(t *testing.T) {
+	cfg, err := buildTLSConfig(TLSConfig{MinVersion: "1.2"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if cfg != nil {
-		t.Error("expected nil config when no TLS flags are set")
+		t.Errorf("expected default transport TLS settings for explicit TLS 1.2, got %+v", cfg)
 	}
 }
 
@@ -136,8 +146,8 @@ func TestBuildTLSConfig_caCertOnly(t *testing.T) {
 	if cfg.RootCAs == nil {
 		t.Error("expected RootCAs to be populated")
 	}
-	if cfg.MinVersion != tls.VersionTLS12 {
-		t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tls.VersionTLS12)
+	if cfg.MinVersion != tls.VersionTLS13 {
+		t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tls.VersionTLS13)
 	}
 	if len(cfg.Certificates) != 0 {
 		t.Errorf("expected no client certificates, got %d", len(cfg.Certificates))
@@ -190,8 +200,8 @@ func TestBuildTLSConfig_insecureSkipVerify(t *testing.T) {
 	if !cfg.InsecureSkipVerify {
 		t.Error("expected InsecureSkipVerify to be true")
 	}
-	if cfg.MinVersion != tls.VersionTLS12 {
-		t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tls.VersionTLS12)
+	if cfg.MinVersion != tls.VersionTLS13 {
+		t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tls.VersionTLS13)
 	}
 }
 
@@ -388,5 +398,17 @@ func TestGateWaitTimeoutOption(t *testing.T) {
 	opts.Worker.GateWaitTimeout = -time.Second
 	if err := opts.Validate(); err == nil || !strings.Contains(err.Error(), "--gate-wait-timeout must be non-negative") {
 		t.Fatalf("Validate() error = %v, want negative gate-wait-timeout error", err)
+	}
+}
+
+func TestTLSMinVersionOption(t *testing.T) {
+	opts := NewOptions()
+	if opts.TLS.MinVersion != "1.3" {
+		t.Fatalf("default TLS minimum version = %q, want %q", opts.TLS.MinVersion, "1.3")
+	}
+	opts.RedisConnection.URL = "redis://localhost:6379"
+	opts.TLS.MinVersion = "1.1"
+	if err := opts.Validate(); err == nil || !strings.Contains(err.Error(), "--tls-min-version") {
+		t.Fatalf("Validate() error = %v, want tls-min-version error", err)
 	}
 }
