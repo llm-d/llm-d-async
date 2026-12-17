@@ -173,7 +173,7 @@ func (g *ResponseFeedbackGate) Budget(_ context.Context) float64 {
 
 // Apply admits a request if its band is unpaused and below its current window.
 func (g *ResponseFeedbackGate) Apply(_ context.Context, msg *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
-	key := g.bandKey(msg)
+	key := g.BandKey(msg)
 	now := time.Now()
 
 	g.mu.Lock()
@@ -210,7 +210,7 @@ func (g *ResponseFeedbackGate) Apply(_ context.Context, msg *api.InternalRequest
 // IsPaused reports whether msg's band is currently inside a backoff pause. It
 // does not allocate band state or emit metrics for an unseen band.
 func (g *ResponseFeedbackGate) IsPaused(msg *api.InternalRequest) bool {
-	key := g.bandKey(msg)
+	key := g.BandKey(msg)
 	now := time.Now()
 	g.mu.Lock()
 	b, ok := g.bands[key]
@@ -223,7 +223,7 @@ func (g *ResponseFeedbackGate) IsPaused(msg *api.InternalRequest) bool {
 // feedback. Callers invoke it before running the request's release functions so
 // inFlight still includes the completing request.
 func (g *ResponseFeedbackGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, out feedback.DispatchOutcome) {
-	key := g.bandKey(msg)
+	key := g.BandKey(msg)
 	now := time.Now()
 
 	g.mu.Lock()
@@ -250,16 +250,6 @@ func (g *ResponseFeedbackGate) ObserveOutcome(msg *api.InternalRequest, sentAt t
 		b.lastCutAt = now
 		return
 
-	case reason == reasonRejectedSaturated || (out.StatusCode == 429 && reason == ""):
-		if b.staleAfterRecovery(afterCut, now) {
-			return
-		}
-		extendPause(b, now, jitterPause(g.pauseDuration(out.RetryAfter, time.Second)))
-		if afterCut {
-			g.halveBandLocked(b, now)
-		}
-		return
-
 	case reason == reasonRejectedTTLExpired:
 		if afterCut {
 			g.halveBandLocked(b, now)
@@ -276,6 +266,16 @@ func (g *ResponseFeedbackGate) ObserveOutcome(msg *api.InternalRequest, sentAt t
 		reason == reasonRejectedOverQuota,
 		reason == reasonRejectedSizeLimit,
 		reason == reasonRejectedContextCancelled:
+		return
+
+	case reason == reasonRejectedSaturated || out.StatusCode == 429:
+		if b.staleAfterRecovery(afterCut, now) {
+			return
+		}
+		extendPause(b, now, jitterPause(g.pauseDuration(out.RetryAfter, time.Second)))
+		if afterCut {
+			g.halveBandLocked(b, now)
+		}
 		return
 
 	case out.StatusCode == 502 || out.StatusCode == 503 || out.StatusCode == 504 ||
@@ -382,7 +382,8 @@ func (g *ResponseFeedbackGate) bandLocked(key string) *feedbackBand {
 	return b
 }
 
-func (g *ResponseFeedbackGate) bandKey(msg *api.InternalRequest) string {
+// BandKey returns the "classification:tier" key used to isolate msg's window.
+func (g *ResponseFeedbackGate) BandKey(msg *api.InternalRequest) string {
 	if msg == nil {
 		return "default:default"
 	}

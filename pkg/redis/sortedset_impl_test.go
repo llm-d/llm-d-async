@@ -2569,3 +2569,170 @@ func TestSortedSetFlow_PreClaimPoolGateRollsBackQueueGateAndWakes(t *testing.T) 
 		t.Fatal("timeout waiting for wake-on-retry dispatch of third message")
 	}
 }
+
+type stubScopedClassifyingGate struct {
+	limit   int
+	used    map[string]int
+	applied int
+}
+
+var (
+	_ pipeline.Gate            = (*stubScopedClassifyingGate)(nil)
+	_ classificationScopedGate = (*stubScopedClassifyingGate)(nil)
+)
+
+func (*stubScopedClassifyingGate) Budget(context.Context) float64 { return 1.0 }
+func (*stubScopedClassifyingGate) ClassificationScope(msg *api.InternalRequest) string {
+	val, ok := msg.PublicRequest.ReqMetadata()["team"]
+	if !ok {
+		return "0"
+	}
+	return "1:" + val
+}
+func (g *stubScopedClassifyingGate) Apply(_ context.Context, msg *api.InternalRequest, _ *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	g.applied++
+	team := msg.PublicRequest.ReqMetadata()["team"]
+	if g.used == nil {
+		g.used = make(map[string]int)
+	}
+	if g.used[team] >= g.limit {
+		msg.SetClassification(api.ClassificationOverflow)
+	} else {
+		g.used[team]++
+		msg.SetClassification(api.ClassificationReserved)
+	}
+	return pipeline.Continue(), nil
+}
+
+type stubBandPoolGate struct {
+	allow func(band string) bool
+}
+
+var (
+	_ pipeline.Gate = (*stubBandPoolGate)(nil)
+	_ bandKeyedGate = (*stubBandPoolGate)(nil)
+)
+
+func (*stubBandPoolGate) Budget(context.Context) float64 { return 1.0 }
+func (*stubBandPoolGate) BandKey(msg *api.InternalRequest) string {
+	cls := string(msg.GetClassification())
+	if cls == "" {
+		cls = "default"
+	}
+	tier := msg.Labels["tier"]
+	if tier == "" {
+		tier = "default"
+	}
+	return cls + ":" + tier
+}
+func (g *stubBandPoolGate) Apply(_ context.Context, msg *api.InternalRequest, _ *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	if !g.allow(g.BandKey(msg)) {
+		return pipeline.Refuse().WithReason(metrics.ReasonGateClosed), nil
+	}
+	return pipeline.Continue(), nil
+}
+
+type countingCancellationChecker struct {
+	calls int
+}
+
+var _ api.CancellationChecker = (*countingCancellationChecker)(nil)
+
+func (c *countingCancellationChecker) IsCancelled(context.Context, string, string) (bool, error) {
+	c.calls++
+	return false, nil
+}
+
+func TestSortedSetFlow_PreClaimPoolGateSkipsRefusedScopeInPass(t *testing.T) {
+	server, rdb, ctx, cancel := setupTest(t)
+	defer server.Close()
+	defer rdb.Close() // nolint:errcheck
+	defer cancel()
+
+	checker := &countingCancellationChecker{}
+	qCfg := SortedSetQueueConfig{
+		ID:           "q-dedup",
+		QueueName:    "dedup-req",
+		WorkerPoolID: "pool-dedup",
+		IGWBaseURL:   "http://gateway",
+		Labels:       map[string]string{"tier": "batch"},
+	}
+	cfg := SortedSetConfig{
+		URL:       "redis://" + server.Addr(),
+		BatchSize: 10,
+		Queues:    []SortedSetQueueConfig{qCfg},
+	}
+	cfg.ApplyDefaults()
+	flow, err := NewRedisSortedSetFlow(cfg, []pipeline.WorkerPoolConfig{{ID: "pool-dedup", Workers: 4}}, nil)
+	if err != nil {
+		t.Fatalf("create flow: %v", err)
+	}
+	t.Cleanup(func() { _ = flow.rdb.Close() })
+	flow.cancellationChecker = checker
+	flow.RegisterPreClaimPoolGate("pool-dedup", &stubBandPoolGate{
+		allow: func(band string) bool { return band == "reserved:batch" },
+	})
+
+	baseDeadline := time.Now().Add(time.Minute).Unix()
+	for i, item := range []struct{ id, team string }{
+		{"a1", "a"}, {"a2", "a"}, {"a3", "a"}, {"b1", "b"},
+	} {
+		msg := api.RequestMessage{
+			ID:       item.id,
+			Created:  time.Now().Unix(),
+			Deadline: baseDeadline + int64(i),
+			Metadata: map[string]string{"team": item.team},
+			Payload:  testPayload(map[string]any{"model": "test"}),
+		}
+		if err := rdb.ZAdd(ctx, "dedup-req", redis.Z{Score: float64(msg.Deadline), Member: envelopeJSON(msg)}).Err(); err != nil {
+			t.Fatalf("zadd %s: %v", item.id, err)
+		}
+	}
+
+	qGate := &stubScopedClassifyingGate{limit: 1}
+	msgCh := make(chan *api.InternalRequest, 4)
+	beforeClosed := testutil.ToFloat64(metrics.GateDecisions.WithLabelValues("q-dedup", "dedup-req", "pool-dedup", metrics.ReasonGateClosed))
+	flow.processMessagesWithConfig(ctx, msgCh, "dedup-req", "q-dedup", qGate, logr.Discard(), qCfg)
+
+	if len(msgCh) != 2 {
+		t.Fatalf("dispatched = %d, want 2 (a1, b1)", len(msgCh))
+	}
+	if checker.calls != 3 || qGate.applied != 3 {
+		t.Fatalf("cancelChecks=%d qGate.applied=%d, want 3/3 (a3 skipped)", checker.calls, qGate.applied)
+	}
+	afterClosed := testutil.ToFloat64(metrics.GateDecisions.WithLabelValues("q-dedup", "dedup-req", "pool-dedup", metrics.ReasonGateClosed))
+	if afterClosed-beforeClosed != 1 {
+		t.Fatalf("gate_closed delta = %v, want 1", afterClosed-beforeClosed)
+	}
+
+	// Non-classifying DispatchGateFunc (ConstOpenGate) also skips subsequent entries of a refused band.
+	checker.calls = 0
+	admitted := 0
+	flow.RegisterPreClaimPoolGate("pool-dedup", &stubBandPoolGate{
+		allow: func(string) bool {
+			admitted++
+			return admitted == 1
+		},
+	})
+	for i, id := range []string{"u1", "u2", "u3"} {
+		msg := api.RequestMessage{
+			ID:       id,
+			Created:  time.Now().Unix(),
+			Deadline: baseDeadline + 10 + int64(i),
+			Payload:  testPayload(map[string]any{"model": "test"}),
+		}
+		if err := rdb.ZAdd(ctx, "dedup-open", redis.Z{Score: float64(msg.Deadline), Member: envelopeJSON(msg)}).Err(); err != nil {
+			t.Fatalf("zadd %s: %v", id, err)
+		}
+	}
+	openCh := make(chan *api.InternalRequest, 4)
+	beforeOpen := testutil.ToFloat64(metrics.GateDecisions.WithLabelValues("q-dedup-open", "dedup-open", "pool-dedup", metrics.ReasonGateClosed))
+	flow.processMessagesWithConfig(ctx, openCh, "dedup-open", "q-dedup-open", pipeline.ConstOpenGate(), logr.Discard(), qCfg)
+	if len(openCh) != 1 || checker.calls != 2 {
+		t.Fatalf("open queue: dispatched=%d cancelChecks=%d, want 1/2 (u3 skipped)", len(openCh), checker.calls)
+	}
+	afterOpen := testutil.ToFloat64(metrics.GateDecisions.WithLabelValues("q-dedup-open", "dedup-open", "pool-dedup", metrics.ReasonGateClosed))
+	if afterOpen-beforeOpen != 1 {
+		t.Fatalf("open queue gate_closed delta = %v, want 1", afterOpen-beforeOpen)
+	}
+}

@@ -858,6 +858,9 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 	handled := 0
 	defer func() { r.releaseClaimed(queueName, ready[handled:], logger) }()
 
+	pg := r.preClaimPoolGate(poolName)
+	var refusedPoolKeys map[string]struct{}
+
 	for _, z := range zs {
 		member, _ := z.Member.(string)
 		ir, deadline, ok := r.parseMessage(member, logger)
@@ -934,6 +937,17 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			continue
 		}
 
+		var skipKey string
+		var canSkip bool
+		if pg != nil {
+			skipKey, canSkip = poolRefusalSkipKey(pg, gate, ir)
+			if canSkip {
+				if _, refused := refusedPoolKeys[skipKey]; refused {
+					continue
+				}
+			}
+		}
+
 		cancelled, err := r.CancellationChecker().IsCancelled(ctx, reqID, ir.RequestToken)
 		if err != nil {
 			// Best-effort at dequeue time only. The worker path performs the
@@ -960,10 +974,15 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 		// Apply queue gate plus any opt-in pre-claim pool gate before claiming.
 		var releases []pipeline.GateReleaseFunc
 		var verdict pipeline.Verdict
-		if pg := r.preClaimPoolGate(poolName); pg != nil {
-			verdict, err = pipeline.ApplyChain(ctx, ir, []pipeline.Gate{gate, pg}, &releases)
-		} else {
-			verdict, err = gate.Apply(ctx, ir, &releases)
+		var poolRefused bool
+		verdict, err = gate.Apply(ctx, ir, &releases)
+		if err == nil && verdict.Action == pipeline.ActionContinue && pg != nil {
+			verdict, err = pg.Apply(ctx, ir, &releases)
+			if err != nil || verdict.Action != pipeline.ActionContinue {
+				pipeline.ReleaseGateReleases(releases)
+				releases = nil
+				poolRefused = err == nil && (verdict.Action == pipeline.ActionRefuse || verdict.Action == pipeline.ActionWait)
+			}
 		}
 		if err != nil {
 			logger.V(logutil.DEFAULT).Error(err, "Gating failed")
@@ -982,6 +1001,12 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			metrics.RecordGateDecision(reason, queueID, queueName, poolName)
 			// Entry remains pending (peek, not pop): no re-enqueue churn.
 			pipeline.ReleaseGateReleases(releases)
+			if poolRefused && canSkip {
+				if refusedPoolKeys == nil {
+					refusedPoolKeys = make(map[string]struct{})
+				}
+				refusedPoolKeys[skipKey] = struct{}{}
+			}
 			continue
 		}
 
@@ -1110,6 +1135,29 @@ func (r *RedisSortedSetFlow) preClaimPoolGate(poolName string) pipeline.Gate {
 	pg := r.poolGates[poolName]
 	r.queueMu.RUnlock()
 	return pg
+}
+
+type bandKeyedGate interface {
+	BandKey(msg *api.InternalRequest) string
+}
+
+type classificationScopedGate interface {
+	ClassificationScope(msg *api.InternalRequest) string
+}
+
+func poolRefusalSkipKey(pg, gate pipeline.Gate, ir *api.InternalRequest) (string, bool) {
+	bkg, ok := pg.(bandKeyedGate)
+	if !ok {
+		return "", false
+	}
+	switch g := gate.(type) {
+	case pipeline.DispatchGateFunc:
+		return bkg.BandKey(ir), true
+	case classificationScopedGate:
+		return bkg.BandKey(ir) + "\x00" + g.ClassificationScope(ir), true
+	default:
+		return "", false
+	}
 }
 
 // dispatch hands a claimed request downstream, reporting false when ctx ends
@@ -1397,10 +1445,10 @@ func (r *RedisSortedSetFlow) resultWorker(ctx context.Context) {
 				}
 			}
 		}
-		r.flushResultBatch(flushCtx, batch)
 		for qid := range wokeQueues {
 			r.wakePoolByQueueID(qid)
 		}
+		r.flushResultBatch(flushCtx, batch)
 	}
 
 	for {

@@ -50,7 +50,7 @@ Each band tracks six fields: concurrency window `W` (initialized to
    (`sentAt > lastCutAt`); same-wave responses arriving while a pause is active
    still extend `pausedUntil`, while stale responses arriving after recovery are
    ignored:
-   - `429 rejected-saturated`, bare `429`, `502`/`503`/`504`,
+   - `429 rejected-saturated`, any other unrecognized `429`, `502`/`503`/`504`,
      `rejected-shutting-down`, transport errors (`StatusCode == 0`), `2xx`
      mid-body resets, or per-attempt timeouts: halve `W` (`probing = false`)
      and pause for `min(Retry-After, max_retry_after)` plus 0-25% jitter

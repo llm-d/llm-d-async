@@ -715,6 +715,12 @@ func TestResponseFeedbackGate_ServerErrorBackoff(t *testing.T) {
 			outcome:       feedback.DispatchOutcome{StatusCode: 200, ServerError: true, Duration: time.Second},
 			waitToReopen:  700 * time.Millisecond,
 		},
+		{
+			name:          "unknown_429_reason_fails_safe_into_backoff",
+			maxRetryAfter: 2 * time.Second,
+			outcome:       feedback.DispatchOutcome{StatusCode: 429, DroppedReason: "rejected-unknown-future"},
+			waitToReopen:  1300 * time.Millisecond,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1017,4 +1023,32 @@ func TestGateFactory_ResponseFeedback(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestQuotaGate_ClassificationScopeAndBandKey(t *testing.T) {
+	t.Parallel()
+	rf := flowcontrol.NewResponseFeedbackGate(flowcontrol.ResponseFeedbackConfig{})
+	reqWithTeam := func(team string, set bool) *api.InternalRequest {
+		var md map[string]string
+		if set {
+			md = map[string]string{"team": team}
+		}
+		return api.NewInternalRequest(api.InternalRouting{Labels: map[string]string{"tier": "batch"}}, &api.RequestMessage{ID: "r", Metadata: md})
+	}
+	a := reqWithTeam("a", true)
+	b := reqWithTeam("b", true)
+	empty := reqWithTeam("", true)
+	absent := reqWithTeam("", false)
+	assert.Equal(t, "default:batch", rf.BandKey(a))
+	a.SetClassification(api.ClassificationReserved)
+	assert.Equal(t, "reserved:batch", rf.BandKey(a))
+
+	classifying := flowcontrol.NewQuotaGate(nil, "team", flowcontrol.QuotaModeConcurrency, 1, time.Minute, "").WithGatingMode(flowcontrol.GatingModeClassifying)
+	assert.NotEqual(t, classifying.ClassificationScope(a), classifying.ClassificationScope(b))
+	assert.NotEqual(t, classifying.ClassificationScope(empty), classifying.ClassificationScope(absent))
+	assert.Equal(t, classifying.ClassificationScope(reqWithTeam("a", true)), classifying.ClassificationScope(a))
+
+	blocking := flowcontrol.NewQuotaGate(nil, "team", flowcontrol.QuotaModeConcurrency, 1, time.Minute, "").WithGatingMode(flowcontrol.GatingModeBlocking)
+	assert.Equal(t, blocking.ClassificationScope(a), blocking.ClassificationScope(b))
+	assert.NotEqual(t, blocking.ClassificationScope(a), blocking.ClassificationScope(absent))
 }
