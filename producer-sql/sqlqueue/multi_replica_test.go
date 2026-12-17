@@ -22,7 +22,7 @@ func TestMultiReplicaLifecycle(t *testing.T) {
 
 	const (
 		replicas       = 3
-		handoffTimeout = 30 * time.Second
+		handoffTimeout = 2 * leaseTTL
 	)
 	stores := make([]*Store, replicas)
 	errs := make([]error, replicas)
@@ -35,9 +35,6 @@ func TestMultiReplicaLifecycle(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	for i, err := range errs {
-		require.NoError(t, err, "replica %d must survive concurrent schema startup", i)
-	}
 	t.Cleanup(func() {
 		for _, store := range stores {
 			if store != nil {
@@ -45,14 +42,23 @@ func TestMultiReplicaLifecycle(t *testing.T) {
 			}
 		}
 	})
+	for i, err := range errs {
+		require.NoError(t, err, "replica %d must survive concurrent schema startup", i)
+	}
 
 	now := time.Now().Truncate(time.Millisecond)
-	consumers := make([]*Consumer, replicas)
-	for i := range replicas {
-		consumers[i] = NewConsumer(stores[i], "q", fmt.Sprintf("replica-%d", i), leaseTTL, handoffTimeout)
+	consumers := []*Consumer{NewConsumer(stores[0], "q", "replica-0", leaseTTL, handoffTimeout)}
+	rebalance(t, consumers[0], now)
+	active, draining := owned(consumers[0])
+	require.Len(t, active, Partitions, "the initial replica must own the complete queue")
+	require.Empty(t, draining)
+	for i := 1; i < replicas; i++ {
+		consumers = append(consumers, NewConsumer(
+			stores[i], "q", fmt.Sprintf("replica-%d", i), leaseTTL, handoffTimeout,
+		))
 	}
-	rebalanceGroup(t, consumers, now, 5)
-	assertEvenExclusiveOwnership(t, consumers)
+	rebalanceGroup(t, consumers, now.Add(time.Second), 5)
+	assertExclusiveApproximatelyEvenOwnership(t, consumers)
 
 	// One request per partition proves the three independent replicas cover the
 	// complete queue without overlapping delivery.
@@ -82,7 +88,7 @@ func TestMultiReplicaLifecycle(t *testing.T) {
 	consumers[2].Stop()
 	rebalance(t, consumers[2], stopAt)
 	rebalanceGroup(t, consumers[:2], stopAt, 3)
-	active, draining := owned(consumers[2])
+	active, draining = owned(consumers[2])
 	assert.Empty(t, active)
 	require.Equal(t, departingPartitions, draining)
 	assert.Empty(t, poll(t, consumers[0], stopAt.Add(2*time.Second)))
@@ -119,7 +125,7 @@ func TestMultiReplicaLifecycle(t *testing.T) {
 	rebalanceGroup(t, consumers[:2], afterHandoff, 3)
 	_, draining = owned(consumers[2])
 	assert.Empty(t, draining)
-	assertEvenExclusiveOwnership(t, consumers[:2])
+	assertExclusiveApproximatelyEvenOwnership(t, consumers[:2])
 	var redelivered []string
 	for _, consumer := range consumers[:2] {
 		redelivered = append(redelivered, poll(t, consumer, afterHandoff.Add(2*time.Second))...)
@@ -133,6 +139,9 @@ func TestMultiReplicaLifecycle(t *testing.T) {
 			assert.True(t, ack(t, consumer, id))
 		}
 	}
+	depth, err := stores[0].ResultDepth(ctx, "route")
+	require.NoError(t, err)
+	require.EqualValues(t, Partitions, depth, "fenced handoff completions must not create duplicate results")
 
 	// Stop heartbeating replica 0 after it has dispatched a request. Replica 1
 	// cannot touch that work before the lease TTL, then takes it over, while the
@@ -141,12 +150,16 @@ func TestMultiReplicaLifecycle(t *testing.T) {
 	require.NotEmpty(t, ownedByZero)
 	crashAt := afterHandoff.Add(5 * time.Second)
 	rebalance(t, consumers[0], crashAt)
+	rebalance(t, consumers[1], crashAt)
 	orphan := idInPartition(t, "crash-takeover", ownedByZero[0])
 	require.NoError(t, stores[0].Enqueue(ctx, req(orphan, now.Unix()+3600)))
 	require.Equal(t, []string{orphan}, poll(t, consumers[0], crashAt))
 
 	beforeTTL := crashAt.Add(leaseTTL - time.Second)
 	rebalance(t, consumers[1], beforeTTL)
+	active, draining = owned(consumers[1])
+	require.Len(t, active, Partitions/2, "the healthy survivor must retain its own live partitions")
+	require.Empty(t, draining)
 	assert.Empty(t, poll(t, consumers[1], beforeTTL), "a live lease prevents early takeover")
 
 	afterTTL := crashAt.Add(leaseTTL + time.Second)
@@ -156,6 +169,9 @@ func TestMultiReplicaLifecycle(t *testing.T) {
 	assert.Equal(t, []string{orphan}, poll(t, consumers[1], afterTTL))
 	assert.False(t, ack(t, consumers[0], orphan), "the crashed replica's late result is fenced")
 	assert.True(t, ack(t, consumers[1], orphan))
+	depth, err = stores[0].ResultDepth(ctx, "route")
+	require.NoError(t, err)
+	require.EqualValues(t, Partitions+1, depth, "fenced crash completion must not create a duplicate result")
 }
 
 func rebalanceGroup(t *testing.T, consumers []*Consumer, now time.Time, rounds int) {
@@ -167,14 +183,14 @@ func rebalanceGroup(t *testing.T, consumers []*Consumer, now time.Time, rounds i
 	}
 }
 
-func assertEvenExclusiveOwnership(t *testing.T, consumers []*Consumer) {
+func assertExclusiveApproximatelyEvenOwnership(t *testing.T, consumers []*Consumer) {
 	t.Helper()
 	seen := make(map[int]string, Partitions)
 	for _, consumer := range consumers {
 		active, draining := owned(consumer)
 		assert.Empty(t, draining)
-		// Rebalances are decentralized; during convergence one replica may sit
-		// one partition below floor while peers hold the two remainders.
+		// Rebalancing uses a ceiling target. With 64 partitions and three
+		// consumers, 22/22/20 is a valid steady-state allocation.
 		assert.GreaterOrEqual(t, len(active), Partitions/len(consumers)-1)
 		assert.LessOrEqual(t, len(active), (Partitions+len(consumers)-1)/len(consumers))
 		for _, partition := range active {
