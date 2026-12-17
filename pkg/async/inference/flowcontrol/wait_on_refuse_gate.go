@@ -35,7 +35,12 @@ func (w *WaitOnRefuseGate) Budget(ctx context.Context) float64 {
 // Apply implements pipeline.Gate.
 // Calls Apply on the inner gate and overrides ActionRefuse to ActionWait.
 func (w *WaitOnRefuseGate) Apply(ctx context.Context, msg *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
-	verdict, err := w.inner.Apply(ctx, msg, releases)
+	return w.ApplyWithRollback(ctx, msg, releases, nil)
+}
+
+// ApplyWithRollback implements pipeline.RollbackGate with the rollbacks of the inner gate.
+func (w *WaitOnRefuseGate) ApplyWithRollback(ctx context.Context, msg *api.InternalRequest, releases, rollbacks *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	verdict, err := pipeline.ApplyWithRollback(ctx, msg, w.inner, releases, rollbacks)
 	if err != nil {
 		return verdict, fmt.Errorf("inner gate apply failed: %w", err)
 	}

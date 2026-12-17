@@ -24,7 +24,7 @@ import (
 	"github.com/llm-d/llm-d-async/pkg/metrics"
 )
 
-var _ pipeline.Gate = (*CompositeGate)(nil)
+var _ pipeline.RollbackGate = (*CompositeGate)(nil)
 
 // CompositeGate combines multiple pipeline.Gates.
 // It returns the minimum budget across all inner Gates.
@@ -64,4 +64,9 @@ func (c *CompositeGate) Budget(ctx context.Context) float64 {
 
 func (c *CompositeGate) Apply(ctx context.Context, msg *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
 	return pipeline.ApplyChain(ctx, msg, c.gates, releases)
+}
+
+// ApplyWithRollback implements pipeline.RollbackGate.
+func (c *CompositeGate) ApplyWithRollback(ctx context.Context, msg *api.InternalRequest, releases, rollbacks *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	return pipeline.ApplyChainWithRollback(ctx, msg, c.gates, releases, rollbacks)
 }

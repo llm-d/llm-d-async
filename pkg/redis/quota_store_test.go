@@ -88,16 +88,16 @@ func TestQuotaStoreAdmit(t *testing.T) {
 	ctx := context.Background()
 
 	for i := range 2 {
-		ok, err := store.Admit(ctx, "quota:userid:user1", 2, time.Second)
+		_, ok, err := store.Admit(ctx, "quota:userid:user1", 2, time.Second)
 		require.NoError(t, err)
 		require.True(t, ok, "admit %d", i)
 	}
-	ok, err := store.Admit(ctx, "quota:userid:user1", 2, time.Second)
+	_, ok, err := store.Admit(ctx, "quota:userid:user1", 2, time.Second)
 	require.NoError(t, err)
 	require.False(t, ok, "a third request in the window exceeds the limit")
 
 	time.Sleep(1100 * time.Millisecond)
-	ok, err = store.Admit(ctx, "quota:userid:user1", 2, time.Second)
+	_, ok, err = store.Admit(ctx, "quota:userid:user1", 2, time.Second)
 	require.NoError(t, err)
 	require.True(t, ok, "the window has passed")
 }
@@ -241,7 +241,7 @@ func TestQuotaStoreAdmitRetryAfterLostReplyAtTheLastTokenIsAdmitted(t *testing.T
 	forEachClientLosingAReply(t, func(t *testing.T, store *QuotaStore, mr *miniredis.Miniredis, armed *atomic.Bool) {
 		ctx := context.Background()
 		armed.Store(true)
-		ok, err := store.Admit(ctx, "rate:k", 1, time.Minute)
+		_, ok, err := store.Admit(ctx, "rate:k", 1, time.Minute)
 		require.NoError(t, err)
 		require.False(t, armed.Load(), "the admit reply was dropped")
 		require.True(t, ok, "the first attempt spent the token, so the retry must report it")
@@ -250,10 +250,35 @@ func TestQuotaStoreAdmitRetryAfterLostReplyAtTheLastTokenIsAdmitted(t *testing.T
 		require.NoError(t, err)
 		require.Len(t, members, 1)
 
-		ok, err = store.Admit(ctx, "rate:k", 1, time.Minute)
+		_, ok, err = store.Admit(ctx, "rate:k", 1, time.Minute)
 		require.NoError(t, err)
 		require.False(t, ok, "a later call is still limited")
 	})
+}
+
+func TestQuotaStoreAdmitUndoRemovesOnlyItsAdmission(t *testing.T) {
+	store, mr := newQuotaStore(t, time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
+	_, ok, err := store.Admit(ctx, "rate:k", 2, time.Minute)
+	require.NoError(t, err)
+	require.True(t, ok)
+	kept, err := mr.ZMembers("rate:k")
+	require.NoError(t, err)
+
+	undo, ok, err := store.Admit(ctx, "rate:k", 2, time.Minute)
+	require.NoError(t, err)
+	require.True(t, ok)
+	refusedUndo, ok, err := store.Admit(ctx, "rate:k", 2, time.Minute)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Nil(t, refusedUndo, "a refused request has nothing to undo")
+
+	cancel()
+	undo()
+	undo()
+	members, err := mr.ZMembers("rate:k")
+	require.NoError(t, err)
+	require.Equal(t, kept, members, "the other admission still counts")
 }
 
 // scriptDeadlineHook records the time left before the context deadline of
