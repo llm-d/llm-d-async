@@ -53,6 +53,13 @@ spec:
     metadata:
       labels:
         {{- include "llm-d-async.selectorLabels" . | nindent 8 }}
+      {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig }}
+      annotations:
+        {{- /* The processor reads these files only at startup, so a change to the
+               ConfigMap alone must roll the pod. The hash covers the three values
+               that make up ap-configmap.yaml's data. */}}
+        checksum/config: {{ pick .Values.ap "workerPools" "transformConfig" "requestMergePolicyConfig" | toJson | sha256sum }}
+      {{- end }}
     spec:
       securityContext:
         runAsNonRoot: true
