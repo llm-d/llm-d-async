@@ -14,6 +14,9 @@
 {{- if and .Values.ap.podDisruptionBudget.enabled (lt $replicaCount 2) }}
 {{- fail "ap.podDisruptionBudget.enabled requires ap.replicaCount of at least 2." }}
 {{- end }}
+{{- if and .Values.ap.podDisruptionBudget.enabled (lt (int .Values.ap.podDisruptionBudget.minAvailable) 1) }}
+{{- fail "ap.podDisruptionBudget.minAvailable must be at least 1 when enabled." }}
+{{- end }}
 {{- if and .Values.ap.podDisruptionBudget.enabled (ge (int .Values.ap.podDisruptionBudget.minAvailable) $replicaCount) }}
 {{- fail "ap.podDisruptionBudget.minAvailable must be less than ap.replicaCount so voluntary disruptions can proceed." }}
 {{- end }}

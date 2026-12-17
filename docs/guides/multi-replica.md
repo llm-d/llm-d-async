@@ -42,10 +42,10 @@ unschedulable on a single-node cluster. Set `ap.topologySpread.enabled=false`
 to disable that default, or use `ap.affinity` when placement must be strict.
 
 The PDB is opt-in because it can block node maintenance when replacement
-capacity is unavailable. Its `minAvailable` value must be smaller than
-`replicaCount`. The chart rejects `redis-pubsub` with more than one replica;
-that deprecated transport broadcasts each request to every subscriber instead
-of sharing work between replicas.
+capacity is unavailable. Its `minAvailable` value must be at least one and
+smaller than `replicaCount`. The chart rejects `redis-pubsub` with more than one
+replica; that deprecated transport broadcasts each request to every subscriber
+instead of sharing work between replicas.
 
 ## Concurrency and gates
 

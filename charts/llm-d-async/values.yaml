@@ -10,7 +10,7 @@ ap:
       maxUnavailable: 0
       maxSurge: 1
   # Optional protection from voluntary disruption. Enable only with two or
-  # more replicas and set minAvailable below replicaCount.
+  # more replicas and set minAvailable from 1 through replicaCount - 1.
   podDisruptionBudget:
     enabled: false
     minAvailable: 1
