@@ -23,6 +23,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -307,6 +308,10 @@ func (f *GateFactory) Close() error {
 //   - "endpoint-scrape": Scrapes a metric endpoint and interprets the normalized value as
 //     saturation (default) or a direct budget. Params: url and metric (required),
 //     value_type (saturation or budget), fallback (default 0.0)
+//   - "response-feedback": Worker-pool concurrency gate paced from live router HTTP responses
+//     (queue-duration headers, evictions, and 429/503 backoff). Pool-only.
+//     Params: min_window (default 1), max_window (default pool workers or 16),
+//     max_retry_after (default 5s), tier_label (default tier)
 //
 // For unsupported or unknown gate types, returns ConstOpenGate as a safe default.
 func (f *GateFactory) CreateGate(cfg pipeline.GateConfig) (pipeline.Gate, error) {
@@ -333,6 +338,7 @@ func (f *GateFactory) createGate(cfg pipeline.GateConfig, index string) (pipelin
 func (f *GateFactory) buildGate(cfg pipeline.GateConfig, index string) (pipeline.Gate, error) {
 	childGate := func(child pipeline.GateConfig, position int) (pipeline.Gate, error) {
 		child.Owner = cfg.Owner
+		child.PoolWorkers = cfg.PoolWorkers
 		path := strconv.Itoa(position)
 		if index != "" {
 			path = index + "." + path
@@ -392,6 +398,9 @@ func (f *GateFactory) buildGate(cfg pipeline.GateConfig, index string) (pipeline
 		}, 0)
 		if err != nil {
 			return nil, fmt.Errorf("tier-priority-admission gate failed to create saturation gate %q: %w", satGateType, err)
+		}
+		if containsResponseFeedback(satGate) {
+			return nil, fmt.Errorf("tier-priority-admission gate cannot wrap response-feedback as saturation_gate: tier-priority-admission drops overflow interactive requests with 429 on any refusal, while response-feedback starts at min_window=1 and refuses on normal pacing")
 		}
 
 		tierLabel := paramString(params, "tier_label", "tier")
@@ -733,9 +742,64 @@ func (f *GateFactory) buildGate(cfg pipeline.GateConfig, index string) (pipeline
 		}
 		return gate, nil
 
+	case "response-feedback":
+		if cfg.Owner.QueueID != "" || cfg.Owner.QueueName != "" {
+			queue := cfg.Owner.QueueName
+			if queue == "" {
+				queue = cfg.Owner.QueueID
+			}
+			return nil, fmt.Errorf("response-feedback gate is only supported as a worker pool gate (cannot attach to queue %q)", queue)
+		}
+		minW, err := paramInt(params, "min_window", defaultMinWindow)
+		if err != nil {
+			return nil, fmt.Errorf("response-feedback gate invalid 'min_window': %w", err)
+		}
+		if minW <= 0 {
+			return nil, fmt.Errorf("response-feedback gate 'min_window' must be > 0, got %d", minW)
+		}
+		defaultMaxW := defaultMaxWindow
+		if cfg.PoolWorkers > 0 {
+			defaultMaxW = cfg.PoolWorkers
+		}
+		maxW, err := paramInt(params, "max_window", max(minW, defaultMaxW))
+		if err != nil {
+			return nil, fmt.Errorf("response-feedback gate invalid 'max_window': %w", err)
+		}
+		if maxW < minW {
+			return nil, fmt.Errorf("response-feedback gate 'max_window' (%d) must be >= 'min_window' (%d)", maxW, minW)
+		}
+		maxRetry, err := paramDuration(params, "max_retry_after", defaultMaxRetryAfter)
+		if err != nil {
+			return nil, fmt.Errorf("response-feedback gate invalid 'max_retry_after': %w", err)
+		}
+		if maxRetry <= 0 {
+			return nil, fmt.Errorf("response-feedback gate 'max_retry_after' must be > 0, got %s", maxRetry)
+		}
+		return NewResponseFeedbackGate(ResponseFeedbackConfig{
+			MinWindow:     minW,
+			MaxWindow:     maxW,
+			MaxRetryAfter: maxRetry,
+			TierLabel:     paramString(params, "tier_label", defaultTierLabel),
+		}).WithOwner(cfg.Owner), nil
+
 	default:
 		// Unknown gate types default to open gate
 		return ConstOpenGate(), nil
+	}
+}
+
+func containsResponseFeedback(g pipeline.Gate) bool {
+	switch g := g.(type) {
+	case *ResponseFeedbackGate:
+		return true
+	case *CompositeGate:
+		return slices.ContainsFunc(g.gates, containsResponseFeedback)
+	case *WaitOnRefuseGate:
+		return containsResponseFeedback(g.inner)
+	case *TierPriorityAdmissionGate:
+		return containsResponseFeedback(g.saturationGate)
+	default:
+		return false
 	}
 }
 

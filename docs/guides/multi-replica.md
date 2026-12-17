@@ -18,6 +18,7 @@ participating in validation and can tolerate the limitations below.
 | `redis-leased-rate` | Validation in progress | Three replicas share one Redis token bucket; the E2E checks a deployment-wide rate, bounded burst, and an explicit deployment-wide pause. |
 | `redis-quota` | Validation in progress | Three replicas share concurrency slots and rate-window admissions for the same attribute value. Scaling replicas does not multiply either limit. |
 | `local-max-concurrency` | Validation in progress | The E2E checks the intentionally local limit at two and three replicas; deployment capacity is `replicas × limit`. |
+| `response-feedback` | Unvalidated | Unit tests (`testing/synctest`) and local Kind checks verify multi-replica window convergence; nightly multi-replica E2E coverage is not added yet. |
 | Other metric gates | Unvalidated | Do not infer an overshoot bound from the representative saturation test. |
 | Metric-gate cache behavior | Validation in progress | A deterministic 1/2/3-replica matrix at two cache TTLs closes one shared signal, holds the admission-opportunity cadence constant, and counts stale-open decisions until each cache expires. A separate endpoint-scrape test quantifies replica-multiplied source load and the cache bound. These are gate-decision measurements, not a production dispatch-rate benchmark. |
 | Cross-replica merge fairness | Validation in progress | Balanced workloads verify early progress with three independent random-robin policies and strong early reserved-tier progress with three independent tier-priority policies. Neither is a global ordering guarantee. |
@@ -38,6 +39,11 @@ That multiplication does not make every gate global:
 
 - `local-max-concurrency` is per replica, so its effective deployment limit is
   `N × max_concurrency`. Scaling a deployment changes that effective limit.
+- `response-feedback` runs per replica with no shared Redis state. Because
+  every replica observes the same router queue delay `q`, their per-band
+  windows converge independently toward equal shares totaling `C + N` (one
+  ready request queued in the router per replica; see
+  [Response Feedback Gate](../response-feedback.md)).
 - `redis-leased-rate` and `redis-quota` keep their counters in Redis. Replicas
   using the same control/state or quota keys therefore share one absolute
   rate, burst, concurrency, or rate-window limit. Scaling replicas does not

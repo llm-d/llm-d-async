@@ -57,6 +57,7 @@ The architecture adheres to the following core principles:
 - [Producer and processor compatibility](docs/compatibility.md): which producer library releases work with which processor releases, and the rules for wire-format changes
 - [SQL Transport Schema Migrations](docs/sql-migrations.md): applying and upgrading the `sql` transport's Postgres schema, writing a migration
 - [Dispatch Gate Reference](docs/dispatch-gates.md): every gate type and its parameters, the budget cascade, sizing `max_concurrency`
+- [Response Feedback Gate](docs/response-feedback.md): per-band concurrency pacing from router HTTP response headers without Prometheus
 - [Request Merge Policy Reference](docs/merge-policies.md)
 - [Request Body Transform Reference](docs/request-body-transforms.md)
 - [Observability](docs/observability.md): Prometheus metrics and OpenTelemetry tracing
@@ -84,6 +85,8 @@ A gate decides whether a message pulled from the broker may be dispatched right 
 * **Pool-level gates** run directly inside the worker loop to regulate capacity constraints shared by all queues routing to that worker pool. When a pool-level gate returns `ActionWait`, the worker parks in-memory and polls until capacity is available, avoiding broker nack/retry overhead. If the pool-level gate returns `ActionRefuse`, the request is immediately returned to the broker.
 
 Gates come in two flavors: **budget gates** report a fraction of available capacity in [0, 1] (e.g. the `prometheus-*` gates), and **admission gates** issue a per-message verdict — continue, wait, refuse, or drop (e.g. `redis-quota`, `tier-priority-admission`). Combinator gates (`composite`, `wait-on-refuse`) assemble them. → [Dispatch Gate Reference](docs/dispatch-gates.md#dispatch-gate-reference)
+
+The `response-feedback` pool gate is a pre-claim admission gate on `redis-sortedset` (and worker-side on other transports) that adapts per-band concurrency directly from `llm-d-router` HTTP response headers without Prometheus. → [Response Feedback Gate](docs/response-feedback.md)
 
 A request's path through the gates, from broker to result:
 
