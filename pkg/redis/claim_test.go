@@ -384,3 +384,112 @@ func TestClaimRequest_MultipleGenerationsSameReqID_DoNotOverwrite(t *testing.T) 
 		t.Fatal("gen2 claim still exists in claimed hash after ack")
 	}
 }
+
+// holdOneScriptHook parks the first script call issued after arm until release
+// is closed, so a test can order a renewal behind another Redis write.
+type holdOneScriptHook struct {
+	armed   chan struct{}
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *holdOneScriptHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *holdOneScriptHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *holdOneScriptHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if name := cmd.Name(); name == "evalsha" || name == "eval" {
+			select {
+			case <-h.armed:
+				close(h.entered)
+				<-h.release
+			default:
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// A renewal that reaches Redis after this instance claimed the same request
+// again is refused (-1, the owner is the new token). The heartbeat must drop
+// only the handle it renewed, not the new claim's handle, or the new claim's
+// ack goes out without a token and its result is refused.
+func TestHeartbeatClaims_KeepsHandleOfReclaimDuringRenewal(t *testing.T) {
+	_, rdb, ctx, flow := newClaimTestFlow(t)
+	flow.claimLeaseTTL = time.Hour
+
+	ir, member := claimEnvelope(t, "c1", testDeadline)
+	rdb.ZAdd(ctx, "q", redis.Z{Score: testScore, Member: member})
+	if _, ok, err := flow.claimRequest(ctx, "q", ir, member, float64(testDeadline)); !ok || err != nil {
+		t.Fatalf("first claim: ok=%v err=%v", ok, err)
+	}
+
+	hook := &holdOneScriptHook{
+		armed:   make(chan struct{}, 1),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	rdb.AddHook(hook)
+	hook.armed <- struct{}{}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		flow.heartbeatClaims(ctx)
+	}()
+	select {
+	case <-hook.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("heartbeat renewal never reached Redis")
+	}
+
+	// The retry mover put the request back in pending while it is still
+	// owned, and this instance claims it again before the renewal lands.
+	rdb.ZAdd(ctx, "q", redis.Z{Score: testScore, Member: member})
+	newToken, ok, err := flow.claimRequest(ctx, "q", ir, member, float64(testDeadline))
+	if !ok || err != nil {
+		t.Fatalf("re-claim: ok=%v err=%v", ok, err)
+	}
+	close(hook.release)
+	<-done
+
+	claimID := claimKey("c1", ir.RequestToken)
+	v, held := flow.claimTokens.Load(claimID)
+	if !held {
+		t.Fatal("heartbeat deleted the handle of the new claim")
+	}
+	if h, _ := v.(*claimHandle); h == nil || h.token != newToken {
+		t.Fatalf("held handle is not the new claim: %+v", v)
+	}
+
+	pushed, err := flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, "", `{"id":"c1"}`, 0)
+	if err != nil || !pushed {
+		t.Fatalf("ack of the new claim: pushed=%v err=%v, want true/nil", pushed, err)
+	}
+	if n, _ := rdb.LLen(ctx, "results").Result(); n != 1 {
+		t.Fatalf("result list len = %d, want 1", n)
+	}
+}
+
+// A renewal refused because the claim is gone still drops the handle.
+func TestHeartbeatClaims_DropsStaleHandle(t *testing.T) {
+	_, rdb, ctx, flow := newClaimTestFlow(t)
+
+	ir, member := claimEnvelope(t, "c1", testDeadline)
+	rdb.ZAdd(ctx, "q", redis.Z{Score: testScore, Member: member})
+	if _, ok, err := flow.claimRequest(ctx, "q", ir, member, float64(testDeadline)); !ok || err != nil {
+		t.Fatalf("claim: ok=%v err=%v", ok, err)
+	}
+	keys := newClaimKeys("q", false)
+	rdb.HDel(ctx, keys.owners, "c1")
+	rdb.HDel(ctx, keys.claimed, "c1")
+	rdb.ZRem(ctx, keys.idx, "c1")
+
+	flow.heartbeatClaims(ctx)
+	if _, held := flow.claimTokens.Load(claimKey("c1", ir.RequestToken)); held {
+		t.Fatal("heartbeat kept the handle of a missing claim")
+	}
+}
