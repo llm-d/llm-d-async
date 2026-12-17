@@ -302,6 +302,8 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 						trace.WithAttributes(spanAttrs...),
 					)
 					defer span.End()
+					reqCtx = uotel.LoggerWithSpanContext(reqCtx, span)
+					logger := log.FromContext(reqCtx)
 					if model == "" && span.IsRecording() {
 						if fromPayload := payloadModel(msg.PublicRequest.ReqPayload()); fromPayload != "" {
 							span.SetAttributes(attribute.String(uotel.AttrRequestModel, fromPayload))
