@@ -157,14 +157,21 @@ func (c *redisCancellationChecker) IsCancelled(ctx context.Context, requestID, r
 	if requestID == "" || requestToken == "" {
 		return false, nil
 	}
-	token, err := c.rdb.Get(ctx, api.RequestCancellationKey(requestID)).Result()
-	if err == redis.Nil {
-		return false, nil
-	}
-	if err != nil {
+	// The marker names the generation that was active when the ID was
+	// cancelled; the cancelled-generations set names every generation the
+	// cancel covered. One round trip reads both.
+	pipe := c.rdb.Pipeline()
+	marker := pipe.Get(ctx, api.RequestCancellationKey(requestID))
+	covered := pipe.SIsMember(ctx, api.RequestCancelledGenerationsKey(requestID), requestToken)
+	_, _ = pipe.Exec(ctx)
+	token, err := marker.Result()
+	if err != nil && err != redis.Nil {
 		return false, err
 	}
-	return token == requestToken, nil
+	if token == requestToken {
+		return true, nil
+	}
+	return covered.Result()
 }
 
 // NewRedisSortedSetFlow builds a Redis sorted-set flow from a parsed
