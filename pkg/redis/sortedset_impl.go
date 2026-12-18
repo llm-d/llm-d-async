@@ -1471,7 +1471,7 @@ func (r *RedisSortedSetFlow) resultWorker(ctx context.Context) {
 func (r *RedisSortedSetFlow) flushResultBatch(ctx context.Context, batch []api.ResultMessage) {
 	logger := log.FromContext(ctx)
 	defaultQueue := r.defaultResultQueueName
-	pushed := 0
+	pushed := make([]requestGeneration, 0, len(batch))
 	for _, result := range batch {
 		resultQueue := defaultQueue
 		var resultTTL int64
@@ -1524,28 +1524,59 @@ func (r *RedisSortedSetFlow) flushResultBatch(ctx context.Context, batch []api.R
 		if !ok {
 			continue
 		}
-		pushed++
-		if err := r.cleanupRequestState(ctx, result); err != nil {
-			logger.V(logutil.DEFAULT).Error(err, "Failed to cleanup request state after result flush", "id", result.ID)
+		pushed = append(pushed, requestGeneration{id: result.ID, token: result.Routing.RequestToken})
+	}
+	// The markers of every acked request are cleared together after the acks.
+	for i, err := range r.cleanupRequestStates(ctx, pushed) {
+		if err != nil {
+			logger.V(logutil.DEFAULT).Error(err, "Failed to cleanup request state after result flush", "id", pushed[i].id)
 		}
 	}
-	logger.V(logutil.DEBUG).Info("Pushed result batch", "batchSize", pushed)
-}
-
-func (r *RedisSortedSetFlow) cleanupRequestState(ctx context.Context, result api.ResultMessage) error {
-	return r.cleanupRequestStateByIDAndToken(ctx, result.ID, result.Routing.RequestToken)
+	logger.V(logutil.DEBUG).Info("Pushed result batch", "batchSize", len(pushed))
 }
 
 func (r *RedisSortedSetFlow) cleanupRequestStateByIDAndToken(ctx context.Context, requestID, requestToken string) error {
-	if requestID == "" || requestToken == "" {
-		return nil
+	return r.cleanupRequestStates(ctx, []requestGeneration{{id: requestID, token: requestToken}})[0]
+}
+
+// requestGeneration names one generation of a request: its ID and the token
+// its per-request markers hold.
+type requestGeneration struct {
+	id, token string
+}
+
+// cleanupRequestStates clears the active-token and cancellation markers of
+// each generation in one pipelined round trip. It returns one error per
+// generation, nil where there was nothing to clear or both deletes ran.
+func (r *RedisSortedSetFlow) cleanupRequestStates(ctx context.Context, gens []requestGeneration) []error {
+	errs := make([]error, len(gens))
+	cmds := make([][2]*redis.Cmd, len(gens))
+	pipe := r.rdb.Pipeline()
+	for i, g := range gens {
+		if g.id == "" || g.token == "" {
+			continue
+		}
+		// EVAL rather than Script.Run: inside a pipeline, Run cannot see a
+		// NOSCRIPT reply in time to fall back from EVALSHA.
+		cmds[i][0] = deleteIfTokenScript.Eval(ctx, pipe, []string{api.RequestActiveTokenKey(g.id)}, g.token)
+		cmds[i][1] = deleteIfTokenScript.Eval(ctx, pipe, []string{api.RequestCancellationKey(g.id)}, g.token)
 	}
-	for _, key := range []string{api.RequestActiveTokenKey(requestID), api.RequestCancellationKey(requestID)} {
-		if err := deleteIfTokenScript.Run(ctx, r.rdb, []string{key}, requestToken).Err(); err != nil {
-			return err
+	if pipe.Len() == 0 {
+		return errs
+	}
+	// Exec reports only the first failure; each command keeps its own.
+	_, _ = pipe.Exec(ctx)
+	for i, pair := range cmds {
+		for _, cmd := range pair {
+			if cmd == nil || errs[i] != nil {
+				continue
+			}
+			if err := cmd.Err(); err != nil {
+				errs[i] = fmt.Errorf("failed to clear request markers: %w", err)
+			}
 		}
 	}
-	return nil
+	return errs
 }
 
 func (r *RedisSortedSetFlow) marshalResult(msg api.ResultMessage) string {
