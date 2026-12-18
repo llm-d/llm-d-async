@@ -1163,11 +1163,14 @@ func poolRefusalSkipKey(pg, gate pipeline.Gate, ir *api.InternalRequest) (string
 // dispatch hands a claimed request downstream, reporting false when ctx ends
 // first.
 func (r *RedisSortedSetFlow) dispatch(ctx context.Context, msgChannel chan *api.InternalRequest, ir *api.InternalRequest, releases []pipeline.GateReleaseFunc) bool {
-	reqID := ir.PublicRequest.ReqID()
+	// Reservations are held per generation, the key claimTokens uses: two
+	// submissions of one request ID are two requests in flight, and each
+	// holds its own gate reservation until its result or retry releases it.
+	key := claimKey(ir.PublicRequest.ReqID(), ir.RequestToken)
 	if len(releases) > 0 {
-		// Defensive: never orphan a lingering reservation for this id — release
-		// any prior closure instead of silently overwriting it (see #311).
-		if prev, loaded := r.activeReleases.Swap(reqID, releases); loaded {
+		// Defensive: never orphan a lingering reservation for this generation —
+		// release any prior closure instead of silently overwriting it (see #311).
+		if prev, loaded := r.activeReleases.Swap(key, releases); loaded {
 			if rels, ok := prev.([]pipeline.GateReleaseFunc); ok {
 				pipeline.ReleaseGateReleases(rels)
 			}
@@ -1182,7 +1185,7 @@ func (r *RedisSortedSetFlow) dispatch(ctx context.Context, msgChannel chan *api.
 	case msgChannel <- ir:
 		return true
 	case <-ctx.Done():
-		r.activeReleases.Delete(reqID)
+		r.activeReleases.Delete(key)
 		return false
 	}
 }
@@ -1302,7 +1305,7 @@ func (r *RedisSortedSetFlow) retryWorker(ctx context.Context) {
 			if m.InternalRequest == nil || m.PublicRequest == nil {
 				continue
 			}
-			if val, ok := r.activeReleases.LoadAndDelete(m.PublicRequest.ReqID()); ok {
+			if val, ok := r.activeReleases.LoadAndDelete(claimKey(m.PublicRequest.ReqID(), m.RequestToken)); ok {
 				if rels, ok := val.([]pipeline.GateReleaseFunc); ok {
 					pipeline.ReleaseGateReleases(rels)
 					wokeQueues[m.QueueID] = struct{}{}
@@ -1438,7 +1441,7 @@ func (r *RedisSortedSetFlow) resultWorker(ctx context.Context) {
 		batch := drainBatch(msg, r.resultChannel, maxBatchSize)
 		wokeQueues := make(map[string]struct{})
 		for _, m := range batch {
-			if val, ok := r.activeReleases.LoadAndDelete(m.ID); ok {
+			if val, ok := r.activeReleases.LoadAndDelete(claimKey(m.ID, m.Routing.RequestToken)); ok {
 				if rels, ok := val.([]pipeline.GateReleaseFunc); ok {
 					pipeline.ReleaseGateReleases(rels)
 					wokeQueues[m.Routing.QueueID] = struct{}{}
