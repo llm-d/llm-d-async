@@ -22,6 +22,56 @@ tests:
       - failedTemplate:
           errorMessage: "redis-pubsub is unsupported with more than one Async Processor replica; use redis-sortedset or set ap.replicaCount=1."
 
+  - it: should reject topology maxSkew below one
+    set:
+      ap.replicaCount: 2
+      ap.topologySpread.maxSkew: 0
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.topologySpread.maxSkew must be at least 1 when topology spreading is enabled."
+
+  - it: should reject a non-numeric topology maxSkew
+    set:
+      ap.replicaCount: 2
+      ap.topologySpread.maxSkew: invalid
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.topologySpread.maxSkew must be at least 1 when topology spreading is enabled."
+
+  - it: should reject an empty topology key
+    set:
+      ap.replicaCount: 2
+      ap.topologySpread.topologyKey: ""
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.topologySpread.topologyKey must be non-empty when topology spreading is enabled."
+
+  - it: should reject an empty topology scheduling policy
+    set:
+      ap.replicaCount: 2
+      ap.topologySpread.whenUnsatisfiable: ""
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.topologySpread.whenUnsatisfiable must be ScheduleAnyway or DoNotSchedule."
+
+  - it: should reject an invalid topology scheduling policy
+    set:
+      ap.replicaCount: 2
+      ap.topologySpread.whenUnsatisfiable: NeverSchedule
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.topologySpread.whenUnsatisfiable must be ScheduleAnyway or DoNotSchedule."
+
   - it: should reject a PDB for one replica
     set:
       ap.replicaCount: 1

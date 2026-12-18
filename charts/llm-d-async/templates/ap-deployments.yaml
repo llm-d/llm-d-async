@@ -11,6 +11,17 @@
 {{- if and (gt $replicaCount 1) (eq (include "llm-d-async.transport" .) "redis-pubsub") }}
 {{- fail "redis-pubsub is unsupported with more than one Async Processor replica; use redis-sortedset or set ap.replicaCount=1." }}
 {{- end }}
+{{- if and (gt $replicaCount 1) .Values.ap.topologySpread.enabled }}
+{{- if lt (int .Values.ap.topologySpread.maxSkew) 1 }}
+{{- fail "ap.topologySpread.maxSkew must be at least 1 when topology spreading is enabled." }}
+{{- end }}
+{{- if not .Values.ap.topologySpread.topologyKey }}
+{{- fail "ap.topologySpread.topologyKey must be non-empty when topology spreading is enabled." }}
+{{- end }}
+{{- if not (has .Values.ap.topologySpread.whenUnsatisfiable (list "ScheduleAnyway" "DoNotSchedule")) }}
+{{- fail "ap.topologySpread.whenUnsatisfiable must be ScheduleAnyway or DoNotSchedule." }}
+{{- end }}
+{{- end }}
 {{- if and .Values.ap.podDisruptionBudget.enabled (lt $replicaCount 2) }}
 {{- fail "ap.podDisruptionBudget.enabled requires ap.replicaCount of at least 2." }}
 {{- end }}
@@ -61,8 +72,14 @@ metadata:
   labels:
     {{- include "llm-d-async.labels" . | nindent 4 }}
 spec:
+  {{- with .Values.ap.strategy }}
   strategy:
-    {{- toYaml .Values.ap.strategy | nindent 4 }}
+    {{- if eq (.type | default "") "Recreate" }}
+    {{- omit . "rollingUpdate" | toYaml | nindent 4 }}
+    {{- else }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "llm-d-async.selectorLabels" . | nindent 6 }}
@@ -87,7 +104,7 @@ spec:
       topologySpreadConstraints:
         - maxSkew: {{ int .Values.ap.topologySpread.maxSkew }}
           topologyKey: {{ .Values.ap.topologySpread.topologyKey | quote }}
-          whenUnsatisfiable: {{ .Values.ap.topologySpread.whenUnsatisfiable }}
+          whenUnsatisfiable: {{ .Values.ap.topologySpread.whenUnsatisfiable | quote }}
           labelSelector:
             matchLabels:
               {{- include "llm-d-async.selectorLabels" . | nindent 14 }}

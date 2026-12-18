@@ -32,6 +32,22 @@ tests:
       - isNull:
           path: spec.template.spec.topologySpreadConstraints
 
+  - it: should omit rollingUpdate when the strategy is Recreate
+    set:
+      ap.strategy.type: Recreate
+    asserts:
+      - equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+
+  - it: should omit the strategy when it is null
+    set:
+      ap.strategy: null
+    asserts:
+      - isNull:
+          path: spec.strategy
+
   - it: should render replica count and soft topology spreading
     set:
       ap.replicaCount: 3
