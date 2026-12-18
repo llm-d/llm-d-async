@@ -186,6 +186,48 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --max-response-bytes=26214400
 
+  - it: should keep a 130s grace period for the default 2m drain timeout
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --drain-timeout=2m
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 130
+
+  - it: should give a longer drain timeout a grace period 10s above it
+    set:
+      ap.drainTimeout: "5m"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --drain-timeout=5m
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 310
+
+  - it: should parse a drain timeout with several units
+    set:
+      ap.drainTimeout: "1m30s"
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 100
+
+  - it: should fail when the drain timeout is negative
+    set:
+      ap.drainTimeout: "-1m"
+    asserts:
+      - failedTemplate:
+          errorMessage: 'ap.drainTimeout must not be negative, got "-1m".'
+
+  - it: should fail when the drain timeout has no unit
+    set:
+      ap.drainTimeout: "300"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'missing unit in duration "300"'
+
   # --- Transport surface (ap.transport + ap.transportConfig) ---------------
   - it: should select the configured transport
     asserts:
