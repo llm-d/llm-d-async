@@ -187,6 +187,7 @@ undeploy-ap-on-k8s:
 #   E2E_SKIP_CLEANUP — set "true" to keep the Kind cluster after tests
 #   E2E_MULTI_REPLICA_ONLY — omit unrelated services/releases for the focused
 #                            multi-replica suite (use with FOCUS)
+#   E2E_PUBSUB_ONLY       — install only the Pub/Sub release for focused tests
 #
 # NodePort overrides (change if defaults conflict):
 #   E2E_INTEGRATION_REDIS_PORT, E2E_INTEGRATION_PROM_PORT,

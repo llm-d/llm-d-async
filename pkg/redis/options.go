@@ -72,6 +72,8 @@ func (c *PubSubConfig) Validate() error {
 	if len(c.Queues) == 0 {
 		return fmt.Errorf("at least one queue must be configured")
 	}
+	// Each entry opens its own SUBSCRIBE; a repeated name would process every message twice.
+	seenQueue := make(map[string]bool, len(c.Queues))
 	for _, q := range c.Queues {
 		if q.QueueName == "" {
 			return fmt.Errorf("queue_name is required for each queue")
@@ -79,6 +81,10 @@ func (c *PubSubConfig) Validate() error {
 		if q.IGWBaseURL == "" {
 			return fmt.Errorf("queue %q: igw_base_url must be specified", q.QueueName)
 		}
+		if seenQueue[q.QueueName] {
+			return fmt.Errorf("duplicate queue_name %q", q.QueueName)
+		}
+		seenQueue[q.QueueName] = true
 	}
 	return nil
 }
