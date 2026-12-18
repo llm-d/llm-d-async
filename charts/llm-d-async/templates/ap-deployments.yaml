@@ -4,6 +4,33 @@
 {{- if not (include "llm-d-async.transport" .) }}
 {{- fail "No transport configured: set ap.transport (redis-pubsub|redis-sortedset|gcp-pubsub|sql) with ap.transportConfig, or enable a backend via ap.redis.enabled / ap.gcpPubSub.enabled (deprecated)." }}
 {{- end }}
+{{- $replicaCount := int .Values.ap.replicaCount }}
+{{- if lt $replicaCount 1 }}
+{{- fail "ap.replicaCount must be at least 1." }}
+{{- end }}
+{{- if and (gt $replicaCount 1) (eq (include "llm-d-async.transport" .) "redis-pubsub") }}
+{{- fail "redis-pubsub is unsupported with more than one Async Processor replica; use redis-sortedset or set ap.replicaCount=1." }}
+{{- end }}
+{{- if and (gt $replicaCount 1) .Values.ap.topologySpread.enabled }}
+{{- if lt (int .Values.ap.topologySpread.maxSkew) 1 }}
+{{- fail "ap.topologySpread.maxSkew must be at least 1 when topology spreading is enabled." }}
+{{- end }}
+{{- if not .Values.ap.topologySpread.topologyKey }}
+{{- fail "ap.topologySpread.topologyKey must be non-empty when topology spreading is enabled." }}
+{{- end }}
+{{- if not (has .Values.ap.topologySpread.whenUnsatisfiable (list "ScheduleAnyway" "DoNotSchedule")) }}
+{{- fail "ap.topologySpread.whenUnsatisfiable must be ScheduleAnyway or DoNotSchedule." }}
+{{- end }}
+{{- end }}
+{{- if and .Values.ap.podDisruptionBudget.enabled (lt $replicaCount 2) }}
+{{- fail "ap.podDisruptionBudget.enabled requires ap.replicaCount of at least 2." }}
+{{- end }}
+{{- if and .Values.ap.podDisruptionBudget.enabled (lt (int .Values.ap.podDisruptionBudget.minAvailable) 1) }}
+{{- fail "ap.podDisruptionBudget.minAvailable must be at least 1 when enabled." }}
+{{- end }}
+{{- if and .Values.ap.podDisruptionBudget.enabled (ge (int .Values.ap.podDisruptionBudget.minAvailable) $replicaCount) }}
+{{- fail "ap.podDisruptionBudget.minAvailable must be less than ap.replicaCount so voluntary disruptions can proceed." }}
+{{- end }}
 {{- if .Values.ap.transport }}
 {{- /* New transport surface. */ -}}
 {{- if not .Values.ap.transportConfig }}
@@ -54,10 +81,18 @@ metadata:
   labels:
     {{- include "llm-d-async.labels" . | nindent 4 }}
 spec:
+  {{- with .Values.ap.strategy }}
+  strategy:
+    {{- if eq (.type | default "") "Recreate" }}
+    {{- omit . "rollingUpdate" | toYaml | nindent 4 }}
+    {{- else }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "llm-d-async.selectorLabels" . | nindent 6 }}
-  replicas: 1
+  replicas: {{ $replicaCount }}
   template:
     metadata:
       labels:
@@ -74,6 +109,15 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
+      {{- if and (gt $replicaCount 1) .Values.ap.topologySpread.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ int .Values.ap.topologySpread.maxSkew }}
+          topologyKey: {{ .Values.ap.topologySpread.topologyKey | quote }}
+          whenUnsatisfiable: {{ .Values.ap.topologySpread.whenUnsatisfiable | quote }}
+          labelSelector:
+            matchLabels:
+              {{- include "llm-d-async.selectorLabels" . | nindent 14 }}
+      {{- end }}
       containers:
       - command:
         # Must match the binary produced by the Dockerfile (ENTRYPOINT /llm-d-async).
