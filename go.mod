@@ -1,6 +1,6 @@
 module github.com/llm-d/llm-d-async
 
-go 1.27.3
+go 1.27.5
 
 require (
 	cloud.google.com/go/monitoring v1.32.1
