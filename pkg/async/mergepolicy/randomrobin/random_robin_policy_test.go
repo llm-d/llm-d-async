@@ -118,7 +118,7 @@ func TestMetaAlignmentAfterChannelClosure(t *testing.T) {
 				t.Fatalf("unexpected message id while waiting for realignment: %s", msg.PublicRequest.ReqID())
 			}
 			realigned = msg.RequestURL == "http://a/a" &&
-				msg.HttpHeaders["x-gateway-inference-objective"] == "obj-c"
+				msg.HttpHeaders[api.ObjectiveHeader] == "obj-c"
 		}
 	}
 
@@ -138,15 +138,15 @@ func TestMetaAlignmentAfterChannelClosure(t *testing.T) {
 				if msg.RequestURL != "http://a/a" {
 					t.Errorf("expected RequestURL http://a/a, got %s", msg.RequestURL)
 				}
-				if msg.HttpHeaders["x-gateway-inference-objective"] != "obj-a" {
-					t.Errorf("expected InferenceObjective obj-a, got %s", msg.HttpHeaders["x-gateway-inference-objective"])
+				if msg.HttpHeaders[api.ObjectiveHeader] != "obj-a" {
+					t.Errorf("expected InferenceObjective obj-a, got %s", msg.HttpHeaders[api.ObjectiveHeader])
 				}
 			case "from-c":
 				if msg.RequestURL != "http://a/a" {
 					t.Errorf("expected RequestURL http://a/a, got %s", msg.RequestURL)
 				}
-				if msg.HttpHeaders["x-gateway-inference-objective"] != "obj-c" {
-					t.Errorf("expected InferenceObjective obj-c, got %s", msg.HttpHeaders["x-gateway-inference-objective"])
+				if msg.HttpHeaders[api.ObjectiveHeader] != "obj-c" {
+					t.Errorf("expected InferenceObjective obj-c, got %s", msg.HttpHeaders[api.ObjectiveHeader])
 				}
 			default:
 				t.Fatalf("unexpected message id: %s", msg.PublicRequest.ReqID())
@@ -275,7 +275,7 @@ func TestPerRequestHeadersMerged(t *testing.T) {
 		"X-Trace-ID":    "abc",
 	})
 	ch.Channel <- irWithHeaders("override-objective", map[string]string{
-		"x-gateway-inference-objective": "my-obj",
+		api.ObjectiveHeader: "my-obj",
 	})
 	ch.Channel <- irID("no-headers")
 	close(ch.Channel)
@@ -304,12 +304,12 @@ func TestPerRequestHeadersMerged(t *testing.T) {
 	}
 
 	// User can override inference objective.
-	if h := results["override-objective"]; h["x-gateway-inference-objective"] != "my-obj" {
+	if h := results["override-objective"]; h[api.ObjectiveHeader] != "my-obj" {
 		t.Errorf("expected overridden objective, got %v", h)
 	}
 
 	// No headers: defaults only.
-	if h := results["no-headers"]; h["Content-Type"] != "application/json" || h["x-gateway-inference-objective"] != "obj" {
+	if h := results["no-headers"]; h["Content-Type"] != "application/json" || h[api.ObjectiveHeader] != "obj" {
 		t.Errorf("default headers wrong: %v", h)
 	}
 }
