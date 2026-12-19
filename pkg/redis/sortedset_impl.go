@@ -972,13 +972,14 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 		}
 
 		// Apply queue gate plus any opt-in pre-claim pool gate before claiming.
-		var releases []pipeline.GateReleaseFunc
+		var releases, rollbacks []pipeline.GateReleaseFunc
 		var verdict pipeline.Verdict
 		var poolRefused bool
-		verdict, err = gate.Apply(ctx, ir, &releases)
+		verdict, err = pipeline.ApplyWithRollback(ctx, ir, gate, &releases, &rollbacks)
 		if err == nil && verdict.Action == pipeline.ActionContinue && pg != nil {
 			verdict, err = pg.Apply(ctx, ir, &releases)
 			if err != nil || verdict.Action != pipeline.ActionContinue {
+				pipeline.ReleaseGateReleases(rollbacks)
 				pipeline.ReleaseGateReleases(releases)
 				releases = nil
 				poolRefused = err == nil && (verdict.Action == pipeline.ActionRefuse || verdict.Action == pipeline.ActionWait)
