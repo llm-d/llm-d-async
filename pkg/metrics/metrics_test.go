@@ -37,6 +37,8 @@ func TestGetAsyncProcessorCollectors_includesGauges(t *testing.T) {
 			"DrainLimitRPS":                DrainLimitRPS,
 			"DrainLimitLeaseValid":         DrainLimitLeaseValid,
 			"DrainLimitValidUntil":         DrainLimitValidUntil,
+			"FeedbackWindow":               FeedbackWindow,
+			"FeedbackPaused":               FeedbackPaused,
 		} {
 			if !containsCollector(collectors, gauge) {
 				t.Errorf("expected %s gauge to be present (supportsMessageLatency=%v)", name, withLatency)
@@ -98,6 +100,16 @@ func TestRemoveQueueSnapshots(t *testing.T) {
 	if got := testutil.CollectAndCount(DeadlineProximity); got != 0 {
 		t.Errorf("DeadlineProximity still exposes %d series, want 0", got)
 	}
+}
+
+// The required-replicas gauge is per queue: with a pool_name label, a sum by
+// pool would over-count replicas for queues that share a deployment.
+func TestDeadlineRequiredReplicasHasNoPoolLabel(t *testing.T) {
+	labels := prometheus.Labels{LabelQueueID: "q-replicas", LabelQueueName: "queue-replicas"}
+	if _, err := DeadlineRequiredReplicas.GetMetricWith(labels); err != nil {
+		t.Fatalf("want only queue_id and queue_name labels: %v", err)
+	}
+	DeadlineRequiredReplicas.Delete(labels)
 }
 
 func TestSetPoolWorkerLimit(t *testing.T) {

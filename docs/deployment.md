@@ -115,5 +115,5 @@ When using multiple queues or topics, the worker capacities and pool-level gates
 **Fields:**
 - `id` (required): Unique pool identifier referenced by queue/topic configurations.
 - `workers` (required): Number of concurrent workers dedicated to this pool. Must be positive.
-- `gate_type` (optional): The type of dispatch gate to apply to the pool (e.g. `local-max-concurrency`, `prometheus-saturation`).
+- `gate_type` (optional): The type of dispatch gate to apply to the pool (e.g. `local-max-concurrency`, `prometheus-saturation`, `response-feedback`).
 - `gate_params` (optional): Key-value parameters configuring the gate.

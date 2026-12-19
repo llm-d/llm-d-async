@@ -17,6 +17,67 @@ tests:
       - isKind:
           of: Deployment
 
+  - it: should render one replica and an explicit rolling strategy by default
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy
+          value:
+            type: RollingUpdate
+            rollingUpdate:
+              maxUnavailable: 0
+              maxSurge: 1
+      - isNull:
+          path: spec.template.spec.topologySpreadConstraints
+
+  - it: should omit rollingUpdate when the strategy is Recreate
+    set:
+      ap.strategy.type: Recreate
+    asserts:
+      - equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+
+  - it: should omit the strategy when it is null
+    set:
+      ap.strategy: null
+    asserts:
+      - isNull:
+          path: spec.strategy
+
+  - it: should render replica count and soft topology spreading
+    set:
+      ap.replicaCount: 3
+      ap.transport: redis-sortedset
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 3
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].maxSkew
+          value: 1
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].topologyKey
+          value: kubernetes.io/hostname
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].whenUnsatisfiable
+          value: ScheduleAnyway
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].labelSelector.matchLabels["app.kubernetes.io/name"]
+          value: llm-d-async
+
+  - it: should allow topology spreading to be disabled
+    set:
+      ap.replicaCount: 2
+      ap.transport: redis-sortedset
+      ap.topologySpread.enabled: false
+    asserts:
+      - isNull:
+          path: spec.template.spec.topologySpreadConstraints
+
   - it: should set pod-level security context
     asserts:
       - equal:
@@ -185,6 +246,48 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: --max-response-bytes=26214400
+
+  - it: should keep a 130s grace period for the default 2m drain timeout
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --drain-timeout=2m
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 130
+
+  - it: should give a longer drain timeout a grace period 10s above it
+    set:
+      ap.drainTimeout: "5m"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --drain-timeout=5m
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 310
+
+  - it: should parse a drain timeout with several units
+    set:
+      ap.drainTimeout: "1m30s"
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 100
+
+  - it: should fail when the drain timeout is negative
+    set:
+      ap.drainTimeout: "-1m"
+    asserts:
+      - failedTemplate:
+          errorMessage: 'ap.drainTimeout must not be negative, got "-1m".'
+
+  - it: should fail when the drain timeout has no unit
+    set:
+      ap.drainTimeout: "300"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'missing unit in duration "300"'
 
   # --- Transport surface (ap.transport + ap.transportConfig) ---------------
   - it: should select the configured transport
@@ -472,6 +575,30 @@ tests:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --transform-config-file=/etc/llm-d-async/config/transform-config.json
+
+  - it: should not annotate the pod with a config checksum when no ConfigMap renders
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations
+
+  - it: should annotate the pod with the ConfigMap checksum when workerPools are set
+    set:
+      ap.workerPools:
+        - id: default
+          workers: 8
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: ^[0-9a-f]{64}$
+
+  - it: should annotate the pod with the ConfigMap checksum when only requestMergePolicyConfig is set
+    set:
+      ap.requestMergePolicyConfig:
+        type: random-robin
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: ^[0-9a-f]{64}$
 
   - it: should not render affinity by default
     asserts:

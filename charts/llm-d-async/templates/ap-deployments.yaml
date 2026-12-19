@@ -4,6 +4,33 @@
 {{- if not (include "llm-d-async.transport" .) }}
 {{- fail "No transport configured: set ap.transport (redis-pubsub|redis-sortedset|gcp-pubsub|sql) with ap.transportConfig, or enable a backend via ap.redis.enabled / ap.gcpPubSub.enabled (deprecated)." }}
 {{- end }}
+{{- $replicaCount := int .Values.ap.replicaCount }}
+{{- if lt $replicaCount 1 }}
+{{- fail "ap.replicaCount must be at least 1." }}
+{{- end }}
+{{- if and (gt $replicaCount 1) (eq (include "llm-d-async.transport" .) "redis-pubsub") }}
+{{- fail "redis-pubsub is unsupported with more than one Async Processor replica; use redis-sortedset or set ap.replicaCount=1." }}
+{{- end }}
+{{- if and (gt $replicaCount 1) .Values.ap.topologySpread.enabled }}
+{{- if lt (int .Values.ap.topologySpread.maxSkew) 1 }}
+{{- fail "ap.topologySpread.maxSkew must be at least 1 when topology spreading is enabled." }}
+{{- end }}
+{{- if not .Values.ap.topologySpread.topologyKey }}
+{{- fail "ap.topologySpread.topologyKey must be non-empty when topology spreading is enabled." }}
+{{- end }}
+{{- if not (has .Values.ap.topologySpread.whenUnsatisfiable (list "ScheduleAnyway" "DoNotSchedule")) }}
+{{- fail "ap.topologySpread.whenUnsatisfiable must be ScheduleAnyway or DoNotSchedule." }}
+{{- end }}
+{{- end }}
+{{- if and .Values.ap.podDisruptionBudget.enabled (lt $replicaCount 2) }}
+{{- fail "ap.podDisruptionBudget.enabled requires ap.replicaCount of at least 2." }}
+{{- end }}
+{{- if and .Values.ap.podDisruptionBudget.enabled (lt (int .Values.ap.podDisruptionBudget.minAvailable) 1) }}
+{{- fail "ap.podDisruptionBudget.minAvailable must be at least 1 when enabled." }}
+{{- end }}
+{{- if and .Values.ap.podDisruptionBudget.enabled (ge (int .Values.ap.podDisruptionBudget.minAvailable) $replicaCount) }}
+{{- fail "ap.podDisruptionBudget.minAvailable must be less than ap.replicaCount so voluntary disruptions can proceed." }}
+{{- end }}
 {{- if .Values.ap.transport }}
 {{- /* New transport surface. */ -}}
 {{- if not .Values.ap.transportConfig }}
@@ -37,6 +64,15 @@
 {{- fail "Cannot set both queuesConfig and gateType. Use queuesConfig with per-queue gate_type instead." }}
 {{- end }}
 {{- end }}
+{{- /* The pod's grace period is the drain plus 10s to cancel what is left,
+       hand it back for retry and stop. mustDateModify parses ap.drainTimeout
+       with time.ParseDuration, the parser behind --drain-timeout. */ -}}
+{{- $drainTimeout := toString (.Values.ap.drainTimeout | default "2m") }}
+{{- $t0 := toDate "2006-01-02" "2000-01-01" }}
+{{- $drainSeconds := sub (mustDateModify $drainTimeout $t0).Unix $t0.Unix }}
+{{- if lt $drainSeconds 0 }}
+{{- fail (printf "ap.drainTimeout must not be negative, got %q." $drainTimeout) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -45,19 +81,43 @@ metadata:
   labels:
     {{- include "llm-d-async.labels" . | nindent 4 }}
 spec:
+  {{- with .Values.ap.strategy }}
+  strategy:
+    {{- if eq (.type | default "") "Recreate" }}
+    {{- omit . "rollingUpdate" | toYaml | nindent 4 }}
+    {{- else }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "llm-d-async.selectorLabels" . | nindent 6 }}
-  replicas: 1
+  replicas: {{ $replicaCount }}
   template:
     metadata:
       labels:
         {{- include "llm-d-async.selectorLabels" . | nindent 8 }}
+      {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig }}
+      annotations:
+        {{- /* The processor reads these files only at startup, so a change to the
+               ConfigMap alone must roll the pod. The hash covers the three values
+               that make up ap-configmap.yaml's data. */}}
+        checksum/config: {{ pick .Values.ap "workerPools" "transformConfig" "requestMergePolicyConfig" | toJson | sha256sum }}
+      {{- end }}
     spec:
       securityContext:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
+      {{- if and (gt $replicaCount 1) .Values.ap.topologySpread.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ int .Values.ap.topologySpread.maxSkew }}
+          topologyKey: {{ .Values.ap.topologySpread.topologyKey | quote }}
+          whenUnsatisfiable: {{ .Values.ap.topologySpread.whenUnsatisfiable | quote }}
+          labelSelector:
+            matchLabels:
+              {{- include "llm-d-async.selectorLabels" . | nindent 14 }}
+      {{- end }}
       containers:
       - command:
         # Must match the binary produced by the Dockerfile (ENTRYPOINT /llm-d-async).
@@ -95,7 +155,7 @@ spec:
           {{- end }}
           - --concurrency={{ .Values.ap.concurrency | default 64 }}
           - --gate-wait-timeout={{ .Values.ap.gateWaitTimeout }}
-          - --drain-timeout={{ .Values.ap.drainTimeout | default "2m" }}
+          - --drain-timeout={{ $drainTimeout }}
           {{- with .Values.ap.resultHeaderPrefixes }}
           - --result-header-prefixes={{ join "," . }}
           {{- end }}
@@ -206,7 +266,7 @@ spec:
           {{- end }}
         {{- end }}
       serviceAccountName: {{ include "llm-d-async.fullname" . }}
-      terminationGracePeriodSeconds: 130
+      terminationGracePeriodSeconds: {{ add $drainSeconds 10 }}
       {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig .Values.ap.tls.secretName }}
       volumes:
         {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig }}

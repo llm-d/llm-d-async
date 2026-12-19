@@ -29,9 +29,14 @@ const (
 	LabelInferencePool = "inference_pool"
 	LabelGateType      = "gate_type"
 	LabelGateIndex     = "gate_index"
+	LabelBand          = "band"
 )
 
 var queueLabels = []string{LabelQueueID, LabelQueueName, LabelPoolName}
+
+// queueOnlyLabels leaves out pool_name, for a per-queue value that over-counts
+// when summed by pool.
+var queueOnlyLabels = []string{LabelQueueID, LabelQueueName}
 
 // gateLabels is queueLabels plus the queried InferencePool. Gate gauges carry
 // the full queue triple so they join with the queue's other series; a
@@ -112,31 +117,35 @@ var (
 	}, queueLabels)
 	QueueDepth = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_queue_depth",
-		Help: "Number of requests received from the broker and buffered in-process awaiting an available worker.",
+		Help: "Number of requests received from the broker and buffered in this process awaiting an available worker. Sum across Async Processor pods for a deployment total.",
 	}, queueLabels)
 	GateWaitingRequests = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_gate_waiting_requests",
-		Help: "Number of requests currently held by workers waiting for the pool dispatch gate to admit them (blocked in gate-wait).",
+		Help: "Number of requests in this process currently held by workers waiting for the pool dispatch gate to admit them (blocked in gate-wait). Sum across Async Processor pods for a deployment total.",
 	}, queueLabels)
 	InflightRequests = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_inflight_requests",
-		Help: "Number of requests currently being processed by workers (dispatched to inference, awaiting a response).",
+		Help: "Number of requests in this process currently being processed by workers (dispatched to inference, awaiting a response). Sum across Async Processor pods for a deployment total.",
 	}, queueLabels)
 	BrokerBacklog = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_broker_backlog",
-		Help: "Number of undelivered/pending messages held by the broker queue.",
+		Help: "Number of undelivered/pending messages held by the broker queue, independently polled by this replica. Use max by queue to deduplicate successful replica observations, not sum; independently timed samples are not an exact instantaneous depth.",
 	}, queueLabels)
+	DeadlineRequiredReplicas = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Subsystem: SchedulerSubsystem, Name: "async_deadline_required_replicas",
+		Help: "Experimental. Replicas needed to finish the queue's queued items before their deadlines, from the latest deadline-proximity snapshot and the queue's deadline_scaling settings: the maximum over horizons t of B(t) / (throughput_rps * (t - cold_start_seconds) * safety_factor), where B(t) leaves out expired items, rounded up and capped at max_replicas. Only set for queues with deadline_scaling, on brokers that expose per-item deadlines, and not after a failed deadline read.",
+	}, queueOnlyLabels)
 	BrokerBacklogSourceAvailable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_broker_backlog_source_available",
-		Help: "1 when the most recent broker-backlog read for the queue succeeded; 0 when the source was unavailable or returned an error.",
+		Help: "1 when this replica's most recent broker-backlog read for the queue succeeded; 0 when the source was unavailable or returned an error.",
 	}, queueLabels)
 	DispatchBudget = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_dispatch_budget",
-		Help: "Current dispatch budget [0.0-1.0] returned by the queue's gate; the fraction of system capacity available for new requests (0.0 = gate fully closed).",
+		Help: "Last normalized dispatch budget [0.0-1.0] returned by this replica's queue-gate evaluation. It represents the gate's estimate of available capacity and is applied locally by this replica; 0.0 closes dispatch. Do not sum across pods.",
 	}, queueLabels)
 	PoolWorkerLimit = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_pool_worker_limit",
-		Help: "Configured number of concurrent workers (the concurrency limit) for a pool. Compare against async_inflight_requests for worker utilization.",
+		Help: "Configured number of concurrent workers in this process for a pool. Sum across Async Processor pods for deployment capacity and compare with summed async_inflight_requests.",
 	}, []string{LabelPoolName})
 	QueueConfigReloads = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_queue_config_reloads_total",
@@ -186,6 +195,14 @@ var (
 		Subsystem: SchedulerSubsystem, Name: "async_gate_instance_metric_source_available",
 		Help: "1 when the gate instance obtained a usable metric reading, or 0 when it used its fallback.",
 	}, gateInstanceLabels)
+	FeedbackWindow = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Subsystem: SchedulerSubsystem, Name: "async_feedback_window",
+		Help: "Current per-band concurrency window maintained by a response-feedback pool gate.",
+	}, []string{LabelPoolName, LabelBand})
+	FeedbackPaused = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Subsystem: SchedulerSubsystem, Name: "async_feedback_paused",
+		Help: "1 when a response-feedback pool gate band was paused on its last admission check or outcome, 0 otherwise (updated on activity, not by a background timer).",
+	}, []string{LabelPoolName, LabelBand})
 )
 
 // Gate decision reason label values for async_gate_decisions_total.
@@ -204,7 +221,7 @@ const (
 // meaningless — use histogram_quantile per scrape. The _sum is estimated from
 // bucket midpoints (expired items count as 0; the overflow bucket at the last
 // boundary). Only populated for brokers that expose per-item deadlines (Redis
-// sorted sets).
+// sorted sets and SQL).
 var DeadlineProximity = newDeadlineProximityCollector()
 
 // deadlineProximityBuckets are the le bucket boundaries, most urgent first.
@@ -272,7 +289,7 @@ func newDeadlineProximityCollector() *deadlineProximityCollector {
 	return &deadlineProximityCollector{
 		desc: prometheus.NewDesc(
 			prometheus.BuildFQName(SchedulerSubsystem, "", "async_deadline_proximity_millis"),
-			"Time remaining until deadline (ms) for items still queued in the broker, as a per-poll snapshot histogram of exact bucket counts (le=\"0\" holds items past their deadline but still queued). Counts are exact broker queries, not samples; the _sum is estimated from bucket midpoints. Only populated for brokers that expose per-item deadlines (Redis sorted sets). Not monotonic: each poll replaces the snapshot, so rate() is meaningless; use histogram_quantile per scrape.",
+			"Time remaining until deadline (ms) for items still queued in the broker, as a per-poll snapshot histogram of exact bucket counts (le=\"0\" holds items past their deadline but still queued). Counts are exact broker queries, not samples; the _sum is estimated from bucket midpoints. Only populated for brokers that expose per-item deadlines (Redis sorted sets and SQL). Not monotonic: each poll replaces the snapshot, so rate() is meaningless; use histogram_quantile per scrape.",
 			queueLabels, nil),
 		series: make(map[string]*deadlineProximitySeries),
 	}
@@ -475,6 +492,17 @@ func SetBrokerBacklog(queueID, queueName, poolName string, n float64) {
 	BrokerBacklog.WithLabelValues(queueID, queueName, poolName).Set(n)
 }
 
+// SetDeadlineRequiredReplicas sets the replicas a queue needs to meet its deadlines.
+func SetDeadlineRequiredReplicas(queueID, queueName string, replicas int) {
+	DeadlineRequiredReplicas.WithLabelValues(queueID, queueName).Set(float64(replicas))
+}
+
+// RemoveDeadlineRequiredReplicas deletes the series of a queue whose
+// deadline_scaling settings were removed.
+func RemoveDeadlineRequiredReplicas(queueID, queueName string) {
+	DeadlineRequiredReplicas.DeleteLabelValues(queueID, queueName)
+}
+
 // SetBrokerBacklogSourceAvailable records whether the most recent broker-side
 // backlog read produced a trustworthy value for a queue.
 func SetBrokerBacklogSourceAvailable(queueID, queueName, poolName string, available bool) {
@@ -497,6 +525,7 @@ func RemoveQueueSnapshots(queueID, queueName, poolName string) {
 	BrokerBacklogSourceAvailable.DeleteLabelValues(queueID, queueName, poolName)
 	DispatchBudget.DeleteLabelValues(queueID, queueName, poolName)
 	DeadlineProximity.Delete(queueID, queueName, poolName)
+	DeadlineRequiredReplicas.DeleteLabelValues(queueID, queueName)
 }
 
 // SetPoolWorkerLimit sets the configured worker concurrency limit for a pool.
@@ -561,16 +590,40 @@ func SetGateMetricSourceAvailable(available bool, queueID, queueName, poolName, 
 	GateMetricSourceAvailable.WithLabelValues(queueID, queueName, poolName, inferencePool).Set(v)
 }
 
+// SetFeedbackBandState updates the live window and pause gauges for one band
+// of a response-feedback pool gate.
+func SetFeedbackBandState(poolName, band string, window float64, paused bool) {
+	if poolName == "" || band == "" {
+		return
+	}
+	FeedbackWindow.WithLabelValues(poolName, band).Set(window)
+	p := 0.0
+	if paused {
+		p = 1.0
+	}
+	FeedbackPaused.WithLabelValues(poolName, band).Set(p)
+}
+
+// DeleteFeedbackBandState removes the feedback gauges for a retired band.
+func DeleteFeedbackBandState(poolName, band string) {
+	if poolName == "" || band == "" {
+		return
+	}
+	FeedbackWindow.DeleteLabelValues(poolName, band)
+	FeedbackPaused.DeleteLabelValues(poolName, band)
+}
+
 // GetCollectors returns all custom collectors for the async processor.
 func GetAsyncProcessorCollectors(supportsMessageLatency bool) []prometheus.Collector {
 	collectors := []prometheus.Collector{
 		Retries, AsyncReqs, DispatchedReqs, GateWaitRequeues, ExceededDeadlineReqs, FailedReqs, SuccessfulReqs, SheddedRequests, Tokens,
 		QueueDepth, GateWaitingRequests, InflightRequests, BrokerBacklog, BrokerBacklogSourceAvailable, InferenceLatencyTime, QueueResidenceTime,
-		DeadlineProximity,
+		DeadlineProximity, DeadlineRequiredReplicas,
 		DispatchBudget, PoolWorkerLimit, QueueConfigReloads, QueueConfigLastSuccess,
 		DrainLimitRPS, DrainLimitLeaseValid, DrainLimitValidUntil, GateDecisions,
 		GateMetricValue, GateMetricThreshold, GateMetricSourceAvailable,
 		gateInstanceValue, gateInstanceThreshold, gateInstanceSourceAvailable,
+		FeedbackWindow, FeedbackPaused,
 	}
 	if supportsMessageLatency {
 		collectors = append(collectors, MessageLatencyTime)
