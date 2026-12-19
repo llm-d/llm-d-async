@@ -44,8 +44,8 @@ const (
 // as ARGV[4] .. seq .. ARGV[5], scored as api.InternalRequest.QueueScore.
 // Standalone only: its keys span several cluster slots.
 // KEYS[4] is the enqueue guard (see enqueueGuardKey). KEYS[5] collects the
-// tokens of the ID's generations for CancelRequests and lives as long as the
-// active marker. KEYS[6], when present, is the payload key.
+// tokens of the ID's generations for CancelRequests and lives until the latest
+// deadline among them. KEYS[6], when present, is the payload key.
 var submitRequestScript = redis.NewScript(`
 if not redis.call("SET", KEYS[4], "1", "NX", "PX", ARGV[7]) then
   return 0
@@ -54,7 +54,9 @@ local seq = redis.call("INCR", KEYS[1])
 redis.call("EXPIREAT", KEYS[1], ARGV[3])
 redis.call("SET", KEYS[2], ARGV[1], "PX", ARGV[2])
 redis.call("SADD", KEYS[5], ARGV[1])
-redis.call("PEXPIRE", KEYS[5], ARGV[2])
+if redis.call("PTTL", KEYS[5]) < tonumber(ARGV[2]) then
+  redis.call("PEXPIRE", KEYS[5], ARGV[2])
+end
 local score = tonumber(ARGV[6]) + math.min(seq, 2097151) / 2097152
 redis.call("ZADD", KEYS[3], string.format("%.17g", score), ARGV[4] .. seq .. ARGV[5])
 if KEYS[6] then
@@ -396,10 +398,19 @@ func (p *RedisSortedSetProducer) SubmitRequest(ctx context.Context, req api.Requ
 // in one script on the queue's slot. If the script fails, they merely outlive
 // a request that never enqueued, and expire with the deadline.
 func (p *RedisSortedSetProducer) enqueueCluster(ctx context.Context, reqID, token, queue string, deadline int64, activeTTL time.Duration, seqExpireAt int64, jsonBefore, jsonAfter []byte, payloadRef string, payload []byte, payloadTTL time.Duration) error {
+	// The generations set keeps the latest deadline among its generations, so
+	// a resubmission with an earlier deadline cannot expire an older one that
+	// is still queued. A resubmission racing this read can still shorten it,
+	// as a racing one is left out of the copy in CancelRequests.
+	generations := api.RequestGenerationsKey(reqID)
+	ttl, err := p.client.PTTL(ctx, generations).Result()
+	if err != nil {
+		return fmt.Errorf("failed to read the generations TTL of request %q: %w", reqID, err)
+	}
 	pipe := p.client.Pipeline()
 	pipe.Set(ctx, api.RequestActiveTokenKey(reqID), token, activeTTL)
-	pipe.SAdd(ctx, api.RequestGenerationsKey(reqID), token)
-	pipe.PExpire(ctx, api.RequestGenerationsKey(reqID), activeTTL)
+	pipe.SAdd(ctx, generations, token)
+	pipe.PExpire(ctx, generations, max(ttl, activeTTL))
 	if payloadRef != "" {
 		pipe.Set(ctx, payloadRef, payload, payloadTTL)
 	}

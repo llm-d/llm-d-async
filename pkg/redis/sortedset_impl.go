@@ -1436,7 +1436,13 @@ func (r *RedisSortedSetFlow) cleanupRequestStateByIDAndToken(ctx context.Context
 			return err
 		}
 	}
-	return nil
+	// The generation is finished: drop its token from the ID's generation sets,
+	// so a reused ID's history does not grow with every submission.
+	pipe := r.rdb.Pipeline()
+	pipe.SRem(ctx, api.RequestGenerationsKey(requestID), requestToken)
+	pipe.SRem(ctx, api.RequestCancelledGenerationsKey(requestID), requestToken)
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 func (r *RedisSortedSetFlow) marshalResult(msg api.ResultMessage) string {

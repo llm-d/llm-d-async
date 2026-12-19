@@ -100,3 +100,48 @@ func TestSortedSetFlow_CancelCoversEveryGeneration(t *testing.T) {
 		t.Fatal("after a second cancel, the resubmission or the first generation is not cancelled")
 	}
 }
+
+// TestSortedSetFlow_CleanupDropsFinishedGeneration: a finished generation
+// leaves both generation sets, so a reused ID's history does not grow with
+// every submission.
+func TestSortedSetFlow_CleanupDropsFinishedGeneration(t *testing.T) {
+	_, rdb, ctx, flow := newClaimTestFlow(t)
+	prod, err := producer.NewRedisSortedSetProducer(
+		producer.RedisSortedSetConfig{RequestQueueName: "q", ResultQueueName: "results"},
+		producer.WithRedisClient(rdb))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tokens []string
+	for range 2 {
+		if err := prod.SubmitRequest(ctx, &api.RequestMessage{
+			ID:       "job",
+			Created:  time.Now().Unix(),
+			Deadline: time.Now().Add(time.Hour).Unix(),
+			Payload:  testPayload(map[string]any{"model": "m"}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		token, err := rdb.Get(ctx, api.RequestActiveTokenKey("job")).Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokens = append(tokens, token)
+	}
+	if err := prod.CancelRequests(ctx, []string{"job"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := flow.cleanupRequestStateByIDAndToken(ctx, "job", tokens[0]); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{api.RequestGenerationsKey("job"), api.RequestCancelledGenerationsKey("job")} {
+		members, err := rdb.SMembers(ctx, key).Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(members) != 1 || members[0] != tokens[1] {
+			t.Errorf("%s = %v, want only the unfinished generation %s", key, members, tokens[1])
+		}
+	}
+}

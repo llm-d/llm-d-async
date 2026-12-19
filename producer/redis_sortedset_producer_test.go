@@ -560,6 +560,33 @@ func TestCancelRequests_CoversEveryGeneration(t *testing.T) {
 	}
 }
 
+func TestSubmitRequest_GenerationsKeepTheLatestDeadline(t *testing.T) {
+	layouts := map[string]func(*testing.T) (*RedisSortedSetProducer, *miniredis.Miniredis){
+		"standalone": func(t *testing.T) (*RedisSortedSetProducer, *miniredis.Miniredis) { return setupTestProducer(t) },
+		"cluster":    newClusterLayoutProducer,
+	}
+	for name, setup := range layouts {
+		t.Run(name, func(t *testing.T) {
+			producer, mr := setup(t)
+			submit := func(deadline time.Duration) {
+				t.Helper()
+				require.NoError(t, producer.SubmitRequest(context.Background(), &api.RequestMessage{
+					ID:       "r",
+					Created:  time.Now().Unix(),
+					Deadline: time.Now().Add(deadline).Unix(),
+					Payload:  testPayload(map[string]any{"model": "test"}),
+				}))
+			}
+
+			submit(time.Hour)
+			submit(time.Minute)
+			assert.InDelta(t, time.Minute.Seconds(), mr.TTL(api.RequestActiveTokenKey("r")).Seconds(), 2)
+			assert.InDelta(t, time.Hour.Seconds(), mr.TTL(api.RequestGenerationsKey("r")).Seconds(), 2,
+				"a resubmission with an earlier deadline keeps the set for the first generation")
+		})
+	}
+}
+
 // Write substrings that pick which reply dropReplyConn loses.
 const (
 	// dropEnqueueScript matches the EVAL of the enqueue script.
