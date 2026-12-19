@@ -783,14 +783,34 @@ func (r *RedisSortedSetFlow) requestWorker(ctx context.Context, entry *queueRunt
 
 	metrics.InitGateDecisions(d.queueID, d.queueName, cfg.WorkerPoolID)
 
+	var timer *time.Timer
+	var pauseWake <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			r.processMessagesWithConfig(ctx, d.channel.Channel, d.queueName, d.queueID, gate, logger, cfg)
 		case <-entry.wakeCh:
-			r.processMessagesWithConfig(ctx, d.channel.Channel, d.queueName, d.queueID, gate, logger, cfg)
+		case <-pauseWake:
+		}
+		deadline := r.processMessagesWithConfig(ctx, d.channel.Channel, d.queueName, d.queueID, gate, logger, cfg)
+		if deadline.IsZero() {
+			if timer != nil {
+				timer.Stop()
+			}
+			pauseWake = nil
+		} else {
+			if timer == nil {
+				timer = time.NewTimer(time.Until(deadline))
+			} else {
+				timer.Reset(time.Until(deadline))
+			}
+			pauseWake = timer.C
 		}
 	}
 }
@@ -819,7 +839,7 @@ func (r *RedisSortedSetFlow) processMessages(ctx context.Context, msgChannel cha
 	r.processMessagesWithConfig(ctx, msgChannel, queueName, queueID, gate, logger, cfg)
 }
 
-func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgChannel chan *api.InternalRequest, queueName string, queueID string, gate pipeline.Gate, logger logr.Logger, cfg SortedSetQueueConfig) {
+func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgChannel chan *api.InternalRequest, queueName string, queueID string, gate pipeline.Gate, logger logr.Logger, cfg SortedSetQueueConfig) (earliestPause time.Time) {
 	currentTime := float64(time.Now().Unix())
 
 	budget := gate.Budget(ctx)
@@ -975,9 +995,14 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 		var releases []pipeline.GateReleaseFunc
 		var verdict pipeline.Verdict
 		var poolRefused bool
+		var pauseDeadline time.Time
 		verdict, err = gate.Apply(ctx, ir, &releases)
 		if err == nil && verdict.Action == pipeline.ActionContinue && pg != nil {
-			verdict, err = pg.Apply(ctx, ir, &releases)
+			if timed, ok := pg.(pauseDeadlineGate); ok {
+				verdict, pauseDeadline, err = timed.ApplyWithPauseDeadline(ctx, ir, &releases)
+			} else {
+				verdict, err = pg.Apply(ctx, ir, &releases)
+			}
 			if err != nil || verdict.Action != pipeline.ActionContinue {
 				pipeline.ReleaseGateReleases(releases)
 				releases = nil
@@ -1001,6 +1026,9 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			metrics.RecordGateDecision(reason, queueID, queueName, poolName)
 			// Entry remains pending (peek, not pop): no re-enqueue churn.
 			pipeline.ReleaseGateReleases(releases)
+			if poolRefused && !pauseDeadline.IsZero() && (earliestPause.IsZero() || pauseDeadline.Before(earliestPause)) {
+				earliestPause = pauseDeadline
+			}
 			if poolRefused && canSkip {
 				if refusedPoolKeys == nil {
 					refusedPoolKeys = make(map[string]struct{})
@@ -1086,6 +1114,11 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 		}
 		handled++
 	}
+	return earliestPause
+}
+
+type pauseDeadlineGate interface {
+	ApplyWithPauseDeadline(context.Context, *api.InternalRequest, *[]pipeline.GateReleaseFunc) (pipeline.Verdict, time.Time, error)
 }
 
 // RegisterPreClaimPoolGate registers a worker-pool gate to run together with
