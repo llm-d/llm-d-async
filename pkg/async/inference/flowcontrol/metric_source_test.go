@@ -266,11 +266,15 @@ func TestNewSaturationPromQLSourceFromConfig(t *testing.T) {
 	promConfig := api.Config{Address: "http://localhost:9090"}
 
 	t.Run("DefaultQuery", func(t *testing.T) {
+		// EPP records per-stage prefill and decode series beside the effective
+		// one, and each EPP replica reports its own. The gate reads the first
+		// sample, so the query must reduce them to one value.
 		source, err := NewSaturationPromQLSourceFromConfig(promConfig,
 			map[string]any{"pool": "my-pool"})
 		require.NoError(t, err)
-		require.Contains(t, source.expr, `1 - llm_d_epp_flow_control_pool_saturation{inference_pool="my-pool"}`)
-		require.NotContains(t, source.expr, "namespace")
+		require.Contains(t, source.expr, `1 - max(llm_d_epp_flow_control_pool_saturation{inference_pool="my-pool",stage="effective"})`)
+		require.NotContains(t, source.expr, "namespace=")
+		require.Contains(t, source.expr, `count by(namespace)(llm_d_epp_flow_control_pool_saturation{inference_pool="my-pool",stage="effective"})`)
 	})
 
 	t.Run("RequiresPool", func(t *testing.T) {
@@ -283,7 +287,7 @@ func TestNewSaturationPromQLSourceFromConfig(t *testing.T) {
 		source, err := NewSaturationPromQLSourceFromConfig(promConfig,
 			map[string]any{"pool": "my-pool", "namespace": "prod"})
 		require.NoError(t, err)
-		require.Contains(t, source.expr, `inference_pool="my-pool"`)
-		require.Contains(t, source.expr, `namespace="prod"`)
+		require.Contains(t, source.expr, `1 - max(llm_d_epp_flow_control_pool_saturation{inference_pool="my-pool",namespace="prod",stage="effective"})`)
+		require.NotContains(t, source.expr, "count by(namespace)")
 	})
 }

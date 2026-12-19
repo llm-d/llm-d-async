@@ -176,12 +176,14 @@ The available gate types, at a glance:
 
 - `prometheus-saturation`: Queries Prometheus for a pool saturation metric. The gate closes (returns `0.0`) when saturation ≥ threshold; when open it returns `(1 - saturation) - (1 - threshold)`, i.e. the margin below the threshold.
   - `pool` (**required**): The inference pool name to filter metrics by.
-  - `namespace` (optional): Kubernetes namespace to scope metric queries. Required when multiple namespaces share the same pool name with a shared Prometheus instance.
+  - `namespace` (optional): Kubernetes namespace to scope metric queries. When omitted, the metric must identify a single namespace; otherwise the query returns no samples and the `fallback` applies. Set this explicitly when a shared Prometheus instance contains same-named pools in multiple namespaces.
   - `threshold` (optional): Saturation threshold (0.0-1.0). When saturation >= threshold, budget is 0.0. Default is `0.8`.
   - `fallback` (optional): Fallback **saturation** value (0.0-1.0) used when the metric source returns an error or empty data. Default is `0.0` — i.e. the gate fails **open** (full budget) by default; set `fallback` to `1.0` to fail closed.
 
   **Metric prerequisites:** The primary metric source requires llm-d's flow control plugin to be
   enabled: without it, the EPP flow control metrics will be missing and the gate will always use the fallback value.
+  The gate reads the `stage="effective"` series, the maximum of the prefill and decode saturations, and takes the
+  maximum across EPP replicas. Needs llm-d-router v0.11.0 or later.
 
 - `prometheus-budget`: Cascades three Prometheus metric sources to compute a dispatch budget D,
   using the first that returns a sample:
