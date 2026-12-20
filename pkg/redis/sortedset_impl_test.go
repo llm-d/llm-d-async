@@ -613,6 +613,7 @@ func TestSortedSetFlow_RetryReleasesReservation(t *testing.T) {
 	defer cancel()
 
 	const reqID = "retry-release-1"
+	const deliveryToken uint64 = 7
 	queue := "retry-release-queue"
 
 	flow := &RedisSortedSetFlow{
@@ -623,10 +624,10 @@ func TestSortedSetFlow_RetryReleasesReservation(t *testing.T) {
 		gate:         noopGate(),
 	}
 
-	// Simulate a dispatched request holding a gate reservation (as the dequeue
-	// loop stores after gate.Apply).
+	// Simulate a dispatched request holding a gate reservation (as dispatch
+	// stores it under the request's DeliveryToken).
 	releasedCh := make(chan struct{}, 1)
-	flow.activeReleases.Store(reqID, []pipeline.GateReleaseFunc{
+	flow.activeReleases.Store(deliveryToken, []pipeline.GateReleaseFunc{
 		func() { releasedCh <- struct{}{} },
 	})
 
@@ -635,7 +636,7 @@ func TestSortedSetFlow_RetryReleasesReservation(t *testing.T) {
 	flow.retryChannel <- pipeline.RetryMessage{
 		EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{
 			InternalRequest: api.NewInternalRequest(
-				api.InternalRouting{RetryCount: 1, RequestQueueName: queue},
+				api.InternalRouting{RetryCount: 1, RequestQueueName: queue, DeliveryToken: deliveryToken},
 				&api.RequestMessage{ID: reqID, Created: time.Now().Unix(), Deadline: 9999999999},
 			),
 		},
@@ -649,7 +650,7 @@ func TestSortedSetFlow_RetryReleasesReservation(t *testing.T) {
 		t.Fatal("retry did not release the queue-gate reservation (#311 leak)")
 	}
 
-	if _, held := flow.activeReleases.Load(reqID); held {
+	if _, held := flow.activeReleases.Load(deliveryToken); held {
 		t.Error("reservation still present in activeReleases after retry")
 	}
 }
