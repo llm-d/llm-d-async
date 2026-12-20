@@ -57,6 +57,7 @@ The architecture adheres to the following core principles:
 - [Producer and processor compatibility](docs/compatibility.md): which producer library releases work with which processor releases, and the rules for wire-format changes
 - [SQL Transport Schema Migrations](docs/sql-migrations.md): applying and upgrading the `sql` transport's Postgres schema, writing a migration
 - [Dispatch Gate Reference](docs/dispatch-gates.md): every gate type and its parameters, the budget cascade, sizing `max_concurrency`
+- [Response Feedback Gate](docs/response-feedback.md): per-band concurrency pacing from router HTTP response headers without Prometheus
 - [Request Merge Policy Reference](docs/merge-policies.md)
 - [Request Body Transform Reference](docs/request-body-transforms.md)
 - [Observability](docs/observability.md): Prometheus metrics and OpenTelemetry tracing
@@ -74,7 +75,7 @@ The transport is the message queue backend the processor pulls requests from and
 
 ### Queues, Topics, and Worker Pools
 
-Each queue (Redis) or topic (GCP Pub/Sub) entry in the transport config names the gateway it dispatches to (`igw_base_url`), the request path, an optional inference objective, and the worker pool that serves it (`worker_pool_id`). A worker pool has a fixed number of workers; each worker holds one in-flight request for its full duration, so pool concurrency caps throughput by Little's Law — tune it to your backend's latency/throughput target (see the [Async Processor Operations Guide](https://github.com/llm-d/llm-d/blob/main/docs/operations/async-processor.md)). Multiple queues can share a pool. → [Worker Pools Configuration](docs/deployment.md#worker-pools-configuration)
+Each queue (Redis) or topic (GCP Pub/Sub) entry in the transport config names the gateway it dispatches to (`igw_base_url`), the request path, an optional inference objective, and the worker pool that serves it (`worker_pool_id`). A worker pool has a fixed number of workers; each worker holds one in-flight request for its full duration, so pool concurrency caps throughput by Little's Law — tune it to your backend's latency/throughput target (see the [Async Processor Operations Guide](https://github.com/llm-d/llm-d/blob/main/docs/operations/components/async-processor.md)). Multiple queues can share a pool. → [Worker Pools Configuration](docs/deployment.md#worker-pools-configuration)
 
 ### Dispatch Gates
 
@@ -84,6 +85,8 @@ A gate decides whether a message pulled from the broker may be dispatched right 
 * **Pool-level gates** run directly inside the worker loop to regulate capacity constraints shared by all queues routing to that worker pool. When a pool-level gate returns `ActionWait`, the worker parks in-memory and polls until capacity is available, avoiding broker nack/retry overhead. If the pool-level gate returns `ActionRefuse`, the request is immediately returned to the broker.
 
 Gates come in two flavors: **budget gates** report a fraction of available capacity in [0, 1] (e.g. the `prometheus-*` gates), and **admission gates** issue a per-message verdict — continue, wait, refuse, or drop (e.g. `redis-quota`, `tier-priority-admission`). Combinator gates (`composite`, `wait-on-refuse`) assemble them. → [Dispatch Gate Reference](docs/dispatch-gates.md#dispatch-gate-reference)
+
+The `response-feedback` pool gate is a pre-claim admission gate on `redis-sortedset` (and worker-side on other transports) that adapts per-band concurrency directly from `llm-d-router` HTTP response headers without Prometheus. → [Response Feedback Gate](docs/response-feedback.md)
 
 A request's path through the gates, from broker to result:
 

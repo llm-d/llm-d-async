@@ -473,6 +473,30 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --transform-config-file=/etc/llm-d-async/config/transform-config.json
 
+  - it: should not annotate the pod with a config checksum when no ConfigMap renders
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations
+
+  - it: should annotate the pod with the ConfigMap checksum when workerPools are set
+    set:
+      ap.workerPools:
+        - id: default
+          workers: 8
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: ^[0-9a-f]{64}$
+
+  - it: should annotate the pod with the ConfigMap checksum when only requestMergePolicyConfig is set
+    set:
+      ap.requestMergePolicyConfig:
+        type: random-robin
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: ^[0-9a-f]{64}$
+
   - it: should not render affinity by default
     asserts:
       - isNull:

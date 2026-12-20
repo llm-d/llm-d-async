@@ -18,13 +18,18 @@ package flowcontrol
 
 import (
 	"context"
+	"time"
 
 	"github.com/llm-d/llm-d-async/api"
+	"github.com/llm-d/llm-d-async/internal/feedback"
 	pipeline "github.com/llm-d/llm-d-async/pipeline"
 	"github.com/llm-d/llm-d-async/pkg/metrics"
 )
 
-var _ pipeline.Gate = (*CompositeGate)(nil)
+var (
+	_ pipeline.Gate     = (*CompositeGate)(nil)
+	_ feedback.Observer = (*CompositeGate)(nil)
+)
 
 // CompositeGate combines multiple pipeline.Gates.
 // It returns the minimum budget across all inner Gates.
@@ -41,6 +46,15 @@ func NewCompositeGate(gates ...pipeline.Gate) *CompositeGate {
 func (c *CompositeGate) RetireGateMetrics() {
 	for _, gate := range c.gates {
 		metrics.RetireGateMetrics(gate)
+	}
+}
+
+// ObserveOutcome forwards dispatch feedback to every inner gate that observes outcomes.
+func (c *CompositeGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, outcome feedback.DispatchOutcome) {
+	for _, gate := range c.gates {
+		if obs, ok := gate.(feedback.Observer); ok {
+			obs.ObserveOutcome(msg, sentAt, outcome)
+		}
 	}
 }
 

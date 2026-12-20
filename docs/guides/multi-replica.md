@@ -10,14 +10,15 @@ participating in validation and can tolerate the limitations below.
 |---|---|---|
 | `redis-sortedset` with Valkey 8 | Validation in progress | E2E runs 2–3 replicas, scales during active dispatch, kills a claim owner, and checks simulator dispatches and terminal records by request ID. |
 | `redis-sortedset` with Redis 8 | Validation in progress | The same nightly E2E suite runs against Redis. |
-| `gcp-pubsub` | Unvalidated | Multi-replica load balancing, nack, and redelivery are not covered yet. |
-| `sql` | Unvalidated/experimental | Partition rebalance, handoff, and concurrent startup are not covered yet. |
+| `gcp-pubsub` | Validation in progress | Emulator E2E runs three ready subscribers against one subscription, bounds an active subscriber by its outstanding-message limit, and force-deletes a confirmed owner of an unacked request to verify survivor redelivery and a unique terminal result. The emulator evidence does not establish concurrent load distribution or production-GCP behavior. |
+| `sql` | Validation in progress/experimental | A Postgres-backed store-level test starts three independent connections concurrently on an empty schema, verifies exclusive approximately even partition ownership, bounds in-flight graceful handoff by its configured timeout, and permits crash takeover only after lease expiry with stale-result fencing. Processor/simulator E2E remains unvalidated. |
 | `redis-pubsub` | Unsupported | The transport is deprecated and is intentionally excluded from multi-replica validation. |
 | `prometheus-saturation` | Validation in progress | A representative metric-gate E2E verifies that three replicas leave the full batch pending and unclaimed, then complete it when saturation clears. |
 | `redis` budget | Validation in progress | Every replica observes the same budget key. The value is a normalized per-replica dispatch budget, not an absolute deployment-wide request limit. |
 | `redis-leased-rate` | Validation in progress | Three replicas share one Redis token bucket; the E2E checks a deployment-wide rate, bounded burst, and an explicit deployment-wide pause. |
 | `redis-quota` | Validation in progress | Three replicas share concurrency slots and rate-window admissions for the same attribute value. Scaling replicas does not multiply either limit. |
 | `local-max-concurrency` | Validation in progress | The E2E checks the intentionally local limit at two and three replicas; deployment capacity is `replicas × limit`. |
+| `response-feedback` | Unvalidated | Unit tests (`testing/synctest`) and local Kind checks verify multi-replica window convergence; nightly multi-replica E2E coverage is not added yet. |
 | Other metric gates | Unvalidated | Do not infer an overshoot bound from the representative saturation test. |
 | Metric-gate cache behavior | Validation in progress | A deterministic 1/2/3-replica matrix at two cache TTLs closes one shared signal, holds the admission-opportunity cadence constant, and counts stale-open decisions until each cache expires. A separate endpoint-scrape test quantifies replica-multiplied source load and the cache bound. These are gate-decision measurements, not a production dispatch-rate benchmark. |
 | Cross-replica merge fairness | Validation in progress | Balanced workloads verify early progress with three independent random-robin policies and strong early reserved-tier progress with three independent tier-priority policies. Neither is a global ordering guarantee. |
@@ -38,6 +39,11 @@ That multiplication does not make every gate global:
 
 - `local-max-concurrency` is per replica, so its effective deployment limit is
   `N × max_concurrency`. Scaling a deployment changes that effective limit.
+- `response-feedback` runs per replica with no shared Redis state. Because
+  every replica observes the same router queue delay `q`, their per-band
+  windows converge independently toward equal shares totaling `C + N` (one
+  ready request queued in the router per replica; see
+  [Response Feedback Gate](../response-feedback.md)).
 - `redis-leased-rate` and `redis-quota` keep their counters in Redis. Replicas
   using the same control/state or quota keys therefore share one absolute
   rate, burst, concurrency, or rate-window limit. Scaling replicas does not
@@ -127,12 +133,29 @@ failure, or larger production topologies. A PDB constrains voluntary eviction;
 it does not place replicas on separate nodes, so production deployments also
 need an explicit topology-spread or anti-affinity policy.
 
+The Pub/Sub emulator E2E adds transport-specific evidence: three ready replicas
+can share one subscription and complete a backlog without duplicate terminal
+records, while an active subscriber stays at its `batch_size`
+`MaxOutstandingMessages` limit below its worker capacity. A separate scenario
+observes one request in flight on its exact owner before force-deleting that
+pod, then verifies redelivery to a live subscriber without a duplicate terminal
+record. The emulator concentrated held work on one subscriber, so this evidence
+does not establish concurrent load distribution and does not replace a
+production-GCP run.
+
+The experimental SQL transport is also exercised with three independent stores
+sharing one Postgres schema, matching separate processor connection pools. The
+store-level test covers concurrent migrations, 1-to-3 partition rebalance, a
+bounded in-flight 3-to-2 handoff with redelivery and stale-owner fencing, and
+takeover of an in-flight request after the dead owner's lease expires. It does
+not exercise the full processor/simulator path, remains experimental, and is
+not yet a production support claim.
+
 ## Metrics aggregation
 
-In-process gauges such as queue depth, gate waiting, in-flight requests, and
-worker limits describe one replica and generally need `sum()` for a deployment
-total. A broker backlog is observed independently by every replica; summing it
-would multiply the same broker value by the replica count. Until the metric is
-made single-writer or gains a replica-independent aggregation contract, use a
-de-duplicating aggregation such as `max()` for replicas observing the same
-queue.
+The complete [multi-replica metrics aggregation contract](../metrics-aggregation.md)
+classifies every public metric family and provides PromQL examples. In-process
+gauges such as queue depth, gate waiting, in-flight requests, and worker limits
+need `sum()` for a deployment total. Broker backlog and deadline proximity are
+replicated observations of shared queue state and must be deduplicated rather
+than summed.

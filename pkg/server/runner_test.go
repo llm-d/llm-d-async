@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/llm-d/llm-d-async/api"
+	"github.com/llm-d/llm-d-async/internal/feedback"
 	"github.com/llm-d/llm-d-async/pipeline"
 	"github.com/llm-d/llm-d-async/pkg/asyncworker"
 	"github.com/llm-d/llm-d-async/pkg/metrics"
@@ -388,5 +390,48 @@ func TestGateWaitTimeoutOption(t *testing.T) {
 	opts.Worker.GateWaitTimeout = -time.Second
 	if err := opts.Validate(); err == nil || !strings.Contains(err.Error(), "--gate-wait-timeout must be non-negative") {
 		t.Fatalf("Validate() error = %v, want negative gate-wait-timeout error", err)
+	}
+}
+
+type stubFeedbackObserver struct {
+	observed []feedback.DispatchOutcome
+}
+
+var _ feedback.Observer = (*stubFeedbackObserver)(nil)
+
+func (s *stubFeedbackObserver) ObserveOutcome(_ *api.InternalRequest, _ time.Time, out feedback.DispatchOutcome) {
+	s.observed = append(s.observed, out)
+}
+
+func TestObserveOnlyGatePassesApplyRefusesWhenPausedAndForwardsOutcome(t *testing.T) {
+	obs := &stubFeedbackObserver{}
+	paused := false
+	g := observeOnlyGate{obs: obs, isPaused: func(*api.InternalRequest) bool { return paused }}
+
+	if got := g.Budget(t.Context()); got != 1.0 {
+		t.Fatalf("Budget() = %v, want 1.0", got)
+	}
+	var rels []pipeline.GateReleaseFunc
+	v, err := g.Apply(t.Context(), nil, &rels)
+	if err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if v.Action != pipeline.ActionContinue || len(rels) != 0 {
+		t.Fatalf("Apply() = (%v, len(rels)=%d), want (ActionContinue, 0)", v.Action, len(rels))
+	}
+
+	paused = true
+	v, err = g.Apply(t.Context(), nil, &rels)
+	if err != nil {
+		t.Fatalf("Apply() while paused error = %v", err)
+	}
+	if v.Action != pipeline.ActionRefuse || v.Reason != metrics.ReasonGateClosed || len(rels) != 0 {
+		t.Fatalf("Apply() while paused = (%v, reason=%q, len(rels)=%d), want (ActionRefuse, %q, 0)", v.Action, v.Reason, len(rels), metrics.ReasonGateClosed)
+	}
+
+	want := feedback.DispatchOutcome{StatusCode: 200, QueueDuration: 150 * time.Millisecond, Duration: time.Second}
+	g.ObserveOutcome(nil, time.Now(), want)
+	if len(obs.observed) != 1 || obs.observed[0] != want {
+		t.Fatalf("observed = %+v, want [%+v]", obs.observed, want)
 	}
 }

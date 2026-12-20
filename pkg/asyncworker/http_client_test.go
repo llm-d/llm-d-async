@@ -655,3 +655,52 @@ func TestSendRequest_oversizedBodyWithReadError(t *testing.T) {
 		t.Errorf("err = %v (category %s), want the non-retryable size error", err, ce.Category())
 	}
 }
+
+func TestSendRequest_FlowQueueDuration(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		headerVal    string
+		setHeader    bool
+		prefixes     []string
+		wantDuration time.Duration
+		wantHeader   bool
+	}{
+		{name: "positive_ms_not_forwarded_by_default", headerVal: " 250 ", setHeader: true, wantDuration: 250 * time.Millisecond},
+		{name: "positive_ms_forwarded_with_matching_prefix", headerVal: " 250 ", setHeader: true, prefixes: []string{"x-llm-d-"}, wantDuration: 250 * time.Millisecond, wantHeader: true},
+		{name: "zero_ms", headerVal: "0", setHeader: true, wantDuration: 0},
+		{name: "negative_ignored", headerVal: "-5", setHeader: true, wantDuration: 0},
+		{name: "overflow_ignored", headerVal: "9223372036854775807", setHeader: true, wantDuration: 0},
+		{name: "invalid_ignored", headerVal: "abc", setHeader: true, wantDuration: 0},
+		{name: "absent", setHeader: false, wantDuration: 0},
+		{name: "absent_with_matching_prefix", setHeader: false, prefixes: []string{"x-llm-d-"}, wantDuration: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts []HTTPClientOption
+			if len(tc.prefixes) > 0 {
+				opts = append(opts, WithResultHeaderPrefixes(tc.prefixes...))
+			}
+			client := NewHTTPInferenceClient(NewTestClient(func(*http.Request) (*http.Response, error) {
+				h := make(http.Header)
+				if tc.setHeader {
+					h.Set(asyncapi.FlowQueueDurationHeader, tc.headerVal)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(bytes.NewBufferString(`{"ok":true}`)),
+					Header:     h,
+				}, nil
+			}), opts...)
+			resp, err := client.SendRequest(t.Context(), "http://localhost/v1/completions", nil, []byte(`{}`))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if resp.FlowQueueDuration != tc.wantDuration {
+				t.Errorf("FlowQueueDuration = %v, want %v", resp.FlowQueueDuration, tc.wantDuration)
+			}
+			_, forwarded := resp.Headers[asyncapi.FlowQueueDurationHeader]
+			if forwarded != tc.wantHeader {
+				t.Errorf("FlowQueueDurationHeader forwarded = %v, want %v (headers: %v)", forwarded, tc.wantHeader, resp.Headers)
+			}
+		})
+	}
+}

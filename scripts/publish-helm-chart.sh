@@ -46,6 +46,20 @@ helm package charts/llm-d-async -d release/
 (cd release && sha256sum "llm-d-async-${VERSION}.tgz" >> SHA256SUMS && cat SHA256SUMS)
 
 printf '%s' "${GITHUB_TOKEN}" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
-helm push "release/llm-d-async-${VERSION}.tgz" "${HELM_OCI_REGISTRY}"
+# Retry helm push to absorb transient GHCR OCI eventual-consistency errors
+# (e.g. `failed to perform "Tag" on destination: sha256:...: not found`).
+max_attempts=3
+for attempt in $(seq 1 "${max_attempts}"); do
+  if helm push "release/llm-d-async-${VERSION}.tgz" "${HELM_OCI_REGISTRY}"; then
+    break
+  fi
+  if [[ "${attempt}" -eq "${max_attempts}" ]]; then
+    echo "ERROR: helm push failed after ${max_attempts} attempts" >&2
+    exit 1
+  fi
+  delay=$((attempt * 5))
+  echo "helm push attempt ${attempt}/${max_attempts} failed; retrying in ${delay}s..." >&2
+  sleep "${delay}"
+done
 
 echo "Helm chart published: ${HELM_OCI_REGISTRY}/llm-d-async:${VERSION}"
