@@ -75,6 +75,15 @@ func DetachedContext(ctx context.Context, name string) (context.Context, trace.S
 	return StartSpan(bgCtx, name, trace.WithLinks(links...))
 }
 
+// ServiceName returns the service name of the processor's traces and logs:
+// OTEL_SERVICE_NAME, or "llm-d-async" when it is unset.
+func ServiceName() string {
+	if name := os.Getenv("OTEL_SERVICE_NAME"); name != "" {
+		return name
+	}
+	return defaultServiceName
+}
+
 // InitTracer sets up an OpenTelemetry TracerProvider with an OTLP gRPC exporter.
 // It reads the endpoint from the OTEL_EXPORTER_OTLP_ENDPOINT environment variable.
 // If the endpoint is not set, tracing is disabled and a no-op shutdown function is returned.
@@ -86,10 +95,7 @@ func InitTracer(ctx context.Context) (shutdown func(context.Context) error, err 
 		return func(context.Context) error { return nil }, nil
 	}
 
-	serviceName := os.Getenv("OTEL_SERVICE_NAME")
-	if serviceName == "" {
-		serviceName = defaultServiceName
-	}
+	serviceName := ServiceName()
 
 	exporter, err := otlptracegrpc.New(ctx)
 	if err != nil {

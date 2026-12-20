@@ -435,3 +435,12 @@ func TestObserveOnlyGatePassesApplyRefusesWhenPausedAndForwardsOutcome(t *testin
 		t.Fatalf("observed = %+v, want [%+v]", obs.observed, want)
 	}
 }
+
+func TestOTelJSONLogsOption(t *testing.T) {
+	if NewOptions().Observability.OTelJSONLogs {
+		t.Fatal("OpenTelemetry JSON logs are on by default")
+	}
+	if !newTestOptions(t, "--otel-json-logs").Observability.OTelJSONLogs {
+		t.Fatal("--otel-json-logs did not turn OpenTelemetry JSON logs on")
+	}
+}
