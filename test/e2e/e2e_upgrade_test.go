@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,8 +23,11 @@ const (
 	upgradeDeployment   = "upgrade-llm-d-async"
 	upgradeRequestQueue = "upgrade-request-sortedset"
 	upgradeResultQueue  = "upgrade-result-list"
-	// publishedChart is where each release tag publishes the chart (#340).
+	// Each vX.Y.Z tag of releaseRepo publishes the chart to publishedChart
+	// and the image to releaseImage, both under the tag's name.
+	releaseRepo    = "https://github.com/llm-d/llm-d-async"
 	publishedChart = "oci://ghcr.io/llm-d/charts/llm-d-async"
+	releaseImage   = "ghcr.io/llm-d/llm-d-async"
 )
 
 // The single-replica processor goes from the previous release to the build
@@ -29,7 +35,9 @@ const (
 // arriving. Both steps run the chart's default rolling update, so the old and
 // the new pod share the queue for a while, and the simulator latency keeps a
 // request in flight when the old pod is told to stop. The previous release is
-// the newest published chart version; PREVIOUS_RELEASE (e.g. v1.1.0) pins one.
+// the newest vX.Y.Z tag of releaseRepo, installed from its published chart;
+// PREVIOUS_VERSION (e.g. v1.0.0) picks another release and PREVIOUS_CHART
+// another chart, such as a local checkout of that tag's charts/llm-d-async.
 var _ = ginkgo.Describe("Processor upgrade from the previous release", ginkgo.Ordered, func() {
 	var (
 		ctx       context.Context
@@ -38,14 +46,21 @@ var _ = ginkgo.Describe("Processor upgrade from the previous release", ginkgo.Or
 
 	ginkgo.BeforeAll(func() {
 		ctx = context.Background()
-		var prevVersion string
-		prevVersion, prevImage = previousRelease()
+		prevVersion := previousVersion()
+		prevChart := publishedChart
+		if chart := os.Getenv("PREVIOUS_CHART"); chart != "" {
+			prevChart = chart
+		}
+		prevImage = releaseImage + ":" + prevVersion
 		pullIfMissing(prevImage)
 		kindLoadImage(prevImage)
 
 		clearQueueState(ctx, upgradeRequestQueue, upgradeResultQueue)
-		runHelm("upgrade", "--install", upgradeRelease, publishedChart, "--version", prevVersion,
-			"-f", helmValuesDir+"/upgrade.yaml", "-n", nsName, "--wait", "--timeout=120s")
+		// helm ignores --version for a local chart; the image is set either way.
+		runHelm("upgrade", "--install", upgradeRelease, prevChart, "--version", prevVersion,
+			"-f", helmValuesDir+"/upgrade.yaml",
+			"--set", "ap.image.repository="+releaseImage, "--set", "ap.image.tag="+prevVersion,
+			"-n", nsName, "--wait", "--timeout=120s")
 		ginkgo.DeferCleanup(func() {
 			runHelm("uninstall", upgradeRelease, "-n", nsName, "--wait")
 			clearQueueState(ctx, upgradeRequestQueue, upgradeResultQueue)
@@ -112,30 +127,42 @@ var _ = ginkgo.Describe("Processor upgrade from the previous release", ginkgo.Or
 	})
 })
 
-// previousRelease returns the chart version and the image of the release to
-// upgrade from: PREVIOUS_RELEASE when set, else the newest published version.
-func previousRelease() (string, string) {
-	args := []string{"show", "chart", publishedChart}
-	if v := os.Getenv("PREVIOUS_RELEASE"); v != "" {
-		args = append(args, "--version", v)
+// previousVersion returns PREVIOUS_VERSION when set, else the newest vX.Y.Z
+// tag of releaseRepo. Helm cannot pick the version itself: without --version
+// it only considers strict semver tags, and every published tag starts with v.
+func previousVersion() string {
+	if v := os.Getenv("PREVIOUS_VERSION"); v != "" {
+		return v
 	}
-	var version, appVersion string
-	for _, line := range strings.Split(string(runHelm(args...)), "\n") {
-		key, value, ok := strings.Cut(line, ":")
-		if !ok {
+	out, err := exec.Command("git", "ls-remote", "--tags", "--refs", releaseRepo).Output()
+	version, ok := newestRelease(strings.Fields(string(out)))
+	if err != nil || !ok {
+		ginkgo.Fail(fmt.Sprintf("no previous release: no vX.Y.Z tag in %s (git ls-remote: %v); set PREVIOUS_VERSION", releaseRepo, err), 1)
+	}
+	return version
+}
+
+var releaseTag = regexp.MustCompile(`^refs/tags/(v(\d+)\.(\d+)\.(\d+))$`)
+
+// newestRelease returns the highest vX.Y.Z tag among the given refs. Release
+// candidates and other pre-release tags do not count.
+func newestRelease(refs []string) (string, bool) {
+	var newest string
+	var newestNum []int
+	for _, ref := range refs {
+		m := releaseTag.FindStringSubmatch(ref)
+		if m == nil {
 			continue
 		}
-		value = strings.Trim(strings.TrimSpace(value), `"'`)
-		switch key {
-		case "version":
-			version = value
-		case "appVersion":
-			appVersion = value
+		num := make([]int, 3)
+		for i := range num {
+			num[i], _ = strconv.Atoi(m[i+2])
+		}
+		if newest == "" || slices.Compare(num, newestNum) > 0 {
+			newest, newestNum = m[1], num
 		}
 	}
-	gomega.ExpectWithOffset(1, version).NotTo(gomega.BeEmpty(), "version of %s", publishedChart)
-	gomega.ExpectWithOffset(1, appVersion).NotTo(gomega.BeEmpty(), "appVersion of %s", publishedChart)
-	return version, "ghcr.io/llm-d/llm-d-async:" + appVersion
+	return newest, newest != ""
 }
 
 // runHelm runs one helm command against the Kind cluster and returns its output.
