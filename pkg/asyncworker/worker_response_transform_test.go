@@ -674,23 +674,31 @@ func TestWorker_ResponseTransformRecordsTokensOnlyOnSuccess(t *testing.T) {
 		}
 	}
 
+	tokenCount := func(queueID, tokenType string) float64 {
+		return testutil.ToFloat64(metrics.Tokens.WithLabelValues(queueID, queueID, "pool-tokens", tokenType))
+	}
+
 	// Failing transform: tokens must not be recorded.
 	const failQ = "resp-tokens-fail"
+	failInBefore := tokenCount(failQ, "input")
+	failOutBefore := tokenCount(failQ, "output")
 	runWithQueue(t, failQ, &testResponseTransform{err: errors.New("boom")})
-	if got := testutil.ToFloat64(metrics.Tokens.WithLabelValues(failQ, failQ, "pool-tokens", "input")); got != 0 {
+	if got := tokenCount(failQ, "input") - failInBefore; got != 0 {
 		t.Errorf("failed transform recorded %v input tokens, want 0", got)
 	}
-	if got := testutil.ToFloat64(metrics.Tokens.WithLabelValues(failQ, failQ, "pool-tokens", "output")); got != 0 {
+	if got := tokenCount(failQ, "output") - failOutBefore; got != 0 {
 		t.Errorf("failed transform recorded %v output tokens, want 0", got)
 	}
 
 	// Succeeding transform that rewrites away the usage object: original tokens must be recorded once.
 	const okQ = "resp-tokens-ok"
+	okInBefore := tokenCount(okQ, "input")
+	okOutBefore := tokenCount(okQ, "output")
 	runWithQueue(t, okQ, &testResponseTransform{handled: true, body: []byte(`{"rewritten":true}`)})
-	if got := testutil.ToFloat64(metrics.Tokens.WithLabelValues(okQ, okQ, "pool-tokens", "input")); got != 111 {
+	if got := tokenCount(okQ, "input") - okInBefore; got != 111 {
 		t.Errorf("succeeded transform recorded %v input tokens, want 111", got)
 	}
-	if got := testutil.ToFloat64(metrics.Tokens.WithLabelValues(okQ, okQ, "pool-tokens", "output")); got != 222 {
+	if got := tokenCount(okQ, "output") - okOutBefore; got != 222 {
 		t.Errorf("succeeded transform recorded %v output tokens, want 222", got)
 	}
 }
