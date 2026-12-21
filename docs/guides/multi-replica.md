@@ -1,28 +1,30 @@
 # Multi-replica deployments
 
-Multi-replica Async Processor deployments are under validation and are not yet
-a generally supported production configuration. Use one replica unless you are
-participating in validation and can tolerate the limitations below.
+Multi-replica Async Processor deployments are supported with the Redis sorted
+set transport on standalone Redis 8 and Valkey 8, subject to the gate and
+ordering semantics below. GCP Pub/Sub and SQL remain experimental multi-replica
+configurations. Deprecated Redis Pub/Sub is unsupported with more than one
+replica.
 
-## Current validation matrix
+## Support matrix
 
-| Area | Status | Current coverage |
+| Area | Status | Coverage |
 |---|---|---|
-| `redis-sortedset` with Valkey 8 | Validation in progress | E2E runs 2–3 replicas, scales during active dispatch, kills a claim owner, and checks simulator dispatches and terminal records by request ID. |
-| `redis-sortedset` with Redis 8 | Validation in progress | The same nightly E2E suite runs against Redis. |
-| `gcp-pubsub` | Validation in progress | Emulator E2E runs three ready subscribers against one subscription, bounds an active subscriber by its outstanding-message limit, and force-deletes a confirmed owner of an unacked request to verify survivor redelivery and a unique terminal result. The emulator evidence does not establish concurrent load distribution or production-GCP behavior. |
-| `sql` | Validation in progress/experimental | A Postgres-backed store-level test starts three independent connections concurrently on an empty schema, verifies exclusive approximately even partition ownership, bounds in-flight graceful handoff by its configured timeout, and permits crash takeover only after lease expiry with stale-result fencing. Processor/simulator E2E remains unvalidated. |
+| `redis-sortedset` with standalone Valkey 8 | Supported | Nightly E2E runs 2–3 replicas, scales during active dispatch, kills a claim owner, exercises same-build rolling replacement and node drain, and checks simulator dispatches and terminal records by request ID. Redis Cluster and Sentinel are not covered. |
+| `redis-sortedset` with standalone Redis 8 | Supported | The same nightly E2E suite runs against Redis. Redis Cluster and Sentinel are not covered. |
+| `gcp-pubsub` | Experimental | Emulator E2E runs three ready subscribers against one subscription, bounds an active subscriber by its outstanding-message limit, and force-deletes a confirmed owner of an unacked request to verify survivor redelivery and a unique terminal result. Concurrent load distribution and production GCP are not covered. |
+| `sql` | Experimental | A Postgres-backed store-level test starts three independent connections concurrently on an empty schema, verifies exclusive approximately even partition ownership, bounds in-flight graceful handoff by its configured timeout, and permits crash takeover only after lease expiry with stale-result fencing. Processor/simulator E2E remains unvalidated. |
 | `redis-pubsub` | Unsupported | The transport is deprecated and is intentionally excluded from multi-replica validation. |
-| `prometheus-saturation` | Validation in progress | A representative metric-gate E2E verifies that three replicas leave the full batch pending and unclaimed, then complete it when saturation clears. |
-| `redis` budget | Validation in progress | Every replica observes the same budget key. The value is a normalized per-replica dispatch budget, not an absolute deployment-wide request limit. |
-| `redis-leased-rate` | Validation in progress | Three replicas share one Redis token bucket; the E2E checks a deployment-wide rate, bounded burst, and an explicit deployment-wide pause. |
-| `redis-quota` | Validation in progress | Three replicas share concurrency slots and rate-window admissions for the same attribute value. Scaling replicas does not multiply either limit. |
-| `local-max-concurrency` | Validation in progress | The E2E checks the intentionally local limit at two and three replicas; deployment capacity is `replicas × limit`. |
-| `response-feedback` | Unvalidated | Unit tests (`testing/synctest`) and local Kind checks verify multi-replica window convergence; nightly multi-replica E2E coverage is not added yet. |
-| Other metric gates | Unvalidated | Do not infer an overshoot bound from the representative saturation test. |
-| Metric-gate cache behavior | Validation in progress | A deterministic 1/2/3-replica matrix at two cache TTLs closes one shared signal, holds the admission-opportunity cadence constant, and counts stale-open decisions until each cache expires. A separate endpoint-scrape test quantifies replica-multiplied source load and the cache bound. These are gate-decision measurements, not a production dispatch-rate benchmark. |
-| Cross-replica merge fairness | Validation in progress | Balanced workloads verify early progress with three independent random-robin policies and strong early reserved-tier progress with three independent tier-priority policies. Neither is a global ordering guarantee. |
-| Other shared gates | Unvalidated | Do not infer support from the representative saturation and cache tests. |
+| `redis` budget | Supported | Every replica applies the same normalized budget to local dequeue capacity; it is not an absolute deployment-wide request limit. |
+| `redis-leased-rate` | Supported | Three replicas share one Redis token bucket; aggregate rate, bounded burst, and deployment-wide pause are covered by E2E. |
+| `redis-quota` | Supported | Three replicas share concurrency slots and rate-window admissions. Scaling replicas does not multiply either limit. |
+| `sql-quota` | Experimental | The gate shares exact counters through Postgres, but multi-replica processor E2E is not covered. |
+| `local-max-concurrency` | Supported | The limit is per replica, so deployment capacity is `replicas × limit`. |
+| `response-feedback` | Experimental | Unit tests (`testing/synctest`) and local Kind checks verify multi-replica window convergence; nightly multi-replica E2E coverage is not added yet. |
+| `prometheus-saturation` | Supported with cache semantics | Three replicas stop and resume together, but independent caches can admit stale-open work until their TTL expires. |
+| Other metric gates | Experimental | Cache tests characterize stale-open decisions and endpoint-scrape load but do not establish a workload-independent production overshoot bound. |
+| Random-robin and tier-priority fairness | Supported per replica | Three-replica E2E verifies early progress without claiming global ordering or an exact deployment-wide ratio. |
+| Metrics aggregation | Supported | Process-local series are summed; replicated observations of shared queue state are deduplicated. |
 
 The chart defaults to one replica. For a validated transport configuration,
 set the replica count and optional disruption budget explicitly:
@@ -145,12 +147,13 @@ The Redis/Valkey E2E exercises these invariants:
    ready replicas. The drain completes, and every tracked request completes
    successfully exactly once.
 
-These checks establish focused Redis/Valkey evidence. They do not yet cover
-cross-version upgrades or rollback compatibility, involuntary node failure, or
-larger production topologies. A PDB constrains voluntary eviction; it does not
-guarantee that replicas run on separate nodes. The chart's soft topology spread
-is a placement preference, so deployments that require failure-domain
-separation need a stricter topology-spread or anti-affinity policy.
+These checks establish Redis/Valkey support for same-build scaling and
+disruption. They do not cover cross-version upgrades or rollback compatibility,
+involuntary node failure, or larger production topologies. A PDB constrains
+voluntary eviction; it does not guarantee that replicas run on separate nodes.
+The chart's soft topology spread is a placement preference, so deployments that
+require failure-domain separation need a stricter topology-spread or
+anti-affinity policy.
 
 The Pub/Sub emulator E2E adds transport-specific evidence: three ready replicas
 can share one subscription and complete a backlog without duplicate terminal

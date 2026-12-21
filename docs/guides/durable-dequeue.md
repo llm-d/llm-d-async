@@ -95,11 +95,12 @@ Tuning is via `transport-config` JSON (`claim_lease_ttl_seconds` / `claim_reclai
   queued requests live in Redis; run it with AOF (`appendonly
   yes`, e.g. `appendfsync everysec`) and/or replication. Without persistence a
   Redis restart reintroduces a loss window this feature cannot close.
-- Atomic claims are designed to let multiple Async replicas share one queue,
-  prevent concurrent dispatch of one claim, and hand abandoned work to a
-  survivor after lease expiry. Multi-replica deployment is still being
-  validated and is not yet a generally supported configuration; see the
-  [multi-replica guide](multi-replica.md).
+- Atomic claims let multiple Async replicas share one queue, prevent concurrent
+  dispatch of one claim, and hand abandoned work to a survivor after lease
+  expiry. Multi-replica deployments using `redis-sortedset` are supported on
+  standalone Redis 8 and Valkey 8; see the
+  [multi-replica guide](multi-replica.md) for gate, ordering, and topology
+  limits.
 - Rolling upgrades are safe for the pending format, but during the mixed-fleet
   window old instances still run destructive `ZPOPMIN` and can still lose
   requests until the rollout completes.
