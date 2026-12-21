@@ -10,6 +10,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,13 +97,54 @@ func generateTestCert(t *testing.T, dir string) (caPath, certPath, keyPath strin
 	return caPath, certPath, keyPath
 }
 
-func TestBuildTLSConfig_noFlags(t *testing.T) {
+func TestBuildTLSConfig_defaultsToTLS13(t *testing.T) {
 	cfg, err := buildTLSConfig(TLSConfig{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	if cfg == nil || cfg.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("unexpected TLS config: %+v", cfg)
+	}
+}
+
+func TestInitInferenceClientDefaultsToHTTP2(t *testing.T) {
+	protos := make(chan string, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case protos <- r.Proto:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	client, err := initInferenceClient(TLSConfig{InsecureSkipVerify: true}, 1, WorkerConfig{})
+	if err != nil {
+		t.Fatalf("initInferenceClient() error = %v", err)
+	}
+	if _, err := client.SendRequest(context.Background(), server.URL, nil, []byte(`{}`)); err != nil {
+		t.Fatalf("SendRequest() error = %v", err)
+	}
+
+	select {
+	case proto := <-protos:
+		if proto != "HTTP/2.0" {
+			t.Fatalf("request protocol = %q, want HTTP/2.0", proto)
+		}
+	default:
+		t.Fatal("test server did not receive a request")
+	}
+}
+
+func TestBuildTLSConfig_TLS12Override(t *testing.T) {
+	cfg, err := buildTLSConfig(TLSConfig{MinVersion: "1.2"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if cfg != nil {
-		t.Error("expected nil config when no TLS flags are set")
+		t.Errorf("expected default transport TLS settings for explicit TLS 1.2, got %+v", cfg)
 	}
 }
 
@@ -138,8 +181,8 @@ func TestBuildTLSConfig_caCertOnly(t *testing.T) {
 	if cfg.RootCAs == nil {
 		t.Error("expected RootCAs to be populated")
 	}
-	if cfg.MinVersion != tls.VersionTLS12 {
-		t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tls.VersionTLS12)
+	if cfg.MinVersion != tls.VersionTLS13 {
+		t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tls.VersionTLS13)
 	}
 	if len(cfg.Certificates) != 0 {
 		t.Errorf("expected no client certificates, got %d", len(cfg.Certificates))
@@ -192,8 +235,8 @@ func TestBuildTLSConfig_insecureSkipVerify(t *testing.T) {
 	if !cfg.InsecureSkipVerify {
 		t.Error("expected InsecureSkipVerify to be true")
 	}
-	if cfg.MinVersion != tls.VersionTLS12 {
-		t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tls.VersionTLS12)
+	if cfg.MinVersion != tls.VersionTLS13 {
+		t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tls.VersionTLS13)
 	}
 }
 
@@ -433,5 +476,17 @@ func TestObserveOnlyGatePassesApplyRefusesWhenPausedAndForwardsOutcome(t *testin
 	g.ObserveOutcome(nil, time.Now(), want)
 	if len(obs.observed) != 1 || obs.observed[0] != want {
 		t.Fatalf("observed = %+v, want [%+v]", obs.observed, want)
+	}
+}
+
+func TestTLSMinVersionOption(t *testing.T) {
+	opts := NewOptions()
+	if opts.TLS.MinVersion != "1.3" {
+		t.Fatalf("default TLS minimum version = %q, want %q", opts.TLS.MinVersion, "1.3")
+	}
+	opts.RedisConnection.URL = "redis://localhost:6379"
+	opts.TLS.MinVersion = "1.1"
+	if err := opts.Validate(); err == nil || !strings.Contains(err.Error(), "--tls-min-version") {
+		t.Fatalf("Validate() error = %v, want tls-min-version error", err)
 	}
 }
