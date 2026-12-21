@@ -6,9 +6,9 @@ ordering semantics below. GCP Pub/Sub and SQL remain experimental multi-replica
 configurations. Deprecated Redis Pub/Sub is unsupported with more than one
 replica.
 
-## Current validation matrix
+## Support matrix
 
-| Area | Status | Current coverage |
+| Area | Status | Coverage |
 |---|---|---|
 | `redis-sortedset` with standalone Valkey 8 | Supported | Nightly E2E runs 2–3 replicas, scales during active dispatch, kills a claim owner, exercises same-build rolling replacement and node drain, and checks simulator dispatches and terminal records by request ID. Redis Cluster and Sentinel are not covered. |
 | `redis-sortedset` with standalone Redis 8 | Supported | The same nightly E2E suite runs against Redis. Redis Cluster and Sentinel are not covered. |
