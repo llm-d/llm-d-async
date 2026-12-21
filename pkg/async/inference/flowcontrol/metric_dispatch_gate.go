@@ -42,14 +42,11 @@ func (g *gateMetrics) setMetricIdentity(cfg pipeline.GateConfig, index string) {
 }
 
 func (g *gateMetrics) recordReading(value, threshold float64, available bool) {
-	owner := g.readings.Owner
-	pool := g.readings.InferencePool
-	if available {
-		metrics.SetGateMetricValue(value, threshold, owner.QueueID, owner.QueueName, owner.WorkerPoolID, pool)
-	}
-	metrics.SetGateMetricSourceAvailable(available, owner.QueueID, owner.QueueName, owner.WorkerPoolID, pool)
 	g.readings.Record(value, threshold, available)
 }
+
+// GateInstance exposes the lifecycle of the queue's labelled series.
+func (g *gateMetrics) GateInstance() *metrics.GateInstanceMetrics { return &g.readings }
 
 // RetireGateMetrics removes this gate's per-instance series.
 func (g *gateMetrics) RetireGateMetrics() {

@@ -30,6 +30,8 @@ The transport (message queue) is selected with `--transport` and configured with
 
 Queue hot reload is enabled with `--transport redis-sortedset --transport-config-file FILE --transport-config-watch-interval INTERVAL`. Only `queues` may change; URL, retry/result queue names, polling, batch, tracing, and any other transport fields are rejected until restart. An empty `queues` array drains all queues, and queues may be added again by a later reload. Inline `--transport-config` and deprecated per-backend queue configuration do not support hot reload.
 
+Editing a queue with the same ID preserves its gate given an unchanged gate configuration and unchanged inherited pool. A `redis-leased-rate` gate with an omitted or empty `pool_id` follows the queue’s worker pool. In-flight requests count toward the new `local-max-concurrency` limit until they finish or retry, even when the gating mode changes.
+
 **`sql`:**
 ```json
 {

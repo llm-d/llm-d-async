@@ -43,10 +43,15 @@ func NewCompositeGate(gates ...pipeline.Gate) *CompositeGate {
 	return &CompositeGate{gates: gates}
 }
 
-func (c *CompositeGate) RetireGateMetrics() {
+// VisitChildren lets a queue bind reload state to nested gates.
+func (c *CompositeGate) VisitChildren(visit func(pipeline.Gate)) {
 	for _, gate := range c.gates {
-		metrics.RetireGateMetrics(gate)
+		visit(gate)
 	}
+}
+
+func (c *CompositeGate) RetireGateMetrics() {
+	c.VisitChildren(metrics.RetireGateMetrics)
 }
 
 // ObserveOutcome forwards dispatch feedback to every inner gate that observes outcomes.
