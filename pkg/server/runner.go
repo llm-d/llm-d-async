@@ -421,6 +421,7 @@ func initInferenceClient(tlsCfg TLSConfig, totalConcurrency int, worker WorkerCo
 		MaxIdleConnsPerHost: totalConcurrency,
 		IdleConnTimeout:     90 * time.Second,
 		TLSClientConfig:     tlsConfig,
+		ForceAttemptHTTP2:   true,
 	}
 	inferenceHTTPClient := &http.Client{Transport: otelhttp.NewTransport(inferenceTransport,
 		otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {

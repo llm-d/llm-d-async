@@ -171,7 +171,7 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.TLS.Cert, "tls-cert", o.TLS.Cert, "Path to client certificate file (PEM) for mTLS")
 	fs.StringVar(&o.TLS.Key, "tls-key", o.TLS.Key, "Path to client key file (PEM) for mTLS")
 	fs.BoolVar(&o.TLS.InsecureSkipVerify, "tls-insecure-skip-verify", o.TLS.InsecureSkipVerify, "Skip TLS certificate verification (dev/test only)")
-	fs.StringVar(&o.TLS.MinVersion, "tls-min-version", o.TLS.MinVersion, "Minimum TLS version for inference gateway, Redis, and SQL connections (1.2 or 1.3)")
+	fs.StringVar(&o.TLS.MinVersion, "tls-min-version", o.TLS.MinVersion, "Minimum TLS version for the inference gateway, Redis/Valkey, and PostgreSQL (1.2 or 1.3)")
 
 	fs.StringVar(&o.TransformConfigFile, "transform-config-file", o.TransformConfigFile, "Path to the body-transform plugins configuration JSON file (object with a requestTransforms array; empty disables transforms)")
 

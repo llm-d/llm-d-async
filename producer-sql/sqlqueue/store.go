@@ -125,12 +125,10 @@ func setTLSMinVersion(cfg *pgx.ConnConfig, version uint16) error {
 		return err
 	}
 	if cfg.TLSConfig != nil {
-		cfg.TLSConfig = cfg.TLSConfig.Clone()
 		cfg.TLSConfig.MinVersion = version
 	}
 	for _, fallback := range cfg.Fallbacks {
 		if fallback.TLSConfig != nil {
-			fallback.TLSConfig = fallback.TLSConfig.Clone()
 			fallback.TLSConfig.MinVersion = version
 		}
 	}
@@ -144,14 +142,14 @@ func rejectPlaintextFallback(cfg *pgx.ConnConfig, version uint16) error {
 	if cfg.TLSConfig == nil {
 		for _, fallback := range cfg.Fallbacks {
 			if fallback.TLSConfig != nil {
-				return fmt.Errorf("sslmode=allow can fall back to plaintext when TLS 1.3 fails; use sslmode=require or verify-full, or set --tls-min-version=1.2")
+				return fmt.Errorf("sslmode=allow tries plaintext first and uses TLS only as a fallback; use sslmode=require, verify-ca, or verify-full, use sslmode=disable for no TLS, or set --tls-min-version=1.2")
 			}
 		}
 		return nil
 	}
 	for _, fallback := range cfg.Fallbacks {
 		if fallback.TLSConfig == nil {
-			return fmt.Errorf("sslmode=prefer can fall back to plaintext when TLS 1.3 fails; use sslmode=require or verify-full, or set --tls-min-version=1.2")
+			return fmt.Errorf("sslmode=prefer can fall back to plaintext when TLS 1.3 fails; use sslmode=require, verify-ca, or verify-full, use sslmode=disable for no TLS, or set --tls-min-version=1.2")
 		}
 	}
 	return nil

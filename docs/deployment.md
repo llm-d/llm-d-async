@@ -77,23 +77,23 @@ These two flags let metric gates query a Prometheus API that requires a bearer t
 | `health-port` | `8081` | The health probe port. |
 | `metrics-backlog-poll-interval` | `15s` | Interval to poll the broker for queue backlog metrics (`0` disables). Only applies to transports that support it (`redis-sortedset`, `gcp-pubsub`, `sql`). |
 
-**TLS (outbound connections):**
+**TLS (inference gateway, Redis/Valkey, and PostgreSQL):**
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `tls-ca-cert` | — | Path to CA certificate file (PEM) for verifying the inference gateway. |
 | `tls-cert` / `tls-key` | — | Paths to client certificate/key files (PEM) for mTLS. Must be provided together. |
 | `tls-insecure-skip-verify` | `false` | Skip TLS certificate verification (dev/test only). |
-| `tls-min-version` | `1.3` | Minimum TLS version for outbound TLS connections. |
+| `tls-min-version` | `1.3` | Minimum TLS version for the inference gateway, Redis/Valkey, and PostgreSQL. |
 
 `tls-min-version` does not enable TLS. Use `https://` for the inference gateway,
-`rediss://` for Redis/Valkey, and PostgreSQL `sslmode=require` or `sslmode=verify-full`.
-PostgreSQL `sslmode=prefer` and `sslmode=allow` are rejected because they can
-fall back to plaintext. With the TLS 1.3 default, Async cannot connect to an
+`rediss://` for Redis/Valkey, and PostgreSQL `sslmode=require`, `sslmode=verify-ca`,
+or `sslmode=verify-full`. PostgreSQL `sslmode=prefer` (the default when omitted)
+and `sslmode=allow` are rejected because they can use plaintext. With the TLS 1.3
+default, Async cannot connect to an
 endpoint that supports only TLS 1.2, such as an older Redis server. Set
 `--tls-min-version=1.2`, or Helm value `ap.tls.minVersion: "1.2"`, for that
-endpoint.
-With the TLS 1.3 default, Async cannot connect to an endpoint that supports only TLS 1.2,
+endpoint. For PostgreSQL without TLS, use `sslmode=disable`.
 
 **Logging:**
 

@@ -10,6 +10,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,6 +104,37 @@ func TestBuildTLSConfig_defaultsToTLS13(t *testing.T) {
 	}
 	if cfg == nil || cfg.MinVersion != tls.VersionTLS13 {
 		t.Fatalf("unexpected TLS config: %+v", cfg)
+	}
+}
+
+func TestInitInferenceClientDefaultsToHTTP2(t *testing.T) {
+	protos := make(chan string, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case protos <- r.Proto:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	client, err := initInferenceClient(TLSConfig{InsecureSkipVerify: true}, 1, WorkerConfig{})
+	if err != nil {
+		t.Fatalf("initInferenceClient() error = %v", err)
+	}
+	if _, err := client.SendRequest(context.Background(), server.URL, nil, []byte(`{}`)); err != nil {
+		t.Fatalf("SendRequest() error = %v", err)
+	}
+
+	select {
+	case proto := <-protos:
+		if proto != "HTTP/2.0" {
+			t.Fatalf("request protocol = %q, want HTTP/2.0", proto)
+		}
+	default:
+		t.Fatal("test server did not receive a request")
 	}
 }
 

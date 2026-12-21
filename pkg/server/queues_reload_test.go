@@ -153,12 +153,20 @@ func TestQueuesConfigReload_PreservesRuntimeTLSMinVersion(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startQueuesConfigReload(ctx, path, 10*time.Millisecond, lastGood, flow, policy, pools, logr.Discard())
+	done := startQueuesConfigReload(ctx, path, 10*time.Millisecond, lastGood, flow, policy, pools, logr.Discard())
 
 	writeQueuesFile(t, path, sortedSetFile(`[{"id":"q2","queue_name":"q2","igw_base_url":"http://gw"}]`))
 	waitFor(t, "queue change", func() bool { return flow.callCount() >= 1 })
+	writeQueuesFile(t, path, sortedSetFile(`[{"id":"q3","queue_name":"q3","igw_base_url":"http://gw"}]`))
+	waitFor(t, "second queue change", func() bool { return flow.callCount() >= 2 })
+	cancel()
+	<-done
+
 	if lastGood.TLSMinVersion != tls.VersionTLS13 {
 		t.Fatalf("TLS minimum version = %d, want %d", lastGood.TLSMinVersion, tls.VersionTLS13)
+	}
+	if got := flow.call(1)[0].ID; got != "q3" {
+		t.Fatalf("second reload carried %q, want q3", got)
 	}
 }
 
