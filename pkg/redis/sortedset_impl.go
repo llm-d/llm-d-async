@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -116,6 +117,7 @@ type RedisSortedSetFlow struct {
 	batchSize           int
 	retryQueueName      string
 	activeReleases      sync.Map
+	deliverySeq         atomic.Uint64 // last DeliveryToken that dispatch handed out
 	gate                pipeline.Gate
 	gateFactory         pipeline.GateFactory
 	poolGates           map[string]pipeline.Gate
@@ -1163,16 +1165,17 @@ func poolRefusalSkipKey(pg, gate pipeline.Gate, ir *api.InternalRequest) (string
 // dispatch hands a claimed request downstream, reporting false when ctx ends
 // first.
 func (r *RedisSortedSetFlow) dispatch(ctx context.Context, msgChannel chan *api.InternalRequest, ir *api.InternalRequest, releases []pipeline.GateReleaseFunc) bool {
-	reqID := ir.PublicRequest.ReqID()
+	// Reservations are held per dispatch: the request carries its own
+	// DeliveryToken to its result or retry, so two dispatches of one request
+	// (a generation claimed again after its lease expired, or an ID sent
+	// without a RequestToken) never share a key, and a result made before
+	// dispatch, whose token is zero, releases nothing.
+	var token uint64
 	if len(releases) > 0 {
-		// Defensive: never orphan a lingering reservation for this id — release
-		// any prior closure instead of silently overwriting it (see #311).
-		if prev, loaded := r.activeReleases.Swap(reqID, releases); loaded {
-			if rels, ok := prev.([]pipeline.GateReleaseFunc); ok {
-				pipeline.ReleaseGateReleases(rels)
-			}
-		}
+		token = r.deliverySeq.Add(1)
+		r.activeReleases.Store(token, releases)
 	}
+	ir.DeliveryToken = token
 
 	// Stamp ingestion time as the message enters the in-process buffer so the
 	// worker can record queue residence time when it pulls the message.
@@ -1182,7 +1185,9 @@ func (r *RedisSortedSetFlow) dispatch(ctx context.Context, msgChannel chan *api.
 	case msgChannel <- ir:
 		return true
 	case <-ctx.Done():
-		r.activeReleases.Delete(reqID)
+		if token != 0 {
+			r.activeReleases.Delete(token)
+		}
 		return false
 	}
 }
@@ -1299,10 +1304,10 @@ func (r *RedisSortedSetFlow) retryWorker(ctx context.Context) {
 		// and orphaned.
 		wokeQueues := make(map[string]struct{})
 		for _, m := range batch {
-			if m.InternalRequest == nil || m.PublicRequest == nil {
+			if m.InternalRequest == nil || m.PublicRequest == nil || m.DeliveryToken == 0 {
 				continue
 			}
-			if val, ok := r.activeReleases.LoadAndDelete(m.PublicRequest.ReqID()); ok {
+			if val, ok := r.activeReleases.LoadAndDelete(m.DeliveryToken); ok {
 				if rels, ok := val.([]pipeline.GateReleaseFunc); ok {
 					pipeline.ReleaseGateReleases(rels)
 					wokeQueues[m.QueueID] = struct{}{}
@@ -1438,7 +1443,10 @@ func (r *RedisSortedSetFlow) resultWorker(ctx context.Context) {
 		batch := drainBatch(msg, r.resultChannel, maxBatchSize)
 		wokeQueues := make(map[string]struct{})
 		for _, m := range batch {
-			if val, ok := r.activeReleases.LoadAndDelete(m.ID); ok {
+			if m.Routing.DeliveryToken == 0 {
+				continue
+			}
+			if val, ok := r.activeReleases.LoadAndDelete(m.Routing.DeliveryToken); ok {
 				if rels, ok := val.([]pipeline.GateReleaseFunc); ok {
 					pipeline.ReleaseGateReleases(rels)
 					wokeQueues[m.Routing.QueueID] = struct{}{}
