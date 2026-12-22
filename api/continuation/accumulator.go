@@ -30,6 +30,12 @@ import (
 // optional prior State, maintaining both the full live state (used when the
 // attempt finishes normally) and a token-capped checkpoint snapshot (used when
 // persisting mid-stream checkpoints or resuming after an interruption).
+// finishReasonAbort is the finish reason a model server reports when it ends a
+// generation itself, such as on engine drain, preemption or shutdown. The
+// output is truncated, so an attempt that ends this way is an interruption to
+// resume from, not a completed generation.
+const finishReasonAbort = "abort"
+
 type Accumulator struct {
 	endpoint Endpoint
 	opts     Options
@@ -304,6 +310,11 @@ func (a *Accumulator) ConsumeStream(r io.Reader, onEvent func(ev SSEEvent) error
 			}
 		}
 		if a.streamDone {
+			if !a.live.Completed {
+				// A terminal protocol frame closed the stream on a generation
+				// the server ended itself, so there is still output to resume.
+				return ErrIncompleteStream
+			}
 			return nil
 		}
 	}
@@ -605,7 +616,7 @@ type completionsChunk struct {
 
 func (a *Accumulator) feedCompletions(ev SSEEvent) error {
 	if ev.Done {
-		a.live.Completed = true
+		a.live.Completed = a.live.FinishReason != finishReasonAbort
 		a.streamDone = true
 		if a.live.FinishReason == "" {
 			a.live.FinishReason = "stop"
@@ -647,7 +658,7 @@ func (a *Accumulator) feedCompletions(ev SSEEvent) error {
 		}
 		if c.FinishReason != nil && *c.FinishReason != "" {
 			a.live.FinishReason = *c.FinishReason
-			a.live.Completed = true
+			a.live.Completed = *c.FinishReason != finishReasonAbort
 		}
 	}
 	a.attemptDeltaTokens += chunkDeltas
@@ -683,7 +694,7 @@ type chatChunk struct {
 func (a *Accumulator) feedChatCompletions(ev SSEEvent) error {
 	if ev.Done {
 		wasCompleted := a.live.Completed
-		a.live.Completed = true
+		a.live.Completed = a.live.FinishReason != finishReasonAbort
 		a.streamDone = true
 		if a.live.FinishReason == "" {
 			if len(a.chatToolCalls) > 0 {
@@ -787,7 +798,7 @@ func (a *Accumulator) feedChatCompletions(ev SSEEvent) error {
 		}
 		if c.FinishReason != nil && *c.FinishReason != "" {
 			a.live.FinishReason = *c.FinishReason
-			a.live.Completed = true
+			a.live.Completed = *c.FinishReason != finishReasonAbort
 		}
 	}
 	a.attemptDeltaTokens += chunkDeltas
