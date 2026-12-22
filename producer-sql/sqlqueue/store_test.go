@@ -2,10 +2,19 @@ package sqlqueue
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"database/sql"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"sync"
@@ -13,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/llm-d/llm-d-async/producer-sql/sqlqueue/migrate"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -124,6 +134,84 @@ func TestValidateDSN(t *testing.T) {
 	err := validateDSN("mysql://u:secret@h/db")
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "secret")
+}
+
+func TestSetTLSMinVersion(t *testing.T) {
+	cfg, err := pgx.ParseConfig("postgres://u:p@h/db?sslmode=require")
+	require.NoError(t, err)
+	original := cfg.TLSConfig
+
+	require.NoError(t, setTLSMinVersion(cfg, tls.VersionTLS13))
+
+	require.NotNil(t, cfg.TLSConfig)
+	require.Same(t, original, cfg.TLSConfig)
+	assert.EqualValues(t, tls.VersionTLS13, cfg.TLSConfig.MinVersion)
+	for _, fallback := range cfg.Fallbacks {
+		if fallback.TLSConfig != nil {
+			assert.EqualValues(t, tls.VersionTLS13, fallback.TLSConfig.MinVersion)
+		}
+	}
+}
+
+func TestSetTLSMinVersionPreservesPgxClientCertificateLoader(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := writeClientCertificate(t, dir)
+	dsn := fmt.Sprintf("host=localhost sslmode=require sslcert='%s' sslkey='%s'",
+		filepath.ToSlash(certPath), filepath.ToSlash(keyPath))
+
+	cfg, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.TLSConfig)
+	original := cfg.TLSConfig
+
+	require.NoError(t, setTLSMinVersion(cfg, tls.VersionTLS12))
+
+	// pgx keys the sslcert/sslkey loader by this *tls.Config pointer.
+	require.Same(t, original, cfg.TLSConfig)
+	assert.EqualValues(t, tls.VersionTLS12, cfg.TLSConfig.MinVersion)
+}
+
+func writeClientCertificate(t *testing.T, dir string) (certPath, keyPath string) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "Test SQL client"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+
+	certPath = filepath.Join(dir, "client.crt")
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	require.NoError(t, os.WriteFile(certPath, certPEM, 0o600))
+
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	require.NoError(t, err)
+	keyPath = filepath.Join(dir, "client.key")
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	require.NoError(t, os.WriteFile(keyPath, keyPEM, 0o600))
+
+	return certPath, keyPath
+}
+
+func TestSetTLSMinVersionRejectsPlaintextFallback(t *testing.T) {
+	for _, sslmode := range []string{"prefer", "allow"} {
+		t.Run("sslmode="+sslmode, func(t *testing.T) {
+			cfg, err := pgx.ParseConfig("postgres://u:p@h/db?sslmode=" + sslmode)
+			require.NoError(t, err)
+			err = setTLSMinVersion(cfg, tls.VersionTLS13)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "plaintext")
+			assert.Contains(t, err.Error(), "sslmode=require, verify-ca, or verify-full")
+			assert.Contains(t, err.Error(), "sslmode=disable")
+		})
+	}
 }
 
 func TestPartitionOfIsStableAndCoversEveryPartition(t *testing.T) {

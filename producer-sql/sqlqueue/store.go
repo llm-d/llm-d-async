@@ -8,6 +8,7 @@ package sqlqueue
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -43,6 +44,7 @@ type openOptions struct {
 	tracerProvider trace.TracerProvider
 	maxConns       int
 	migrate        bool
+	tlsMinVersion  uint16
 }
 
 // OpenOption configures Open.
@@ -65,6 +67,11 @@ func WithMigrate() OpenOption {
 	return func(o *openOptions) { o.migrate = true }
 }
 
+// WithTLSMinVersion sets the minimum version for every TLS connection attempt.
+func WithTLSMinVersion(version uint16) OpenOption {
+	return func(o *openOptions) { o.tlsMinVersion = version }
+}
+
 func Open(ctx context.Context, dsn string, opts ...OpenOption) (*Store, error) {
 	var o openOptions
 	for _, opt := range opts {
@@ -76,6 +83,9 @@ func Open(ctx context.Context, dsn string, opts ...OpenOption) (*Store, error) {
 	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("sqlqueue: parse postgres dsn: %w", err)
+	}
+	if err := setTLSMinVersion(cfg, o.tlsMinVersion); err != nil {
+		return nil, fmt.Errorf("sqlqueue: configure TLS: %w", err)
 	}
 	if o.tracerProvider != nil {
 		cfg.Tracer = otelpgx.NewTracer(otelpgx.WithTracerProvider(o.tracerProvider))
@@ -105,6 +115,44 @@ func Open(ctx context.Context, dsn string, opts ...OpenOption) (*Store, error) {
 		return nil, fmt.Errorf("sqlqueue: %w", err)
 	}
 	return s, nil
+}
+
+func setTLSMinVersion(cfg *pgx.ConnConfig, version uint16) error {
+	if version == 0 {
+		return nil
+	}
+	if err := rejectPlaintextFallback(cfg, version); err != nil {
+		return err
+	}
+	if cfg.TLSConfig != nil {
+		cfg.TLSConfig.MinVersion = version
+	}
+	for _, fallback := range cfg.Fallbacks {
+		if fallback.TLSConfig != nil {
+			fallback.TLSConfig.MinVersion = version
+		}
+	}
+	return nil
+}
+
+func rejectPlaintextFallback(cfg *pgx.ConnConfig, version uint16) error {
+	if version <= tls.VersionTLS12 {
+		return nil
+	}
+	if cfg.TLSConfig == nil {
+		for _, fallback := range cfg.Fallbacks {
+			if fallback.TLSConfig != nil {
+				return fmt.Errorf("sslmode=allow tries plaintext first and uses TLS only as a fallback; use sslmode=require, verify-ca, or verify-full, use sslmode=disable for no TLS, or set --tls-min-version=1.2")
+			}
+		}
+		return nil
+	}
+	for _, fallback := range cfg.Fallbacks {
+		if fallback.TLSConfig == nil {
+			return fmt.Errorf("sslmode=prefer can fall back to plaintext when TLS 1.3 fails; use sslmode=require, verify-ca, or verify-full, use sslmode=disable for no TLS, or set --tls-min-version=1.2")
+		}
+	}
+	return nil
 }
 
 func validateDSN(dsn string) error {

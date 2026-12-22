@@ -33,6 +33,12 @@ const (
 	kindClusterName = "e2e-integration-tests"
 	nsName          = "e2e-integration"
 
+	// defaultRouterRelease is the llm-d-router release whose EPP image and CRDs
+	// the suite uses unless EPP_IMAGE or ROUTER_VERSION is set. v1.1.0 is the
+	// first release with EndpointPickerConfig at llm-d.ai/v1. Keep the image
+	// and the CRDs on the same release.
+	defaultRouterRelease = "v1.1.0"
+
 	// Manifests
 	redisManifest      = "./yaml/redis.yaml"
 	pubsubManifest     = "./yaml/pubsub.yaml"
@@ -62,8 +68,7 @@ var (
 	containerRuntime = detectContainerRuntime()
 	apImage          = getEnvString("AP_IMAGE", "ghcr.io/llm-d/llm-d-async:e2e-test")
 	oldAPImage       = getEnvString("OLD_AP_IMAGE", "ghcr.io/llm-d/llm-d-async:v0.10.0")
-	// TODO: switch EPP_IMAGE and ROUTER_VERSION to a release tag than "main"
-	eppImage = getEnvString("EPP_IMAGE", "ghcr.io/llm-d/llm-d-router-endpoint-picker:main")
+	eppImage         = getEnvString("EPP_IMAGE", "ghcr.io/llm-d/llm-d-router-endpoint-picker:"+defaultRouterRelease)
 	// gaieVersion selects the gateway-api-inference-extension release whose
 	// CRDs are fetched; decoupled from the EPP image tag because the image now
 	// comes from llm-d-router, which pins its own gaie version in go.mod.
@@ -76,9 +81,8 @@ var (
 	pubsubOnly       = getEnvString("E2E_PUBSUB_ONLY", "false") == "true"
 	gaieRoot         = os.Getenv("GAIE_ROOT")
 	routerRoot       = os.Getenv("ROUTER_ROOT")
-	// Router main is required for EndpointPickerConfig at llm-d.ai/v1.
-	routerVersion = getEnvString("ROUTER_VERSION", "main")
-	simRoot       = os.Getenv("SIM_ROOT")
+	routerVersion    = getEnvString("ROUTER_VERSION", defaultRouterRelease)
+	simRoot          = os.Getenv("SIM_ROOT")
 
 	// kindKubeconfig is an isolated kubeconfig file for the Kind cluster,
 	// so we never modify the user's default ~/.kube/config or current context.
