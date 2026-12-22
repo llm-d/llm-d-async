@@ -299,6 +299,12 @@ func (a *Accumulator) ConsumeStream(r io.Reader, onEvent func(ev SSEEvent) error
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				break
 			}
+			if a.live.Completed {
+				// The generation already reached a terminal finish reason, so
+				// a transport failure on the bytes after it loses nothing and
+				// must not send the caller back for more output.
+				return nil
+			}
 			return err
 		}
 		if err := a.FeedEvent(ev); err != nil {

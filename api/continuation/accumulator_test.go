@@ -751,3 +751,89 @@ func TestAFinishReasonOtherThanAbortCompletesTheAttempt(t *testing.T) {
 		})
 	}
 }
+
+// errAfterReader serves body and then fails with err, standing in for a
+// connection reset that arrives after the final chunk.
+type errAfterReader struct {
+	body []byte
+	err  error
+	pos  int
+}
+
+func (r *errAfterReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.body) {
+		return 0, r.err
+	}
+	n := copy(p, r.body[r.pos:])
+	r.pos += n
+	return n, nil
+}
+
+func TestATransportErrorAfterTheFinishReasonDoesNotResume(t *testing.T) {
+	// ECONNRESET or an HTTP/2 reset can arrive after the chunk carrying
+	// finish_reason. The generation is finished, so there is nothing to resume
+	// and the caller must not ask the model to keep going.
+	tests := []struct {
+		name     string
+		endpoint Endpoint
+		frames   []string
+	}{
+		{
+			name: "completions", endpoint: EndpointCompletions,
+			frames: []string{
+				`{"choices":[{"index":0,"text":"the answer"}]}`,
+				`{"choices":[{"index":0,"text":"","finish_reason":"stop"}]}`,
+			},
+		},
+		{
+			name: "chat_completions", endpoint: EndpointChatCompletions,
+			frames: []string{
+				`{"choices":[{"index":0,"delta":{"content":"the answer"}}]}`,
+				`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var body strings.Builder
+			for _, f := range tc.frames {
+				body.WriteString("data: " + f + "\n\n")
+			}
+			a := NewAccumulator(tc.endpoint, nil, Options{})
+			err := a.ConsumeStream(&errAfterReader{
+				body: []byte(body.String()),
+				err:  errors.New("read tcp: connection reset by peer"),
+			}, nil)
+			if err != nil {
+				t.Fatalf("ConsumeStream() error = %v, want nil: the generation finished", err)
+			}
+			got := a.FinalState()
+			if !got.Completed {
+				t.Error("Completed = false, want true")
+			}
+			if got.Text != "the answer" {
+				t.Errorf("Text = %q, want the finished answer", got.Text)
+			}
+		})
+	}
+}
+
+func TestATransportErrorBeforeTheFinishReasonIsReported(t *testing.T) {
+	// Nothing marked the generation finished, so the failure is real and the
+	// caller has to resume from the checkpoint.
+	wantErr := errors.New("read tcp: connection reset by peer")
+	a := NewAccumulator(EndpointChatCompletions, nil, Options{})
+	err := a.ConsumeStream(&errAfterReader{
+		body: []byte("data: " + `{"choices":[{"index":0,"delta":{"content":"half an "}}]}` + "\n\n"),
+		err:  wantErr,
+	}, nil)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("ConsumeStream() error = %v, want the transport error", err)
+	}
+	if a.FinalState().Completed {
+		t.Error("Completed = true, want false")
+	}
+	if got := a.CheckpointSnapshot().Text; got != "half an " {
+		t.Errorf("checkpoint Text = %q, want the partial output", got)
+	}
+}
