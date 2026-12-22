@@ -63,6 +63,23 @@ func (g *QuotaGate) Budget(ctx context.Context) float64 {
 	return 1.0
 }
 
+// ClassificationScope identifies requests that share a quota classification
+// outcome within one poll pass, letting pre-claim callers skip redundant
+// checks for the same scope after a pool gate refuses.
+func (g *QuotaGate) ClassificationScope(msg *api.InternalRequest) string {
+	if msg == nil || msg.PublicRequest == nil {
+		return ""
+	}
+	val, ok := msg.PublicRequest.ReqMetadata()[g.attribute]
+	if !ok {
+		return "0"
+	}
+	if g.gatingMode == GatingModeBlocking {
+		return "1"
+	}
+	return "1:" + val
+}
+
 // Apply implements pipeline.Gate. A request without the attribute is not limited.
 func (g *QuotaGate) Apply(ctx context.Context, msg *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
 	val, ok := msg.PublicRequest.ReqMetadata()[g.attribute]

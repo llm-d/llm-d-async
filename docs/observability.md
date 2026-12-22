@@ -61,6 +61,8 @@ observations such as backlog must be deduplicated.
 | `llm_d_async_async_gate_instance_metric_value` | Gauge | Last usable reading for one configured metric gate. |
 | `llm_d_async_async_gate_instance_metric_threshold` | Gauge | Threshold compared with that instance's reading. |
 | `llm_d_async_async_gate_instance_metric_source_available` | Gauge | Whether that instance obtained a reading (1) or used its fallback (0). During fallback, its value and threshold retain the last usable sample. |
+| `llm_d_async_async_feedback_window` | Gauge | Current per-band concurrency limit maintained by a `response-feedback` pool gate. Keyed by `pool_name` and `band`. |
+| `llm_d_async_async_feedback_paused` | Gauge | `1` when a `response-feedback` band was paused for `429`/`502`/`503`/`504` backoff on its last admission check or outcome; `0` otherwise. Does not self-clear while idle with no admission checks or outcomes. Keyed by `pool_name` and `band`. |
 
 **Labels:**
 
@@ -74,6 +76,7 @@ observations such as backlog must be deduplicated.
 | `gate_type` | Configured metric gate type on the instance gauges, for example `prometheus-query`. |
 | `gate_index` | Zero-based child positions from the root, separated by dots. The root uses an empty string. For a composite inside `wait-on-refuse`, its two children are `0.0` and `0.1`. Reordering children changes their indexes. |
 | `direction` | Token direction (only on `async_tokens_total`): `input` or `output` |
+| `band` | Per-band key (`classification:tier`, for example `overflow:batch`) on `async_feedback_window` and `async_feedback_paused` |
 
 The four-label `async_gate_metric_*` gauges keep their v1 label names. An `endpoint-scrape` gate reports its queue and worker-pool labels on both gauge families. With `admission: counted`, the instance value is the free-slot estimate from the last successful scrape and the threshold is zero.
 Gates with the same owner and inference pool share the last usable value and threshold, and the availability of the last evaluation.
@@ -88,7 +91,9 @@ per-queue series therefore carries the same `queue_id`/`queue_name`/`pool_name`
 triple and joins on it, including the gate gauges. A **pool-level** gate (one
 configured on a worker pool rather than a queue) has no single queue, so its gauges
 and `async_gate_decisions_total` counter carry an empty `queue_id` and `queue_name`
-and are keyed by `pool_name` alone. The pool worker limit and leased drain-limit
+and are keyed by `pool_name` alone (except when a `response-feedback` pool gate runs
+pre-claim on `redis-sortedset`, where pre-claim refusals are recorded with the
+evaluating queue's `queue_id` and `queue_name`). The pool worker limit and leased drain-limit
 gauges are always keyed by `pool_name` alone. Among per-queue series,
 `async_deadline_required_replicas` is the exception: it is keyed by `queue_id` and
 `queue_name` alone, since a sum of it by pool over-counts.
@@ -146,6 +151,10 @@ and (llm_d_async_async_gate_instance_metric_source_available == 1)
 
 # Throttling rate against the pool it is throttling
 sum by (pool_name) (rate(llm_d_async_async_gate_decisions_total{reason="gate_closed"}[5m]))
+
+# Aggregate response-feedback concurrency window per pool and band, and bands paused on backoff
+sum by (pool_name, band) (llm_d_async_async_feedback_window)
+max by (pool_name, band) (llm_d_async_async_feedback_paused) == 1
 ```
 
 ### Trace exemplars
@@ -218,6 +227,10 @@ Producers can inject W3C Trace Context (`traceparent`/`tracestate`) and Baggage 
 ```
 
 The processor also injects trace context into outgoing inference requests via W3C headers, so `llm-d-router` can continue the trace.
+
+**Log correlation:**
+
+From the start of its `process-request` span, a request's log lines carry the span's `trace_id` and `span_id`, the keys `llm-d-router` logs, so a query by `trace_id` returns the lines of both components for one request. With tracing disabled the keys are absent.
 
 **Configuration:**
 

@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-logr/logr"
 	asyncapi "github.com/llm-d/llm-d-async/api"
+	"github.com/llm-d/llm-d-async/internal/feedback"
 	uotel "github.com/llm-d/llm-d-async/internal/otel"
 	"github.com/llm-d/llm-d-async/pipeline"
 	"github.com/llm-d/llm-d-async/pkg/asyncworker/transform"
@@ -302,6 +303,8 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 						trace.WithAttributes(spanAttrs...),
 					)
 					defer span.End()
+					reqCtx = uotel.LoggerWithSpanContext(reqCtx, span)
+					logger := log.FromContext(reqCtx)
 					if model == "" && span.IsRecording() {
 						if fromPayload := payloadModel(msg.PublicRequest.ReqPayload()); fromPayload != "" {
 							span.SetAttributes(attribute.String(uotel.AttrRequestModel, fromPayload))
@@ -428,6 +431,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 					sendCtx, stopCancellationWatch := watchInflightCancellation(reqCtx, logger, msg)
 					resp, err := client.SendRequest(sendCtx, msg.RequestURL, sendHeaders, sendPayload)
 					cancelledInFlight := stopCancellationWatch()
+					observePoolFeedback(poolGate, msg, inferenceStart, resp, err, requestCtx, reqCtx, cancelledInFlight)
 					metrics.RecordInferenceLatency(reqCtx, float64(time.Since(inferenceStart).Milliseconds()), queueID, queueName, msg.WorkerPoolID)
 
 					if err == nil {
@@ -534,6 +538,62 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 			processMessage()
 		}
 	}
+}
+
+func observePoolFeedback(
+	poolGate pipeline.Gate,
+	msg pipeline.EmbelishedRequestMessage,
+	sentAt time.Time,
+	resp *asyncapi.InferenceResponse,
+	err error,
+	requestCtx, reqCtx context.Context,
+	cancelledInFlight bool,
+) {
+	if poolGate == nil || msg.InternalRequest == nil {
+		return
+	}
+	obs, ok := poolGate.(feedback.Observer)
+	if !ok {
+		return
+	}
+	out := feedback.DispatchOutcome{
+		Duration: time.Since(sentAt),
+	}
+	var clientErr *asyncapi.ClientError
+	hasClientErr := errors.As(err, &clientErr)
+	incompleteResponse := (resp == nil || (hasClientErr && clientErr.RawError != nil)) &&
+		(!hasClientErr || clientErr.ErrorCategory != asyncapi.ErrCategoryInvalidReq)
+	if err != nil && incompleteResponse {
+		if requestCtx.Err() != nil || cancelledInFlight {
+			return
+		}
+		if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			if requestDeadlineReached(msg.PublicRequest, time.Now()) {
+				return
+			}
+			out.ServerError = true
+			obs.ObserveOutcome(msg.InternalRequest, sentAt, out)
+			return
+		}
+	}
+	if resp != nil {
+		out.StatusCode = resp.StatusCode
+		out.QueueDuration = resp.FlowQueueDuration
+	}
+	if hasClientErr {
+		if out.StatusCode == 0 {
+			out.StatusCode = clientErr.StatusCode
+		}
+		out.DroppedReason = clientErr.DroppedReason
+		out.RetryAfter = clientErr.RetryAfter
+		out.ServerError = clientErr.ErrorCategory == asyncapi.ErrCategoryServer
+	} else if err != nil {
+		var infErr asyncapi.InferenceError
+		if errors.As(err, &infErr) {
+			out.ServerError = infErr.Category() == asyncapi.ErrCategoryServer
+		}
+	}
+	obs.ObserveOutcome(msg.InternalRequest, sentAt, out)
 }
 
 func requestDeadlineReached(request asyncapi.Request, now time.Time) bool {
