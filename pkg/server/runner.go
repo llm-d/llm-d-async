@@ -47,6 +47,9 @@ func NewRunner(opts *Options) *Runner {
 func (r *Runner) Run(ctx context.Context) (err error) {
 	opts := r.opts
 
+	if opts.Observability.OTelJSONLogs {
+		logging.UseOTelJSON(opts.LoggingOptions(), uotel.ServiceName())
+	}
 	logging.InitLogging(opts.LoggingOptions(), opts.Observability.Verbosity)
 	defer logging.Sync() //nolint:errcheck
 

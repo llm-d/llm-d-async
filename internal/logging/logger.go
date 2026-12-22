@@ -3,6 +3,7 @@ package logging
 import (
 	"flag"
 
+	"github.com/go-logr/logr"
 	uberzap "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
@@ -19,6 +20,12 @@ const (
 
 // InitLogging initializes the controller-runtime logger with zap backend.
 func InitLogging(opts *zap.Options, logVerbosity int) {
+	ctrl.SetLogger(newLogger(opts, logVerbosity))
+}
+
+// newLogger builds the logger that InitLogging installs. Tests call it
+// directly, since ctrl.SetLogger takes effect only once per process.
+func newLogger(opts *zap.Options, logVerbosity int) logr.Logger {
 	// Unless -zap-log-level is explicitly set, use -v
 	useV := true
 	flag.Visit(func(f *flag.Flag) {
@@ -35,8 +42,7 @@ func InitLogging(opts *zap.Options, logVerbosity int) {
 		opts.Level = uberzap.NewAtomicLevelAt(zapcore.Level(int8(lvl))) // #nosec G115 -- clamped above
 	}
 
-	logger := zap.New(zap.UseFlagOptions(opts), zap.RawZapOpts(uberzap.AddCaller()))
-	ctrl.SetLogger(logger)
+	return zap.New(zap.UseFlagOptions(opts), zap.RawZapOpts(uberzap.AddCaller()))
 }
 
 // Sync flushes any buffered log entries.

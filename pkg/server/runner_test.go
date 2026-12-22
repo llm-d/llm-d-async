@@ -479,6 +479,15 @@ func TestObserveOnlyGatePassesApplyRefusesWhenPausedAndForwardsOutcome(t *testin
 	}
 }
 
+func TestOTelJSONLogsOption(t *testing.T) {
+	if NewOptions().Observability.OTelJSONLogs {
+		t.Fatal("OpenTelemetry JSON logs are on by default")
+	}
+	if !newTestOptions(t, "--otel-json-logs").Observability.OTelJSONLogs {
+		t.Fatal("--otel-json-logs did not turn OpenTelemetry JSON logs on")
+	}
+}
+
 func TestTLSMinVersionOption(t *testing.T) {
 	opts := NewOptions()
 	if opts.TLS.MinVersion != "1.3" {

@@ -56,6 +56,7 @@ type TransportOptions struct {
 type ObservabilityConfig struct {
 	Verbosity    int
 	RedisTracing bool
+	OTelJSONLogs bool
 }
 
 type PrometheusConfig struct {
@@ -141,6 +142,7 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 	o.flagSet = fs
 
 	fs.IntVarP(&o.Observability.Verbosity, "v", "v", o.Observability.Verbosity, "number for the log level verbosity")
+	fs.BoolVar(&o.Observability.OTelJSONLogs, "otel-json-logs", o.Observability.OTelJSONLogs, "write logs to stdout as the OpenTelemetry JSON records llm-d-router writes, instead of the --zap-encoder format")
 
 	fs.IntVar(&o.Server.HealthPort, "health-port", o.Server.HealthPort, "The health probe port")
 	fs.IntVar(&o.Server.MetricsPort, "metrics-port", o.Server.MetricsPort, "The metrics port")

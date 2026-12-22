@@ -239,7 +239,7 @@ Tracing is controlled via standard OpenTelemetry environment variables. Set `OTE
 |---------------------|-------------|---------|
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP gRPC collector endpoint (e.g., `http://jaeger:4317`). Empty disables tracing. | _(disabled)_ |
 | `OTEL_EXPORTER_OTLP_INSECURE` | Use plaintext gRPC connection | SDK default (secure); Helm chart sets `true` |
-| `OTEL_SERVICE_NAME` | Service name for traces | `llm-d-async` |
+| `OTEL_SERVICE_NAME` | Service name for traces, and `service.name` of [OpenTelemetry JSON logs](#opentelemetry-json-logs) | `llm-d-async` |
 | `OTEL_TRACES_SAMPLER` | Sampling strategy (`always_on`, `parentbased_traceidratio`, etc.) | SDK default (`parentbased_always_on`); Helm chart sets `parentbased_traceidratio` |
 | `OTEL_TRACES_SAMPLER_ARG` | Sampling ratio (0.0–1.0) | Helm chart sets `1.0` |
 
@@ -260,3 +260,18 @@ ap:
     samplerArg: "1.0"
     redisTracing: false
 ```
+
+## OpenTelemetry JSON Logs
+
+With `--otel-json-logs` (off by default), the processor writes each log line to stdout as the OpenTelemetry JSON record that `llm-d-router` writes ([`docs/otel-json-stdout.md`](https://github.com/llm-d/llm-d-router/blob/main/docs/otel-json-stdout.md) there), so one collector mapping covers both components. Without the flag, logs keep zap's format on stderr, set by the `--zap-*` flags.
+
+| Field | Value |
+|-------|-------|
+| `timestamp` | RFC 3339 time in UTC |
+| `severity_text`, `severity_number` | `DEBUG`/5 for `V(1)` and above, `INFO`/9 for `V(0)`, `ERROR`/17 for errors |
+| `body` | The log message |
+| `service.name` | `OTEL_SERVICE_NAME`, or `llm-d-async` when it is unset: the service name of the processor's traces |
+| `logger` | The logger's name, such as `setup` |
+| `trace_id`, `span_id` | On a request's lines from the start of its `process-request` span; absent with tracing disabled |
+
+Every other key of a line stays a field of the record, for the collector to keep as an attribute. At the default `-v=2`, `V(1)` and `V(2)` lines are written as `DEBUG`/5, so a collector filter on `severity_number >= 9` drops them. `--zap-encoder` and `--zap-time-encoding` have no effect with the flag.
