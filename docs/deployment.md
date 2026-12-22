@@ -101,6 +101,7 @@ endpoint. For PostgreSQL without TLS, use `sslmode=disable`.
 |------|---------|-------------|
 | `v` | `2` | Log level verbosity. |
 | `zap-*` | — | Standard controller-runtime zap flags (`zap-devel`, `zap-encoder`, `zap-log-level`, `zap-stacktrace-level`, `zap-time-encoding`). |
+| `otel-json-logs` | `false` | Write logs to stdout as OpenTelemetry JSON records instead of the `zap-encoder` format. See [OpenTelemetry JSON Logs](observability.md#opentelemetry-json-logs). |
 
 > **Deprecated:** The per-backend flags — `--message-queue-impl`, `--redis.url`, `--redis.*`, `--redis.ss.*`, `--pubsub.*`, `--redis-tracing`, and `--request-merge-policy-config` — still work for backwards compatibility but are deprecated. When used, the processor logs a warning and translates them into the transport config. `--transport`/`--transport-config` take precedence when both are set. The legacy flags are documented per backend under [Implementations](transports.md#implementations).
 

@@ -111,5 +111,7 @@ func (c *otelCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.C
 
 func (c *otelCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
 	_, number := otelSeverity(ent.Level)
-	return c.Core.Write(ent, append(fields, uberzap.Int(otelSeverityNumberKey, number)))
+	// The full slice expression makes append copy, so the caller's backing
+	// array is never written, as when zapcore.NewTee passes it to every core.
+	return c.Core.Write(ent, append(fields[:len(fields):len(fields)], uberzap.Int(otelSeverityNumberKey, number)))
 }

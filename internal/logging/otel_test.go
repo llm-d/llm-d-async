@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"os"
 	"strings"
 	"testing"
@@ -30,6 +31,7 @@ import (
 	uotel "github.com/llm-d/llm-d-async/internal/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
+	uberzap "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
@@ -130,6 +132,46 @@ func TestUseOTelJSON_WritesToStdout(t *testing.T) {
 	UseOTelJSON(&opts, "ap-test")
 	if opts.DestWriter != os.Stdout {
 		t.Errorf("DestWriter = %v, want os.Stdout", opts.DestWriter)
+	}
+}
+
+// --zap-encoder and --zap-time-encoding set NewEncoder and TimeEncoder, which
+// zap.Options uses only when Encoder is unset, so with UseOTelJSON the line is
+// still a record with an RFC 3339 timestamp.
+func TestUseOTelJSON_IgnoresZapEncoderFlags(t *testing.T) {
+	var buf bytes.Buffer
+	opts := zap.Options{Development: true, DestWriter: &buf}
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	opts.BindFlags(fs)
+	if err := fs.Parse([]string{"--zap-encoder=console", "--zap-time-encoding=epoch"}); err != nil {
+		t.Fatal(err)
+	}
+	UseOTelJSON(&opts, "ap-test")
+	newLogger(&opts, DEFAULT).Info("dispatched")
+	record := map[string]any{}
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &record); err != nil {
+		t.Fatalf("decode %q: %v", buf.String(), err)
+	}
+	ts, _ := record[otelTimestampKey].(string)
+	if _, err := time.Parse(time.RFC3339Nano, ts); err != nil {
+		t.Errorf("%s = %v, want an RFC 3339 time", otelTimestampKey, record[otelTimestampKey])
+	}
+	if record[otelBodyKey] != "dispatched" {
+		t.Errorf("%s = %v, want dispatched", otelBodyKey, record[otelBodyKey])
+	}
+}
+
+// Write leaves the caller's fields alone even when their slice has spare
+// capacity.
+func TestOTelCoreWriteKeepsCallerFields(t *testing.T) {
+	backing := make([]zapcore.Field, 2)
+	backing[0] = uberzap.String("queue", "q1")
+	core := &otelCore{Core: zapcore.NewNopCore()}
+	if err := core.Write(zapcore.Entry{Level: zapcore.InfoLevel}, backing[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if backing[1].Key != "" {
+		t.Errorf("Write set the caller's spare field to %q", backing[1].Key)
 	}
 }
 
