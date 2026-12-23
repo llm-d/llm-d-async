@@ -19,6 +19,7 @@ package continuation
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -616,6 +617,31 @@ func TestBuildContinuationRequestTokenBudget(t *testing.T) {
 	}
 }
 
+// A chat request may carry both caps. The table above asserts one field per
+// case, so the pair is checked on its own.
+func TestBuildContinuationRequestReducesBothChatBudgets(t *testing.T) {
+	state := &State{
+		Endpoint: EndpointChatCompletions,
+		Text:     "some generated text",
+		Usage:    UsageState{GeneratedTokens: 200},
+	}
+	body, exhausted, err := BuildContinuationRequest(
+		[]byte(`{"messages":[],"max_completion_tokens":500,"max_tokens":300}`), state, Options{})
+	if err != nil {
+		t.Fatalf("BuildContinuationRequest() = %v", err)
+	}
+	if exhausted {
+		t.Fatal("budgetExhausted = true, want false while both caps have room")
+	}
+	doc := decodeDoc(t, body)
+	if got := string(doc["max_completion_tokens"]); got != "300" {
+		t.Errorf("max_completion_tokens = %s, want 300", got)
+	}
+	if got := string(doc["max_tokens"]); got != "100" {
+		t.Errorf("max_tokens = %s, want 100", got)
+	}
+}
+
 func TestBuildContinuationRequestForCompletions(t *testing.T) {
 	t.Run("the generated text is appended to the string prompt", func(t *testing.T) {
 		state := &State{Endpoint: EndpointCompletions, Text: " and then some"}
@@ -796,16 +822,24 @@ func TestBuildContinuationRequestForChat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildContinuationRequest() = %v", err)
 		}
-		var msgs []chatMessage
+		var msgs []json.RawMessage
 		decodeField(t, decodeDoc(t, body), "messages", &msgs)
-		last := msgs[len(msgs)-1]
-		if last.Reasoning != "half a thought" {
-			t.Errorf("assistant reasoning = %q, want the accumulated reasoning", last.Reasoning)
+		var last map[string]json.RawMessage
+		if err := json.Unmarshal(msgs[len(msgs)-1], &last); err != nil {
+			t.Fatalf("unmarshal trailing message: %v", err)
+		}
+		if got := string(last["reasoning"]); got != `"half a thought"` {
+			t.Errorf("assistant reasoning = %s, want the accumulated reasoning", got)
 		}
 		// Content stays present but empty: vLLM needs the field to exist in
-		// order to attach the reasoning to the message.
-		if last.Content != "" {
-			t.Errorf("assistant content = %q, want empty", last.Content)
+		// order to attach the reasoning to the message. Decoding into a raw
+		// map keeps an omitted key distinguishable from an empty string.
+		raw, ok := last["content"]
+		if !ok {
+			t.Fatal("the content field was omitted")
+		}
+		if string(raw) != `""` {
+			t.Errorf("assistant content = %s, want an empty string", raw)
 		}
 	})
 
@@ -878,6 +912,29 @@ func TestBuildContinuationRequestForChat(t *testing.T) {
 		}
 	})
 
+	t.Run("TokenExact attaches the full token sequence on chat", func(t *testing.T) {
+		state := &State{
+			Endpoint:          EndpointChatCompletions,
+			Text:              "answer",
+			PromptTokenIDs:    []int{7, 8},
+			GeneratedTokenIDs: []int{9},
+		}
+		body, _, err := BuildContinuationRequest(
+			[]byte(`{"messages":[{"role":"user","content":"hi"}]}`), state,
+			Options{TokenExact: true})
+		if err != nil {
+			t.Fatalf("BuildContinuationRequest() = %v", err)
+		}
+		var kv struct {
+			PromptTokenIDs []int `json:"prompt_token_ids"`
+		}
+		decodeField(t, decodeDoc(t, body), "kv_transfer_params", &kv)
+		want := []int{7, 8, 9}
+		if !slices.Equal(kv.PromptTokenIDs, want) {
+			t.Errorf("kv_transfer_params.prompt_token_ids = %v, want %v", kv.PromptTokenIDs, want)
+		}
+	})
+
 	t.Run("a malformed messages array is rejected", func(t *testing.T) {
 		state := &State{Endpoint: EndpointChatCompletions, Text: "answer"}
 		_, _, err := BuildContinuationRequest([]byte(`{"messages":{"not":"an array"}}`), state, Options{})
@@ -912,6 +969,9 @@ func TestBuildContinuationRequestForResponses(t *testing.T) {
 		decodeField(t, decodeDoc(t, body), "input", &items)
 		if len(items) < 1 || items[0].Role != "user" {
 			t.Fatalf("input[0] = %+v, want the string promoted to a user item", items)
+		}
+		if got := string(items[0].Content); got != `"hi"` {
+			t.Errorf("input[0].content = %s, want the original text", got)
 		}
 	})
 
@@ -1070,12 +1130,24 @@ func TestBuildContinuationRequestForResponses(t *testing.T) {
 		}
 	})
 
-	t.Run("a malformed input array is rejected", func(t *testing.T) {
+	t.Run("a body that does not parse as JSON is rejected", func(t *testing.T) {
 		state := &State{
 			Endpoint:       EndpointResponses,
 			CompletedItems: []ResponseItem{{Type: "message"}},
 		}
 		_, _, err := BuildContinuationRequest([]byte(`{"input":[{"role":}]}`), state, Options{})
+		if !errors.Is(err, ErrInvalidRequestJSON) {
+			t.Fatalf("BuildContinuationRequest() = %v, want ErrInvalidRequestJSON", err)
+		}
+	})
+
+	t.Run("an input that is neither a string nor an array is rejected", func(t *testing.T) {
+		state := &State{
+			Endpoint:       EndpointResponses,
+			CompletedItems: []ResponseItem{{Type: "message"}},
+		}
+		_, _, err := BuildContinuationRequest(
+			[]byte(`{"input":{"role":"user"}}`), state, Options{})
 		if !errors.Is(err, ErrInvalidRequestJSON) {
 			t.Fatalf("BuildContinuationRequest() = %v, want ErrInvalidRequestJSON", err)
 		}
