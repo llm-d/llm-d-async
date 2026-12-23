@@ -162,6 +162,9 @@ spec:
           {{- with .Values.ap.maxResponseBytes }}
           - --max-response-bytes={{ int64 . }}
           {{- end }}
+          {{- if .Values.ap.otel.jsonLogs }}
+          - --otel-json-logs=true
+          {{- end }}
           - --health-port={{ .Values.ap.health.port | default 8081 }}
           - --metrics-endpoint-auth={{ .Values.ap.metrics.secure }}
           - --metrics-port={{ .Values.ap.metrics.port | default 9090 }}
