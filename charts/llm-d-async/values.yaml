@@ -175,6 +175,10 @@ ap:
     # Enable per-command Redis/Valkey tracing spans. Can produce high span volume —
     # leave disabled unless actively debugging Redis/Valkey.
     redisTracing: false
+    # Write logs to stdout as OpenTelemetry JSON records, the format llm-d-router
+    # writes, instead of zap's format on stderr (--otel-json-logs). Does not need
+    # an endpoint; without tracing the records have no trace_id or span_id.
+    jsonLogs: false
   health:
     port: 8081
     livenessProbe:

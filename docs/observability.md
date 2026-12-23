@@ -276,3 +276,5 @@ With `--otel-json-logs` (off by default), the processor writes each log line to 
 | `trace_id`, `span_id` | On a request's lines from the start of its `process-request` span; absent with tracing disabled |
 
 Every other key of a line stays a field of the record, for the collector to keep as an attribute. At the default `-v=2`, `V(1)` and `V(2)` lines are written as `DEBUG`/5, so a collector filter on `severity_number >= 9` drops them. `--zap-encoder` and `--zap-time-encoding` have no effect with the flag.
+
+With the Helm chart, set `ap.otel.jsonLogs: true`. It does not need `ap.otel.endpoint`, which turns tracing on.

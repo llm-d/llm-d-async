@@ -519,6 +519,25 @@ tests:
             name: OTEL_EXPORTER_OTLP_ENDPOINT
           any: true
 
+  - it: should not pass the OpenTelemetry JSON log flag by default
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: ^--otel-json-logs
+
+  - it: should pass the OpenTelemetry JSON log flag without an OTLP endpoint
+    set:
+      ap.otel.jsonLogs: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --otel-json-logs=true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OTEL_EXPORTER_OTLP_ENDPOINT
+          any: true
+
   - it: should mount TLS volume when secretName is set
     set:
       ap.tls.secretName: my-tls-secret
