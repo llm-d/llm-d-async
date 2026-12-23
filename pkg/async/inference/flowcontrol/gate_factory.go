@@ -592,7 +592,7 @@ func (f *GateFactory) buildGate(cfg pipeline.GateConfig, index string) (pipeline
 		if namespace != "" {
 			labels["namespace"] = namespace
 		}
-		readyMetric := buildPromQL("llm_d_epp_ready_endpoints", labels)
+		readyMetric := buildPromQL(metricReadyEndpoints, labels)
 		query := requireSingleNamespace(fmt.Sprintf(`max(%s) >= bool %d`, readyMetric, minReady), namespace, readyMetric)
 
 		// The query evaluates to 1 when the pool has enough ready endpoints and 0
