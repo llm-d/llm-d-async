@@ -416,6 +416,12 @@ func buildChatContinuation(doc map[string]json.RawMessage, state *State, opts Op
 	if state.Reasoning != "" {
 		assistantMsg["reasoning"] = state.Reasoning
 	}
+	// A refusal streams on its own channel, so the accumulator appends attempt
+	// 2's refusal deltas to what it already holds. Without the prefix here the
+	// next attempt restates the refusal from the start and it lands twice.
+	if state.Refusal != "" {
+		assistantMsg["refusal"] = state.Refusal
+	}
 	encodedAssistant, err := json.Marshal(assistantMsg)
 	if err != nil {
 		return fmt.Errorf("marshal assistant continuation message: %w", err)

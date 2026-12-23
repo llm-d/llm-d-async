@@ -821,6 +821,42 @@ func TestBuildContinuationRequestForChat(t *testing.T) {
 		}
 	})
 
+	t.Run("a refusal prefix is carried onto the assistant message", func(t *testing.T) {
+		state := &State{Endpoint: EndpointChatCompletions, Refusal: "I cannot help with"}
+		body, _, err := BuildContinuationRequest(
+			[]byte(`{"messages":[{"role":"user","content":"hi"}]}`), state, Options{})
+		if err != nil {
+			t.Fatalf("BuildContinuationRequest() = %v", err)
+		}
+		var msgs []json.RawMessage
+		decodeField(t, decodeDoc(t, body), "messages", &msgs)
+		var last map[string]json.RawMessage
+		if err := json.Unmarshal(msgs[len(msgs)-1], &last); err != nil {
+			t.Fatalf("unmarshal trailing message: %v", err)
+		}
+		if got := string(last["refusal"]); got != `"I cannot help with"` {
+			t.Errorf("assistant refusal = %s, want the accumulated refusal", got)
+		}
+	})
+
+	t.Run("a refusal field is omitted when there is none", func(t *testing.T) {
+		state := &State{Endpoint: EndpointChatCompletions, Text: "answer"}
+		body, _, err := BuildContinuationRequest(
+			[]byte(`{"messages":[{"role":"user","content":"hi"}]}`), state, Options{})
+		if err != nil {
+			t.Fatalf("BuildContinuationRequest() = %v", err)
+		}
+		var msgs []json.RawMessage
+		decodeField(t, decodeDoc(t, body), "messages", &msgs)
+		var last map[string]json.RawMessage
+		if err := json.Unmarshal(msgs[len(msgs)-1], &last); err != nil {
+			t.Fatalf("unmarshal trailing message: %v", err)
+		}
+		if _, ok := last["refusal"]; ok {
+			t.Error("an empty refusal field was sent")
+		}
+	})
+
 	t.Run("a malformed kv_transfer_params is rejected", func(t *testing.T) {
 		state := &State{
 			Endpoint:          EndpointChatCompletions,
