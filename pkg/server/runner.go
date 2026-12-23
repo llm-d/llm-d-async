@@ -208,13 +208,8 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 			reconfigurer, dynamicPolicy, poolsMap, setupLog)
 	}
 
+	poolScaling := poolDeadlineScaling(opts, flow, poolsMap, setupLog)
 	if reporter, ok := flow.(pipeline.BacklogReporter); ok && opts.Transport.BacklogPollInterval > 0 {
-		poolScaling := make(map[string]deadlinescaling.Config)
-		for id, p := range poolsMap {
-			if p.DeadlineScaling != nil {
-				poolScaling[id] = deadlinescaling.Config(*p.DeadlineScaling)
-			}
-		}
 		go pollBacklog(ctx, reporter, opts.Transport.BacklogPollInterval, poolScaling)
 	} else if !ok {
 		setupLog.Info("Selected flow does not support broker backlog metrics", "transport", opts.effectiveTransportType())
@@ -552,8 +547,8 @@ func (g observeOnlyGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Ti
 	g.obs.ObserveOutcome(msg, sentAt, out)
 }
 
-// deadlineScalingSource is a flow whose queues can carry deadline_scaling
-// settings.
+// deadlineScalingSource is a flow that reports per-item deadlines, and whose
+// queues can carry deadline_scaling settings.
 type deadlineScalingSource interface {
 	DeadlineScaling(queueID string) (deadlinescaling.Config, bool)
 }
@@ -562,6 +557,29 @@ var (
 	_ deadlineScalingSource = (*redis.RedisSortedSetFlow)(nil)
 	_ deadlineScalingSource = (*sqlflow.Flow)(nil)
 )
+
+// poolDeadlineScaling returns the deadline_scaling settings of the pools that
+// the poller can publish the pool gauge for. That is none when flow doesn't
+// report per-item deadlines, where a pool without queues would read 0, or when
+// polling is off; it then warns about each pool that has settings.
+func poolDeadlineScaling(opts *Options, flow pipeline.Flow, pools map[string]pipeline.WorkerPoolConfig, logger logr.Logger) map[string]deadlinescaling.Config {
+	_, supported := flow.(deadlineScalingSource)
+	scaling := make(map[string]deadlinescaling.Config)
+	for id, p := range pools {
+		switch {
+		case p.DeadlineScaling == nil:
+		case !supported:
+			logger.Info("Pool deadline_scaling ignored because the transport can't report per-item deadlines. Use redis-sortedset or sql.",
+				"poolID", id, "transport", opts.effectiveTransportType())
+		case opts.Transport.BacklogPollInterval <= 0:
+			logger.Info("Pool deadline_scaling ignored because backlog polling is off",
+				"poolID", id, "flag", "--metrics-backlog-poll-interval")
+		default:
+			scaling[id] = deadlinescaling.Config(*p.DeadlineScaling)
+		}
+	}
+	return scaling
+}
 
 // pollBacklog publishes each queue's broker backlog every interval and, for
 // each pool in pools, the replicas the pool needs for all its queues' deadlines.

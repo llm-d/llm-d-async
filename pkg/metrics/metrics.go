@@ -149,7 +149,7 @@ var (
 	}, []string{LabelPoolName})
 	PoolDeadlineRequiredReplicas = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_pool_deadline_required_replicas",
-		Help: "Replicas the pool's deployment needs to finish the queued items of all its queues before their deadlines: the work due within each horizon, in replica-seconds, is summed across the queues, then divided as for async_deadline_required_replicas, with the pool's deadline_scaling settings. Only set for pools with deadline_scaling, and not after a failed deadline read on any of their queues.",
+		Help: "Experimental. Replicas the pool's deployment needs to finish the queued items of all its queues before their deadlines: the work due within each horizon, in replica-seconds, is summed across the queues, then divided as for async_deadline_required_replicas, with the pool's deadline_scaling settings. Only set for pools with deadline_scaling, on brokers that expose per-item deadlines, and not after a failed deadline read on any of their queues.",
 	}, []string{LabelPoolName})
 	QueueConfigReloads = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_queue_config_reloads_total",
