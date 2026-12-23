@@ -31,7 +31,8 @@ observations such as backlog must be deduplicated.
 | `llm_d_async_async_inference_latency_time_millis` | Histogram | Time in milliseconds spent calling `llm-d-router` (or other inference gateway), measured around each request attempt. Isolates "model time" from "queue time". Always registered. Carries a trace exemplar; see [Trace exemplars](#trace-exemplars). |
 | `llm_d_async_async_queue_residence_time_millis` | Histogram | Time in milliseconds a message spent buffered in-process, from broker ingestion until a worker pulled it for processing. Measures the async delay introduced by the system (queue time). Always registered. |
 | `llm_d_async_async_deadline_proximity_millis` | Histogram | Snapshot histogram of time in milliseconds remaining until each queued item's deadline, rebuilt once per backlog poll from exact cumulative counts per bucket (`le="0.0"` holds items past their deadline but still queued, `le="0"` when Prometheus 2.x scrapes the classic text format; higher buckets are cumulative, so every item counts in each bucket it expires in). `redis-sortedset` and `sql` transports only; Cloud Pub/Sub cannot expose per-item deadlines. Because each poll replaces the snapshot, the series is not monotonic — `rate()` is meaningless; use `histogram_quantile` per scrape. The `_sum` is estimated from bucket midpoints. |
-| `llm_d_async_async_deadline_required_replicas` | Gauge | **Experimental.** Replicas a queue needs to finish its queued items before their deadlines, recomputed independently by each processor during its backlog poll from the deadline-proximity counts and the queue's [`deadline_scaling`](deadline-scaling.md) settings. Use `max()` to de-duplicate processor replicas' independently timed snapshots. The value is per queue, so it is right only when each queue has its own deployment; do not sum queues that share a deployment. Meant as a KEDA trigger with threshold 1. Carries only `queue_id` and `queue_name`. |
+| `llm_d_async_async_deadline_required_replicas` | Gauge | **Experimental.** Replicas a queue needs to finish its queued items before their deadlines, recomputed independently by each processor during its backlog poll from the deadline-proximity counts and the queue's [`deadline_scaling`](deadline-scaling.md) settings. Use `max()` to de-duplicate processor replicas' independently timed snapshots. The value is per queue, so it is right only when each queue has its own deployment; for queues that share one, use the pool gauge below. Meant as a KEDA trigger with threshold 1. Carries only `queue_id` and `queue_name`. |
+| `llm_d_async_async_pool_deadline_required_replicas` | Gauge | **Experimental.** Replicas a worker pool's deployment needs to finish the queued items of all its queues before their deadlines: as the per-queue gauge, but with B(t) / R summed across the pool's queues before the division by (t − C) · s, using the pool's `deadline_scaling` settings and a queue's own `throughput_rps` where it has one. A failed deadline read on any of the pool's queues drops the series for that poll (see `ignoreNullValues` in [Deadline Scaling](deadline-scaling.md#scaling-with-keda)); a pool with no queues reads 0. Only pools with [`deadline_scaling`](deadline-scaling.md#worker-pools), on the `redis-sortedset` and `sql` transports. Carries only `pool_name`; aggregate processor replicas with `max()`. |
 
 **Capacity and backlog:**
 
@@ -92,10 +93,10 @@ configured on a worker pool rather than a queue) has no single queue, so its gau
 and `async_gate_decisions_total` counter carry an empty `queue_id` and `queue_name`
 and are keyed by `pool_name` alone (except when a `response-feedback` pool gate runs
 pre-claim on `redis-sortedset`, where pre-claim refusals are recorded with the
-evaluating queue's `queue_id` and `queue_name`). The pool worker limit and leased drain-limit
-gauges are always keyed by `pool_name` alone. Among per-queue series,
-`async_deadline_required_replicas` is the exception: it is keyed by `queue_id` and
-`queue_name` alone, since a sum of it by pool over-counts.
+evaluating queue's `queue_id` and `queue_name`). The pool worker limit, the leased drain-limit
+gauges and `async_pool_deadline_required_replicas` are always keyed by `pool_name` alone.
+Among per-queue series, `async_deadline_required_replicas` is the exception: it is keyed by
+`queue_id` and `queue_name` alone, since a sum of it by pool over-counts.
 
 **Example PromQL queries:**
 
