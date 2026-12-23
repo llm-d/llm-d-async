@@ -90,6 +90,10 @@ func (sr *SSEReader) Next() (SSEEvent, error) {
 		}
 
 		if err := sr.processLine(line, &eventType, &dataBuf, &hasDataField); err != nil {
+			// The rest of the rejected event is still unread. Ending the stream
+			// keeps a later Next from parsing that tail as a fresh event, and
+			// matches how a readLine error above ends it.
+			sr.eof = true
 			return SSEEvent{}, err
 		}
 	}
@@ -147,8 +151,8 @@ func (sr *SSEReader) readLine() ([]byte, error) {
 		frag, isPrefix, err := sr.br.ReadLine()
 		if len(frag) > 0 {
 			if !isPrefix && len(full) == 0 {
-				if err != nil {
-					return frag, fmt.Errorf("read line: %w", err)
+				if sr.maxBytes > 0 && len(frag) > sr.maxBytes {
+					return nil, fmt.Errorf("sse line exceeds max size of %d bytes", sr.maxBytes)
 				}
 				return frag, nil
 			}

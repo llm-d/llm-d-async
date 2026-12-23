@@ -119,7 +119,7 @@ func TestSSEReaderFraming(t *testing.T) {
 			want:  []SSEEvent{{Data: []byte("payload")}},
 		},
 		{
-			name:  "a field line without a colon is ignored",
+			name:  "an unknown field without a colon is ignored",
 			input: "bare\ndata: payload\n\n",
 			want:  []SSEEvent{{Data: []byte("payload")}},
 		},
@@ -129,7 +129,7 @@ func TestSSEReaderFraming(t *testing.T) {
 			want:  []SSEEvent{{Data: []byte(" two leading spaces")}},
 		},
 		{
-			name:  "carriage returns terminate lines",
+			name:  "crlf terminates lines",
 			input: "event: ping\r\ndata: payload\r\n\r\n",
 			want:  []SSEEvent{{Event: "ping", Data: []byte("payload")}},
 		},
@@ -231,9 +231,40 @@ func TestSSEReaderSurfacesReadErrors(t *testing.T) {
 	if !errors.Is(err, boom) {
 		t.Fatalf("Next error = %v, want it to wrap %v", err, boom)
 	}
-	// The stream is finished even though it failed for a reason other than EOF.
-	if _, err := NewSSEReader(&errReader{err: boom}).Next(); err == nil {
-		t.Fatal("expected an error from a failing reader")
+}
+
+func TestSSEReaderEndsTheStreamAfterAReadError(t *testing.T) {
+	sr := NewSSEReader(&errReader{err: errors.New("connection reset")})
+	if _, err := sr.Next(); err == nil {
+		t.Fatal("Next() error = nil, want the read error")
+	}
+	if _, err := sr.Next(); !errors.Is(err, io.EOF) {
+		t.Fatalf("Next() after a read error = %v, want io.EOF", err)
+	}
+}
+
+func TestSSEReaderEndsTheStreamAfterAnOversizedEvent(t *testing.T) {
+	// A multi-line data field rejected part way through leaves the rest of the
+	// event unread. A later Next must not parse that tail as a fresh event.
+	// Each line is inside the limit; only the accumulated data exceeds it, so
+	// the rejection comes from the data field rather than the line length.
+	input := "data: aaaa\ndata: bbbb\ndata: cccc\n\ndata: next\n\n"
+	sr := NewSSEReader(strings.NewReader(input)).WithMaxEventBytes(12)
+	if _, err := sr.Next(); err == nil {
+		t.Fatal("Next() error = nil, want the size limit to reject the event")
+	}
+	if _, err := sr.Next(); !errors.Is(err, io.EOF) {
+		t.Fatalf("Next() after an oversized event = %v, want io.EOF", err)
+	}
+}
+
+func TestSSEReaderCapsALineShorterThanTheReadBuffer(t *testing.T) {
+	// bufio returns a line under 4 KiB in one fragment, so the limit has to be
+	// applied on that path too for a maxBytes below the buffer size to hold.
+	input := "event: " + strings.Repeat("e", 100) + "\ndata: payload\n\n"
+	sr := NewSSEReader(strings.NewReader(input)).WithMaxEventBytes(16)
+	if _, err := sr.Next(); err == nil {
+		t.Fatal("Next() error = nil, want the line length limit to reject the event")
 	}
 }
 
