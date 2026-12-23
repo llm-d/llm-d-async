@@ -138,7 +138,7 @@ func TestCheckEligibility(t *testing.T) {
 			wantErr:  ErrInvalidRequestJSON,
 		},
 		{
-			name:     "completions logprobs is an integer and is rejected when positive",
+			name:     "completions logprobs is an integer and is rejected when set",
 			endpoint: EndpointCompletions,
 			body:     `{"prompt":"hi","logprobs":5}`,
 			wantErr:  ErrUnsupportedEndpoint,
@@ -150,9 +150,15 @@ func TestCheckEligibility(t *testing.T) {
 			wantErr:  ErrInvalidRequestJSON,
 		},
 		{
-			name:     "completions logprobs of zero is allowed",
+			name:     "completions logprobs of zero still requests the chosen token and is rejected",
 			endpoint: EndpointCompletions,
 			body:     `{"prompt":"hi","logprobs":0}`,
+			wantErr:  ErrUnsupportedEndpoint,
+		},
+		{
+			name:     "a null completions logprobs disables them and is allowed",
+			endpoint: EndpointCompletions,
+			body:     `{"prompt":"hi","logprobs":null}`,
 		},
 		{
 			name:     "chat logprobs is a boolean and is rejected when true",

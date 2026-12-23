@@ -83,7 +83,9 @@ func checkEligibilityDoc(endpoint Endpoint, doc map[string]json.RawMessage, opts
 			if err := json.Unmarshal(rawLP, &lp); err != nil {
 				return fmt.Errorf("%w: invalid field \"logprobs\": %w", ErrInvalidRequestJSON, err)
 			}
-			if lp > 0 {
+			// On /v1/completions, null disables logprobs and any integer from 0
+			// up requests them: 0 still returns the chosen token's logprob.
+			if lp >= 0 {
 				return fmt.Errorf("%w: logprobs is not supported for streaming continuation", ErrUnsupportedEndpoint)
 			}
 		}
