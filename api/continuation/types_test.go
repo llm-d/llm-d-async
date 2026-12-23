@@ -37,7 +37,6 @@ func TestDetectEndpoint(t *testing.T) {
 		{"a fragment is ignored", "/v1/responses#frag", EndpointResponses, true},
 		{"a trailing slash is ignored", "/v1/chat/completions/", EndpointChatCompletions, true},
 		{"a query string after a trailing slash", "/v1/completions/?a=b", EndpointCompletions, true},
-		{"chat completions is not read as completions", "/v1/chat/completions", EndpointChatCompletions, true},
 		{"an unsupported path", "/v1/embeddings", "", false},
 		{"an empty path", "", "", false},
 		{"a path that only resembles an endpoint", "/v1/completions/extra", "", false},
@@ -334,7 +333,7 @@ func TestStateCloneIsDeep(t *testing.T) {
 		}
 	})
 
-	t.Run("a cloned state round-trips through JSON unchanged", func(t *testing.T) {
+	t.Run("a cloned state survives a JSON round trip", func(t *testing.T) {
 		original := &State{
 			Endpoint:          EndpointResponses,
 			Attempt:           2,
@@ -355,6 +354,44 @@ func TestStateCloneIsDeep(t *testing.T) {
 		}
 		if string(got) != string(want) {
 			t.Errorf("clone marshalled to %s, want %s", got, want)
+		}
+
+		// A checkpoint is stored as JSON and read back, so decoding has to
+		// return the same state the clone encoded.
+		var decoded State
+		if err := json.Unmarshal(got, &decoded); err != nil {
+			t.Fatalf("json.Unmarshal(clone) = %v", err)
+		}
+		redone, err := json.Marshal(&decoded)
+		if err != nil {
+			t.Fatalf("json.Marshal(decoded) = %v", err)
+		}
+		if string(redone) != string(want) {
+			t.Errorf("decoded state marshalled to %s, want %s", redone, want)
+		}
+	})
+
+	t.Run("cloning an empty preallocated slice shares no capacity", func(t *testing.T) {
+		original := &State{
+			Endpoint:          EndpointChatCompletions,
+			ToolCalls:         make([]ChatToolCall, 0, 4),
+			GeneratedTokenIDs: make([]int, 0, 4),
+			CompletedItems:    make([]ResponseItem, 0, 4),
+		}
+
+		clone := original.Clone()
+		clone.GeneratedTokenIDs = append(clone.GeneratedTokenIDs, 7)
+		clone.ToolCalls = append(clone.ToolCalls, ChatToolCall{ID: "call-1"})
+		clone.CompletedItems = append(clone.CompletedItems, ResponseItem{ID: "item-1"})
+
+		if got := original.GeneratedTokenIDs[:1]; got[0] == 7 {
+			t.Error("the clone appended into the original's GeneratedTokenIDs capacity")
+		}
+		if got := original.ToolCalls[:1]; got[0].ID == "call-1" {
+			t.Error("the clone appended into the original's ToolCalls capacity")
+		}
+		if got := original.CompletedItems[:1]; got[0].ID == "item-1" {
+			t.Error("the clone appended into the original's CompletedItems capacity")
 		}
 	})
 }

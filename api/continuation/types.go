@@ -22,6 +22,7 @@ package continuation
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
@@ -185,7 +186,7 @@ func (it *ResponseItem) Clone() *ResponseItem {
 		return nil
 	}
 	cp := *it
-	if len(it.Summary) > 0 {
+	if it.Summary != nil {
 		cp.Summary = make([]ResponseContentPart, len(it.Summary))
 		for i, p := range it.Summary {
 			cp.Summary[i] = p
@@ -194,7 +195,7 @@ func (it *ResponseItem) Clone() *ResponseItem {
 			}
 		}
 	}
-	if len(it.Content) > 0 {
+	if it.Content != nil {
 		cp.Content = make([]ResponseContentPart, len(it.Content))
 		for i, p := range it.Content {
 			cp.Content[i] = p
@@ -203,9 +204,7 @@ func (it *ResponseItem) Clone() *ResponseItem {
 			}
 		}
 	}
-	if len(it.Raw) > 0 {
-		cp.Raw = append(json.RawMessage(nil), it.Raw...)
-	}
+	cp.Raw = slices.Clone(it.Raw)
 	return &cp
 }
 
@@ -247,6 +246,9 @@ func NewState(endpoint Endpoint) *State {
 }
 
 // HasProgress reports whether any continuable partial output has been captured.
+// ToolCalls is excluded: an interrupted attempt drops a partial chat tool call
+// rather than resuming it, since half-streamed arguments are not valid JSON, so
+// a state holding only tool calls has nothing to continue from.
 func (s *State) HasProgress() bool {
 	if s == nil {
 		return false
@@ -263,11 +265,8 @@ func (s *State) Clone() *State {
 		return nil
 	}
 	cp := *s
-	if len(s.ToolCalls) > 0 {
-		cp.ToolCalls = make([]ChatToolCall, len(s.ToolCalls))
-		copy(cp.ToolCalls, s.ToolCalls)
-	}
-	if len(s.CompletedItems) > 0 {
+	cp.ToolCalls = slices.Clone(s.ToolCalls)
+	if s.CompletedItems != nil {
 		cp.CompletedItems = make([]ResponseItem, len(s.CompletedItems))
 		for i := range s.CompletedItems {
 			cp.CompletedItems[i] = *s.CompletedItems[i].Clone()
@@ -276,11 +275,7 @@ func (s *State) Clone() *State {
 	if s.PartialItem != nil {
 		cp.PartialItem = s.PartialItem.Clone()
 	}
-	if len(s.PromptTokenIDs) > 0 {
-		cp.PromptTokenIDs = append([]int(nil), s.PromptTokenIDs...)
-	}
-	if len(s.GeneratedTokenIDs) > 0 {
-		cp.GeneratedTokenIDs = append([]int(nil), s.GeneratedTokenIDs...)
-	}
+	cp.PromptTokenIDs = slices.Clone(s.PromptTokenIDs)
+	cp.GeneratedTokenIDs = slices.Clone(s.GeneratedTokenIDs)
 	return &cp
 }
