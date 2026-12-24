@@ -26,16 +26,25 @@ import (
 	"strings"
 )
 
+// isTerminalFinishReason reports whether a finish reason means the generation
+// ended of its own accord. Any other reason, including the "abort" a model
+// server reports on engine drain, preemption or shutdown, leaves truncated
+// output that an attempt has to resume from rather than return as finished.
+// An empty reason is terminal because it only reaches here on the stream's
+// terminal marker, where the reason is then defaulted.
+func isTerminalFinishReason(reason string) bool {
+	switch reason {
+	case "", "stop", "length", "tool_calls", "content_filter":
+		return true
+	default:
+		return false
+	}
+}
+
 // Accumulator consumes SSE frames for a single streaming attempt on top of an
 // optional prior State, maintaining both the full live state (used when the
 // attempt finishes normally) and a token-capped checkpoint snapshot (used when
 // persisting mid-stream checkpoints or resuming after an interruption).
-// finishReasonAbort is the finish reason a model server reports when it ends a
-// generation itself, such as on engine drain, preemption or shutdown. The
-// output is truncated, so an attempt that ends this way is an interruption to
-// resume from, not a completed generation.
-const finishReasonAbort = "abort"
-
 type Accumulator struct {
 	endpoint Endpoint
 	opts     Options
@@ -622,7 +631,7 @@ type completionsChunk struct {
 
 func (a *Accumulator) feedCompletions(ev SSEEvent) error {
 	if ev.Done {
-		a.live.Completed = a.live.FinishReason != finishReasonAbort
+		a.live.Completed = isTerminalFinishReason(a.live.FinishReason)
 		a.streamDone = true
 		if a.live.FinishReason == "" {
 			a.live.FinishReason = "stop"
@@ -664,7 +673,7 @@ func (a *Accumulator) feedCompletions(ev SSEEvent) error {
 		}
 		if c.FinishReason != nil && *c.FinishReason != "" {
 			a.live.FinishReason = *c.FinishReason
-			a.live.Completed = *c.FinishReason != finishReasonAbort
+			a.live.Completed = isTerminalFinishReason(*c.FinishReason)
 		}
 	}
 	a.attemptDeltaTokens += chunkDeltas
@@ -700,7 +709,7 @@ type chatChunk struct {
 func (a *Accumulator) feedChatCompletions(ev SSEEvent) error {
 	if ev.Done {
 		wasCompleted := a.live.Completed
-		a.live.Completed = a.live.FinishReason != finishReasonAbort
+		a.live.Completed = isTerminalFinishReason(a.live.FinishReason)
 		a.streamDone = true
 		if a.live.FinishReason == "" {
 			if len(a.chatToolCalls) > 0 {
@@ -804,7 +813,7 @@ func (a *Accumulator) feedChatCompletions(ev SSEEvent) error {
 		}
 		if c.FinishReason != nil && *c.FinishReason != "" {
 			a.live.FinishReason = *c.FinishReason
-			a.live.Completed = *c.FinishReason != finishReasonAbort
+			a.live.Completed = isTerminalFinishReason(*c.FinishReason)
 		}
 	}
 	a.attemptDeltaTokens += chunkDeltas

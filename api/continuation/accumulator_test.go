@@ -729,6 +729,46 @@ func TestAnAbortedGenerationIsNotComplete(t *testing.T) {
 	}
 }
 
+func TestOnlyATerminalFinishReasonCompletesTheAttempt(t *testing.T) {
+	// "abort" is not the only non-terminal reason a server can report, so the
+	// check is an allowlist of the reasons that mean the model stopped on its
+	// own. Anything else leaves truncated output to resume from.
+	frames := func(reason string) []string {
+		return []string{
+			`{"choices":[{"index":0,"delta":{"content":"half an answer"}}]}`,
+			`{"choices":[{"index":0,"delta":{},"finish_reason":"` + reason + `"}]}`,
+			"[DONE]",
+		}
+	}
+
+	for _, reason := range []string{"stop", "length", "tool_calls", "content_filter"} {
+		t.Run(reason+"_completes", func(t *testing.T) {
+			a, err := consume(EndpointChatCompletions, nil, Options{}, frames(reason)...)
+			if err != nil {
+				t.Fatalf("ConsumeStream() error = %v", err)
+			}
+			if !a.FinalState().Completed {
+				t.Errorf("Completed = false, want true for finish reason %q", reason)
+			}
+		})
+	}
+
+	for _, reason := range []string{"error", "cancelled", "preempted"} {
+		t.Run(reason+"_stays_resumable", func(t *testing.T) {
+			a, err := consume(EndpointChatCompletions, nil, Options{}, frames(reason)...)
+			if !errors.Is(err, ErrIncompleteStream) {
+				t.Fatalf("ConsumeStream() error = %v, want ErrIncompleteStream", err)
+			}
+			if a.FinalState().Completed {
+				t.Errorf("Completed = true, want false for finish reason %q", reason)
+			}
+			if got := a.CheckpointSnapshot().Text; got != "half an answer" {
+				t.Errorf("checkpoint Text = %q, want the output produced before the stop", got)
+			}
+		})
+	}
+}
+
 func TestAFinishReasonOtherThanAbortCompletesTheAttempt(t *testing.T) {
 	tests := []struct {
 		name   string
