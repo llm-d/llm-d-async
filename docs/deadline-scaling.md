@@ -61,16 +61,16 @@ Each backlog poll (`--metrics-backlog-poll-interval`, default `15s`; `0` turns p
 max over t of  B(t) / (R · (t − C) · s)
 ```
 
-rounded up and capped at `max_replicas`. For a pool, B(t) / R is summed over its queues, each with its own R, before the division by (t − C) · s; C, s and the cap are the pool's.
+capped at `max_replicas`. It isn't rounded. Below 1, one replica started now would finish early, so an autoscaler can wait (see [Waiting until a replica is needed](#waiting-until-a-replica-is-needed)). For a pool, B(t) / R is summed over its queues, each with its own R, before the division by (t − C) · s; C, s and the cap are the pool's.
 
 - Items past their deadline don't count: no number of replicas makes them on time.
 - Items that may be due before a new replica could start set the gauge to `max_replicas`. A bucket doesn't tell when within it an item is due, so this covers the whole bucket that C falls in: here `cold_start_seconds` rounds up to the next boundary. With 120 it covers the items due within 2m, with 180 those due within 5m, and with 601 those due within 30m.
-- A queue with nothing due within 24 hours reads 0, and any item due within 24 hours keeps it at 1 or more. Items due later don't count until they are within 24 hours. A pool with no queues reads 0.
+- A queue with nothing due within 24 hours reads 0. Items due later don't count until they are within 24 hours. A pool with no queues reads 0.
 - A failed deadline read drops the queue's series for that poll, rather than reporting 0 from zeroed counts, and the series of its pool, whose sum would be too low. Removing the block on a reload, or removing the queue, removes the queue's series.
 
 ## Scaling with KEDA
 
-The per-queue value is right only when each queue has its own deployment: summing the gauges of queues that share one over-counts, so scale that deployment on the pool gauge instead. The per-queue gauge carries only `queue_id` and `queue_name` for that reason, and the pool gauge only `pool_name`. Every processor replica reads the whole queue and publishes the same value, so aggregate across them with `max()`. With `threshold: "1"`, the replica count the HPA aims for follows the gauge:
+The per-queue value is right only when each queue has its own deployment: summing the gauges of queues that share one over-counts, so scale that deployment on the pool gauge instead. The per-queue gauge carries only `queue_id` and `queue_name` for that reason, and the pool gauge only `pool_name`. Every processor replica reads the whole queue and publishes the same value, so aggregate across them with `max()`. With `threshold: "1"`, the HPA aims for the gauge rounded up:
 
 ```yaml
 triggers:
@@ -89,3 +89,28 @@ For queues that share a deployment, the trigger differs only in its query:
 ```
 
 KEDA reads an empty query result as 0 by default. `ignoreNullValues: "false"` makes it an error instead, so that a ScaledObject's `fallback` takes over when the series stays missing, for example after repeated failed deadline reads or while no processor is running.
+
+The HPA leaves the replica count alone while the gauge is within 10% of it (its default tolerance): at 2 replicas, a need of 2.15 adds none. A `safety_factor` of 0.9 or less makes up for that.
+
+### Waiting until a replica is needed
+
+By default KEDA starts the first replica as soon as the gauge is above 0. An `activationThreshold` just below 1 leaves the deployment at zero until the queue needs nearly the whole of one replica:
+
+```yaml
+      threshold: "1"
+      activationThreshold: "0.85"
+```
+
+For example, 40,000 items at 15 per second with a cold start of 10 minutes read 0.03 while they are due within 24 hours, 0.13 within 6 hours, 0.40 within 2 hours and 0.89 within 1 hour. KEDA starts a replica there, which needs 10 minutes to start and 45 for the items.
+
+As that replica works, the gauge falls again. Once it stays at or below the threshold for KEDA's `cooldownPeriod` (5 minutes by default), KEDA goes back to zero with items still queued. To keep a replica while requests are in flight, put the floor in the query:
+
+```yaml
+      query: |
+        clamp_min(
+          max(llm_d_async_async_deadline_required_replicas{queue_id="batch_queue"}),
+          scalar((sum(llm_d_async_async_inflight_requests{queue_id="batch_queue"}) or vector(0)) > bool 0)
+        )
+```
+
+For the pool gauge, select both series by `pool_name`. Leave `llm_d_async_async_queue_depth` out: requests that a gate holds back at zero replicas count there, so it would start the first replica right away.
