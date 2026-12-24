@@ -663,6 +663,9 @@ func TestResponsesStreamReportsAnIncompleteResponse(t *testing.T) {
 	if !got.Completed {
 		t.Error("Completed = false, want true: the server reported a terminal frame")
 	}
+	if got.IncompleteReason != "max_output_tokens" {
+		t.Errorf("IncompleteReason = %q, want max_output_tokens", got.IncompleteReason)
+	}
 }
 
 func TestAnAbortedGenerationIsNotComplete(t *testing.T) {

@@ -1000,11 +1000,13 @@ func (a *Accumulator) feedResponses(ev SSEEvent) error {
 				}
 			}
 		}
+		// response.incomplete may carry incomplete_details without a status,
+		// so the reason is read independently of the status field.
+		if frame.Response != nil && frame.Response.IncompleteDetails != nil {
+			a.live.IncompleteReason = frame.Response.IncompleteDetails.Reason
+		}
 		if frame.Response != nil && frame.Response.Status != "" {
 			a.live.Status = frame.Response.Status
-			if frame.Response.IncompleteDetails != nil {
-				a.live.IncompleteReason = frame.Response.IncompleteDetails.Reason
-			}
 		} else if evType == "response.incomplete" {
 			a.live.Status = "incomplete"
 		} else {
