@@ -454,9 +454,15 @@ func TestCheckpointSnapshotCapsAnAttemptAtMaxCheckpointTokens(t *testing.T) {
 func TestCheckpointSnapshotAdvancesOnTheNextAttempt(t *testing.T) {
 	// The cap is per attempt: a resumed request must be able to make progress
 	// rather than return the same checkpoint forever.
-	first, _ := consume(EndpointCompletions, nil, Options{MaxCheckpointTokens: 4},
-		`{"choices":[{"index":0,"text":"aaaaaa"}]}`)
+	firstFrames := make([]string, 0, 6)
+	for range 6 {
+		firstFrames = append(firstFrames, `{"choices":[{"index":0,"text":"a"}]}`)
+	}
+	first, _ := consume(EndpointCompletions, nil, Options{MaxCheckpointTokens: 4}, firstFrames...)
 	firstSnap := first.CheckpointSnapshot()
+	if !firstSnap.Capped {
+		t.Fatal("Capped = false, want the first attempt capped before resuming from it")
+	}
 
 	second, _ := consume(EndpointCompletions, firstSnap, Options{MaxCheckpointTokens: 4},
 		`{"choices":[{"index":0,"text":"b"}]}`,
