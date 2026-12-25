@@ -39,6 +39,18 @@ func (c *countingMetricSource) Query(_ context.Context) ([]Sample, error) {
 	return c.samples, c.err
 }
 
+// slowMetricSource moves its clock by duration on every query.
+type slowMetricSource struct {
+	countingMetricSource
+	clock    time.Time
+	duration time.Duration
+}
+
+func (s *slowMetricSource) Query(ctx context.Context) ([]Sample, error) {
+	s.clock = s.clock.Add(s.duration)
+	return s.countingMetricSource.Query(ctx)
+}
+
 type blockingMetricSource struct {
 	calls   atomic.Int32
 	started chan struct{}
@@ -251,6 +263,24 @@ func TestCachedMetricSource_CachesErrors(t *testing.T) {
 	_, err = cached.Query(ctx)
 	require.ErrorIs(t, err, expectedErr)
 	require.Equal(t, int32(1), inner.calls.Load())
+}
+
+func TestCachedMetricSource_CachesErrorOfQuerySlowerThanTTL(t *testing.T) {
+	inner := &slowMetricSource{duration: 10 * time.Second}
+	inner.err = errors.New("query timed out")
+	cached := NewCachedMetricSource(inner, 5*time.Second)
+	cached.now = func() time.Time { return inner.clock }
+
+	for range 2 {
+		_, err := cached.Query(context.Background())
+		require.ErrorIs(t, err, inner.err)
+	}
+	require.Equal(t, int32(1), inner.calls.Load())
+
+	inner.clock = inner.clock.Add(5 * time.Second)
+	_, err := cached.Query(context.Background())
+	require.ErrorIs(t, err, inner.err)
+	require.Equal(t, int32(2), inner.calls.Load())
 }
 
 func TestCachedMetricSource_WorksWithGates(t *testing.T) {

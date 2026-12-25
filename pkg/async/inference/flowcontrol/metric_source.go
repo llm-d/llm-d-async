@@ -44,11 +44,18 @@ type MetricSource interface {
 
 var _ MetricSource = (*PromQLMetricSource)(nil)
 
+// promQLQueryTimeout bounds one query, so that a Prometheus that accepts the
+// request and never answers ends in an error, and the gate takes its fallback.
+// Queue-level gates query on a context without a deadline. ScrapeMetricSource
+// gives its requests the same time.
+const promQLQueryTimeout = 10 * time.Second
+
 // PromQLMetricSource implements MetricSource by executing a PromQL expression
 // against a Prometheus-compatible API.
 type PromQLMetricSource struct {
-	api  v1.API
-	expr string
+	api     v1.API
+	expr    string
+	timeout time.Duration
 }
 
 // NewPromQLMetricSource creates a MetricSource that executes the given PromQL expression.
@@ -58,8 +65,9 @@ func NewPromQLMetricSource(clientConfig api.Config, expr string) (*PromQLMetricS
 		return nil, fmt.Errorf("error creating Prometheus API client: %w", err)
 	}
 	return &PromQLMetricSource{
-		api:  v1.NewAPI(client),
-		expr: expr,
+		api:     v1.NewAPI(client),
+		expr:    expr,
+		timeout: promQLQueryTimeout,
 	}, nil
 }
 
@@ -74,6 +82,8 @@ func (s *PromQLMetricSource) Expr() string {
 // Query executes the preconfigured PromQL expression and returns the result as samples.
 func (s *PromQLMetricSource) Query(ctx context.Context) ([]Sample, error) {
 	logger := log.FromContext(ctx)
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
 
 	// client_golang v1.25 added a fourth return value with PromQL info
 	// annotations; they are advisory, so they are logged like warnings but

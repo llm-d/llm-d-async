@@ -174,6 +174,9 @@ The available gate types, at a glance:
   before expiry. All Async replicas using the same `control_key` and `state_key`
   share one aggregate token bucket.
 
+Each query the Prometheus gates below send has 10 seconds to complete. A query that takes longer
+counts as failed.
+
 - `prometheus-saturation`: Queries Prometheus for a pool saturation metric. The gate closes (returns `0.0`) when saturation ≥ threshold; when open it returns `(1 - saturation) - (1 - threshold)`, i.e. the margin below the threshold.
   - `pool` (**required**): The inference pool name to filter metrics by.
   - `namespace` (optional): Kubernetes namespace to scope metric queries. Required when multiple namespaces share the same pool name with a shared Prometheus instance.
