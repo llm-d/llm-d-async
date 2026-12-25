@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"fmt"
-	"os"
 	"reflect"
 	"time"
 
@@ -13,19 +12,19 @@ import (
 	"github.com/llm-d/llm-d-async/pkg/redis"
 )
 
-// startQueuesConfigReload periodically re-reads the sorted-set queues config
-// file and applies queue set changes to the running flow: new and modified
-// queues become consumable without a restart, removed queues are drained and
-// their channels closed. An unchanged normalized config is a no-op, and a
-// file that fails to read, parse or apply leaves the last good configuration
-// exactly as it was.
+// startQueuesConfigReload periodically reloads the sorted-set transport
+// configuration, including a URL supplied by --transport-url-file, and applies
+// queue set changes to the running flow: new and modified queues become
+// consumable without a restart, removed queues are drained and their channels
+// closed. An unchanged normalized config is a no-op, and a file that fails to
+// read, parse or apply leaves the last good configuration exactly as it was.
 //
 // The merged channels observed by inference pool workers never change: the
 // merge policy learns new sources through AddRequestChannels and forgets
 // removed ones when the flow closes their channels.
 func startQueuesConfigReload(
 	ctx context.Context,
-	path string,
+	transport TransportOptions,
 	interval time.Duration,
 	lastGood *redis.SortedSetConfig,
 	flow redis.SortedSetQueueReconfigurer,
@@ -33,7 +32,7 @@ func startQueuesConfigReload(
 	pools map[string]pipeline.WorkerPoolConfig,
 	logger logr.Logger,
 ) <-chan struct{} {
-	logger = logger.WithName("queues-config-reload").WithValues("path", path, "interval", interval)
+	logger = logger.WithName("queues-config-reload").WithValues("path", transport.ConfigFile, "interval", interval)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -41,10 +40,10 @@ func startQueuesConfigReload(
 		defer ticker.Stop()
 
 		reload := func() {
-			data, err := os.ReadFile(path) // #nosec G304 -- path from trusted CLI flag
+			data, err := loadTransportConfigBytes(transport)
 			if err != nil {
 				metrics.RecordQueueConfigReload(false)
-				logger.Error(err, "Failed to read queues config file; keeping last good queues")
+				logger.Error(err, "Failed to load transport config; keeping last good queues")
 				return
 			}
 			cfg, err := redis.LoadSortedSetConfigAllowEmptyQueues(data)

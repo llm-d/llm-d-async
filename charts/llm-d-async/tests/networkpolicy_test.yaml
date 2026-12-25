@@ -1,0 +1,57 @@
+suite: network policy
+templates:
+  - templates/ap-networkpolicy.yaml
+set:
+  ap.transport: redis-pubsub
+  ap.transportConfig:
+    queues:
+      - queue_name: request-queue
+        igw_base_url: http://igw:80
+  ap.redis.secretName: redis-creds
+tests:
+  - it: should render a NetworkPolicy by default
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: spec.podSelector.matchLabels["app.kubernetes.io/name"]
+          value: llm-d-async
+      - equal:
+          path: spec.podSelector.matchLabels["app.kubernetes.io/instance"]
+          value: RELEASE-NAME
+      - equal:
+          path: spec.policyTypes[0]
+          value: Ingress
+      - contains:
+          path: spec.ingress[0].ports
+          content:
+            protocol: TCP
+            port: 8081
+      - contains:
+          path: spec.ingress[0].ports
+          content:
+            protocol: TCP
+            port: 9090
+
+  - it: should use the configured health and metrics ports
+    set:
+      ap.health.port: 8082
+      ap.metrics.port: 9091
+    asserts:
+      - contains:
+          path: spec.ingress[0].ports
+          content:
+            protocol: TCP
+            port: 8082
+      - contains:
+          path: spec.ingress[0].ports
+          content:
+            protocol: TCP
+            port: 9091
+
+  - it: should allow disabling the NetworkPolicy
+    set:
+      ap.networkPolicy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

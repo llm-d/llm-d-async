@@ -14,7 +14,7 @@ ap:
   transport: redis-sortedset
   transportConfig:
     # Connection: this dev Redis is unauthenticated, so the chart creates a Secret
-    # from the URL below and injects it as REDIS_URL (kept out of the pod args).
+    # from the URL below and mounts it as a file (kept out of the pod args).
     # For an existing Secret use urlSecret: {name: <secret>, key: url} instead.
     urlSecret:
       url: "redis://redis-master.redis.svc.cluster.local:6379"
