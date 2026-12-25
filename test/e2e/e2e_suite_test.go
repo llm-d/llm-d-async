@@ -52,8 +52,9 @@ const (
 	jaegerManifest     = "./yaml/jaeger.yaml"
 
 	// Helm chart and per-instance values for llm-d-async deployments.
-	chartPath     = "../../charts/llm-d-async"
-	helmValuesDir = "./helm"
+	chartPath      = "../../charts/llm-d-async"
+	publishedChart = "oci://ghcr.io/llm-d/charts/llm-d-async"
+	helmValuesDir  = "./helm"
 )
 
 var (
@@ -68,6 +69,7 @@ var (
 	containerRuntime = detectContainerRuntime()
 	apImage          = getEnvString("AP_IMAGE", "ghcr.io/llm-d/llm-d-async:e2e-test")
 	oldAPImage       = getEnvString("OLD_AP_IMAGE", "ghcr.io/llm-d/llm-d-async:v0.10.0")
+	oldAPChart       = getEnvString("OLD_AP_CHART", publishedChart)
 	eppImage         = getEnvString("EPP_IMAGE", "ghcr.io/llm-d/llm-d-router-endpoint-picker:"+defaultRouterRelease)
 	// gaieVersion selects the gateway-api-inference-extension release whose
 	// CRDs are fetched; decoupled from the EPP image tag because the image now
@@ -558,7 +560,7 @@ func applyManifests() {
 	}
 	if !multiReplicaOnly && !pubsubOnly {
 		oldRepo, oldTag := splitImage(oldAPImage)
-		helmInstall("old-dispatcher", helmValuesDir+"/old-dispatcher.yaml", map[string]string{
+		helmInstallChart("old-dispatcher", oldAPChart, oldTag, helmValuesDir+"/old-dispatcher.yaml", map[string]string{
 			"ap.image.repository": oldRepo,
 			"ap.image.tag":        oldTag,
 		})
@@ -616,8 +618,17 @@ func splitImage(image string) (string, string) {
 }
 
 func helmInstall(releaseName, valuesFile string, sets map[string]string) {
-	args := []string{"upgrade", "--install", releaseName, chartPath,
-		"-f", valuesFile, "-n", nsName, "--wait", "--timeout=120s"}
+	helmInstallChart(releaseName, chartPath, "", valuesFile, sets)
+}
+
+func helmInstallChart(releaseName, chart, version, valuesFile string, sets map[string]string) {
+	args := []string{"upgrade", "--install", releaseName, chart}
+	if version != "" {
+		// Helm requires --version for the v-prefixed release chart tags (e.g. v0.10.0)
+		// and ignores it when chart points to a local directory.
+		args = append(args, "--version", version)
+	}
+	args = append(args, "-f", valuesFile, "-n", nsName, "--wait", "--timeout=120s")
 	for k, v := range sets {
 		args = append(args, "--set", k+"="+v)
 	}
