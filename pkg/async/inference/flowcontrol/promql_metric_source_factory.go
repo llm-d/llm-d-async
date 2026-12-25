@@ -39,7 +39,7 @@ func NewSaturationPromQLSourceFromConfig(promConfig promapi.Config, params map[s
 		labels["namespace"] = ns
 	}
 
-	queryExpr := "1 - " + buildPromQL("llm_d_epp_flow_control_pool_saturation", labels)
+	queryExpr := "1 - " + buildPromQL(metricPoolSaturation, labels)
 	return NewPromQLMetricSource(promConfig, queryExpr)
 }
 
@@ -70,8 +70,8 @@ func NewFlowControlQueueSizePromQL(promConfig promapi.Config, inferencePool stri
 		queueLabels["namespace"] = namespace
 		podsLabels["namespace"] = namespace
 	}
-	queueMetric := buildPromQL("llm_d_epp_flow_control_queue_size", queueLabels)
-	podsMetric := buildPromQL("llm_d_epp_ready_endpoints", podsLabels)
+	queueMetric := buildPromQL(metricFlowControlQueueSize, queueLabels)
+	podsMetric := buildPromQL(metricReadyEndpoints, podsLabels)
 	query := fmt.Sprintf(
 		`1 - (sum by(inference_pool)(%s) / on() (max(%s) * %g))`,
 		queueMetric,
@@ -117,7 +117,7 @@ func NewPoolQueueSizePromQL(promConfig promapi.Config, inferencePool string, max
 	if namespace != "" {
 		queueLabels["namespace"] = namespace
 	}
-	queueMetric := buildPromQL("llm_d_epp_per_endpoint_queue_size", queueLabels)
+	queueMetric := buildPromQL(metricPerEndpointQueueSize, queueLabels)
 	query := fmt.Sprintf(
 		`1 - (avg by(name)(%s) / %g)`,
 		queueMetric,
@@ -149,8 +149,8 @@ func NewVLLMSaturationPromQL(promConfig promapi.Config, inferencePool string, ma
 		vllmLabels["namespace"] = namespace
 		podsLabels["namespace"] = namespace
 	}
-	vllmMetric := buildPromQL("vllm:num_requests_running", vllmLabels)
-	podsMetric := buildPromQL("llm_d_epp_ready_endpoints", podsLabels)
+	vllmMetric := buildPromQL(metricVLLMRunningRequests, vllmLabels)
+	podsMetric := buildPromQL(metricReadyEndpoints, podsLabels)
 	query := fmt.Sprintf(
 		`1 - (sum(%s) / on() (max(%s) * %g))`,
 		vllmMetric,
