@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"reflect"
 	"strconv"
@@ -843,19 +844,6 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 		return
 	}
 
-	// Peek instead of pop (#404): a crash below loses nothing because the
-	// claim lease, not the pop, transfers ownership. Scores are kept so
-	// release/redelivery restores the original position.
-	zs, err := r.rdb.ZRangeByScoreWithScores(ctx, queueName, &redis.ZRangeBy{
-		Min:   "-inf",
-		Max:   "+inf",
-		Count: int64(batchSize),
-	}).Result()
-	if err != nil {
-		logger.V(logutil.DEFAULT).Error(err, "Failed to peek from sorted set")
-		return
-	}
-
 	var ready []claimedRequest
 	handled := 0
 	defer func() { r.releaseClaimed(queueName, ready[handled:], logger) }()
@@ -863,7 +851,11 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 	pg := r.preClaimPoolGate(poolName)
 	var refusedPoolKeys map[string]struct{}
 
-	for _, z := range zs {
+	// Peek instead of pop (#404): a crash below loses nothing because the
+	// claim lease, not the pop, transfers ownership. Scores are kept so
+	// release/redelivery restores the original position.
+	var page peekPage
+	for z := range r.peek(ctx, queueName, batchSize, &page, logger) {
 		member, _ := z.Member.(string)
 		ir, deadline, ok := r.parseMessage(member, logger)
 		if !ok || ir == nil || ir.PublicRequest == nil {
@@ -945,6 +937,8 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			skipKey, canSkip = poolRefusalSkipKey(pg, gate, ir)
 			if canSkip {
 				if _, refused := refusedPoolKeys[skipKey]; refused {
+					page.held++
+					page.refused = true
 					continue
 				}
 			}
@@ -992,6 +986,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			// No claim was taken: the entry simply stays pending in the
 			// sorted set and is retried on a later poll.
 			pipeline.ReleaseGateReleases(releases)
+			page.held++
 			continue
 		}
 
@@ -1003,6 +998,8 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			metrics.RecordGateDecision(reason, queueID, queueName, poolName)
 			// Entry remains pending (peek, not pop): no re-enqueue churn.
 			pipeline.ReleaseGateReleases(releases)
+			page.held++
+			page.refused = true
 			if poolRefused && canSkip {
 				if refusedPoolKeys == nil {
 					refusedPoolKeys = make(map[string]struct{})
@@ -1087,6 +1084,55 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			return
 		}
 		handled++
+	}
+}
+
+// maxPeekPages bounds the pages of a queue one poll reads: the head, then
+// the pages past the entries its gate refused.
+const maxPeekPages = 10
+
+// peekPage is what a poll records about the page it is reading: how many of
+// its entries stay in the queue (refused, skipped after their pool band was
+// refused, or the gate failed) and whether any was refused or skipped.
+type peekPage struct {
+	held    int
+	refused bool
+}
+
+// peek yields queueName's entries in score order, batchSize of them at
+// first. A refused entry stays where it is, so a poll that read only the
+// head would read the same refused entries every time and never reach the
+// requests behind them (#619). After a page with a refusal, peek reads the
+// next page past the entries the poll left in the queue, as many as the
+// slots still free, up to maxPeekPages pages.
+func (r *RedisSortedSetFlow) peek(ctx context.Context, queueName string, batchSize int, page *peekPage, logger logr.Logger) iter.Seq[redis.Z] {
+	return func(yield func(redis.Z) bool) {
+		offset, want := 0, batchSize
+		for range maxPeekPages {
+			zs, err := r.rdb.ZRangeByScoreWithScores(ctx, queueName, &redis.ZRangeBy{
+				Min:    "-inf",
+				Max:    "+inf",
+				Offset: int64(offset),
+				Count:  int64(want),
+			}).Result()
+			if err != nil {
+				logger.V(logutil.DEFAULT).Error(err, "Failed to peek from sorted set")
+				return
+			}
+			*page = peekPage{}
+			for _, z := range zs {
+				if !yield(z) {
+					return
+				}
+			}
+			if !page.refused || len(zs) < want {
+				return
+			}
+			// The entries the page left in the queue still sit at offset;
+			// the others were taken, each using a slot.
+			offset += page.held
+			want = page.held
+		}
 	}
 }
 
