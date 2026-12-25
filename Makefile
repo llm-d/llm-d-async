@@ -183,6 +183,8 @@ undeploy-ap-on-k8s:
 #   REDIS_IMAGE      — Redis/Valkey image for E2E MQ    (default: valkey/valkey:8-alpine)
 #   KIND_NODE_IMAGE  — Kind Kubernetes node image       (default: kindest/node:v1.32.2, pinned by digest)
 #   PUBSUB_IMAGE     — Pub/Sub emulator image tag       (default: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators)
+#   PREVIOUS_VERSION — upgrade spec's previous release  (default: newest vX.Y.Z git tag)
+#   PREVIOUS_CHART   — chart for PREVIOUS_VERSION       (default: oci://ghcr.io/llm-d/charts/llm-d-async)
 #   CONTAINER_TOOL   — container runtime                (default: docker)
 #   E2E_SKIP_CLEANUP — set "true" to keep the Kind cluster after tests
 #   E2E_MULTI_REPLICA_ONLY — omit unrelated services/releases for the focused
