@@ -188,7 +188,7 @@ func requestURL(chMeta pipeline.RequestChannel, ir *api.InternalRequest) string 
 func (r *RandomRobinPolicy) stampHeaders(headers map[string]string, chMeta pipeline.RequestChannel, ir *api.InternalRequest) {
 	header.Set(headers, "Content-Type", "application/json")
 	if chMeta.InferenceObjective != "" {
-		header.Set(headers, "x-gateway-inference-objective", chMeta.InferenceObjective)
+		header.Set(headers, api.ObjectiveHeader, chMeta.InferenceObjective)
 	}
 	// Caller headers override the defaults above in any casing.
 	for k, v := range ir.PublicRequest.ReqHeaders() {

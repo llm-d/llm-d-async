@@ -445,3 +445,56 @@ func TestAddRequestChannels_Idempotent(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 }
+
+// The queue objective goes out as api.ObjectiveHeader only. A lane objective
+// replaces it, and a caller objective overrides it on lanes without one.
+func TestTierPriorityObjectiveHeader(t *testing.T) {
+	ch := pipeline.RequestChannel{
+		Channel:            make(chan *api.InternalRequest, 4),
+		WorkerPoolID:       "pool-q",
+		IGWBaseURL:         "http://gw",
+		InferenceObjective: "queue-objective",
+	}
+	pools := map[string]pipeline.WorkerPoolConfig{
+		"pool-q": {ID: "pool-q", Workers: 1},
+	}
+	policy := NewTierPriorityPolicy("test-queue-objective", Config{
+		TierLabel:      "tier",
+		LaneObjectives: map[string]string{"reserved-interactive": "lane-objective"},
+	})
+
+	mk := func(id, tier, class string, headers map[string]string) *api.InternalRequest {
+		return api.NewInternalRequest(api.InternalRouting{
+			Labels: map[string]string{"tier": tier, api.LabelClassification: class},
+		}, &api.RequestMessage{ID: id, Created: 1, Deadline: 9999999999, Headers: headers})
+	}
+	ch.Channel <- mk("lane", "interactive", string(api.ClassificationReserved), nil)
+	ch.Channel <- mk("queue", "batch", string(api.ClassificationOverflow), nil)
+	ch.Channel <- mk("caller", "batch", string(api.ClassificationOverflow),
+		map[string]string{api.ObjectiveHeader: "caller-objective"})
+	close(ch.Channel)
+
+	dispatch := policy.MergeRequestChannels([]pipeline.RequestChannel{ch}, pools)
+	merged := dispatch.Channels["pool-q"]
+
+	expected := map[string]string{
+		"lane":   "lane-objective",
+		"queue":  "queue-objective",
+		"caller": "caller-objective",
+	}
+	deadline := time.After(3 * time.Second)
+	for range expected {
+		select {
+		case msg := <-merged:
+			id := msg.PublicRequest.ReqID()
+			if got := msg.HttpHeaders[api.ObjectiveHeader]; got != expected[id] {
+				t.Errorf("%s: %s = %q, want %q", id, api.ObjectiveHeader, got, expected[id])
+			}
+			if got, ok := msg.HttpHeaders["x-gateway-inference-objective"]; ok {
+				t.Errorf("%s: deprecated x-gateway-inference-objective stamped as %q", id, got)
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for stamped messages")
+		}
+	}
+}
