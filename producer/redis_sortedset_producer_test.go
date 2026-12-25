@@ -514,6 +514,79 @@ func TestSubmitRequest_ReusedIDKeepsTheEarlierCancel(t *testing.T) {
 	assert.Equal(t, first, marker, "the queued first generation stays cancelled")
 }
 
+func TestCancelRequests_CoversEveryGeneration(t *testing.T) {
+	layouts := map[string]func(*testing.T) (*RedisSortedSetProducer, *miniredis.Miniredis){
+		"standalone": func(t *testing.T) (*RedisSortedSetProducer, *miniredis.Miniredis) { return setupTestProducer(t) },
+		"cluster":    newClusterLayoutProducer,
+	}
+	for name, setup := range layouts {
+		t.Run(name, func(t *testing.T) {
+			producer, mr := setup(t)
+			ctx := context.Background()
+			submit := func() string {
+				t.Helper()
+				require.NoError(t, producer.SubmitRequest(ctx, &api.RequestMessage{
+					ID:       "r",
+					Created:  time.Now().Unix(),
+					Deadline: time.Now().Add(time.Hour).Unix(),
+					Payload:  testPayload(map[string]any{"model": "test"}),
+				}))
+				token, err := mr.Get(api.RequestActiveTokenKey("r"))
+				require.NoError(t, err)
+				return token
+			}
+			cancelled := func() []string {
+				t.Helper()
+				tokens, err := mr.SMembers(api.RequestCancelledGenerationsKey("r"))
+				require.NoError(t, err)
+				return tokens
+			}
+
+			first, second, third := submit(), submit(), submit()
+			assert.InDelta(t, mr.TTL(api.RequestActiveTokenKey("r")).Seconds(), mr.TTL(api.RequestGenerationsKey("r")).Seconds(), 2,
+				"the generations set lives as long as the active marker")
+			require.NoError(t, producer.CancelRequests(ctx, []string{"r"}))
+			assert.ElementsMatch(t, []string{first, second, third}, cancelled())
+			assert.InDelta(t, cancellationMarkerTTL.Seconds(), mr.TTL(api.RequestCancelledGenerationsKey("r")).Seconds(), 2)
+			marker, err := mr.Get(api.RequestCancellationKey("r"))
+			require.NoError(t, err)
+			assert.Equal(t, third, marker, "the marker still names the active generation")
+
+			fourth := submit()
+			assert.NotContains(t, cancelled(), fourth, "a submission after the cancel is not covered")
+			require.NoError(t, producer.CancelRequests(ctx, []string{"r"}))
+			assert.ElementsMatch(t, []string{first, second, third, fourth}, cancelled())
+		})
+	}
+}
+
+func TestSubmitRequest_GenerationsKeepTheLatestDeadline(t *testing.T) {
+	layouts := map[string]func(*testing.T) (*RedisSortedSetProducer, *miniredis.Miniredis){
+		"standalone": func(t *testing.T) (*RedisSortedSetProducer, *miniredis.Miniredis) { return setupTestProducer(t) },
+		"cluster":    newClusterLayoutProducer,
+	}
+	for name, setup := range layouts {
+		t.Run(name, func(t *testing.T) {
+			producer, mr := setup(t)
+			submit := func(deadline time.Duration) {
+				t.Helper()
+				require.NoError(t, producer.SubmitRequest(context.Background(), &api.RequestMessage{
+					ID:       "r",
+					Created:  time.Now().Unix(),
+					Deadline: time.Now().Add(deadline).Unix(),
+					Payload:  testPayload(map[string]any{"model": "test"}),
+				}))
+			}
+
+			submit(time.Hour)
+			submit(time.Minute)
+			assert.InDelta(t, time.Minute.Seconds(), mr.TTL(api.RequestActiveTokenKey("r")).Seconds(), 2)
+			assert.InDelta(t, time.Hour.Seconds(), mr.TTL(api.RequestGenerationsKey("r")).Seconds(), 2,
+				"a resubmission with an earlier deadline keeps the set for the first generation")
+		})
+	}
+}
+
 // Write substrings that pick which reply dropReplyConn loses.
 const (
 	// dropEnqueueScript matches the EVAL of the enqueue script.
