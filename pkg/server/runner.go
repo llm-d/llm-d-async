@@ -420,19 +420,12 @@ func metricsServerOptions(serverCfg ServerConfig) metricsserver.Options {
 }
 
 func initInferenceClient(tlsCfg TLSConfig, totalConcurrency int, worker WorkerConfig) (*asyncworker.HTTPInferenceClient, error) {
-	tlsConfig, err := buildTLSConfig(tlsCfg)
+	transport, err := newReloadingTLSRoundTripper(tlsCfg, totalConcurrency)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build TLS configuration: %w", err)
 	}
 
-	inferenceTransport := &http.Transport{
-		MaxIdleConns:        totalConcurrency,
-		MaxIdleConnsPerHost: totalConcurrency,
-		IdleConnTimeout:     90 * time.Second,
-		TLSClientConfig:     tlsConfig,
-		ForceAttemptHTTP2:   true,
-	}
-	inferenceHTTPClient := &http.Client{Transport: otelhttp.NewTransport(inferenceTransport,
+	inferenceHTTPClient := &http.Client{Transport: otelhttp.NewTransport(transport,
 		otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
 			return "http-request"
 		}),
