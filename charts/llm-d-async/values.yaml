@@ -292,8 +292,9 @@ ap:
     # sslmode=prefer and sslmode=allow are rejected because they can use
     # plaintext. Use sslmode=disable for no TLS.
     # Set to "1.2" when an endpoint, such as an older Redis server, supports
-    # only TLS 1.2.
-    minVersion: "1.3"
+    # only TLS 1.2. Leave empty to omit the flag and use the processor's default
+    # ("1.3"), keeping compatibility with older processor images.
+    minVersion: ""
     caCertKey: ""
     certKey: ""
     keyKey: ""
