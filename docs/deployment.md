@@ -65,8 +65,10 @@ These two flags let metric gates query a Prometheus API that requires a bearer t
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `request-timeout` | `5m` | Timeout for individual inference requests. |
+| `request-timeout` | `5m` | Timeout for one inference attempt. An attempt it cuts off is retried with backoff while the request's own deadline is ahead; only the deadline ends a request as `DEADLINE_EXCEEDED`. |
 | `drain-timeout` | `2m` | Maximum time to wait for in-flight requests to complete after SIGTERM. |
+
+`request-timeout` trade-off: a generation that needs longer than `request-timeout` never completes. Each attempt is cut off and retried until the request's own deadline, and every attempt holds a worker slot for the full timeout; with the `5m` default and a 24h deadline that is about 250 attempts. Set `request-timeout` above the longest generation you expect.
 
 **Ports and endpoints:**
 
