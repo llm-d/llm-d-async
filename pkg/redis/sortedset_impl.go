@@ -1391,9 +1391,52 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 		entries = append(entries, entry)
 	}
 
+	// Only the claim's owner parks a retry, as Store.Retry checks the owner
+	// on the sql transport. The claim is renewed first, under the owner's
+	// token, so the lease is live when the retry is parked and the reclaimer
+	// cannot redeliver the request while it waits. Without a handle, or when
+	// the renewal does not return 1, this worker no longer owns the claim:
+	// another worker or the reclaimer has the request, and a parked retry
+	// would dispatch it again.
+	owned := make([]retryEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.requestID == "" {
+			owned = append(owned, entry)
+			continue
+		}
+		key := claimKey(entry.requestID, entry.requestToken)
+		v, _ := r.claimTokens.Load(key)
+		h, _ := v.(*claimHandle)
+		if h == nil || h.token == "" {
+			logger.V(logutil.DEFAULT).Info("Retry dropped: no claim held for the request", "id", entry.requestID)
+			continue
+		}
+		var res int
+		if err := retryRedisOp(ctx, func(ctx context.Context) error {
+			var err error
+			res, err = r.renewClaim(ctx, entry.originQueue, entry.requestID, entry.requestToken, entry.requestDeadline, h.token)
+			return err
+		}); err != nil {
+			// As for a failed push below: without its handle the lease lapses
+			// and the reclaimer redelivers the request.
+			r.claimTokens.CompareAndDelete(key, h)
+			logger.V(logutil.DEFAULT).Error(err, "Failed to renew claim for retry, claim released for redelivery", "id", entry.requestID)
+			continue
+		}
+		if res != 1 {
+			r.claimTokens.CompareAndDelete(key, h)
+			logger.V(logutil.DEFAULT).Info("Retry dropped: claim is owned by another worker or gone", "id", entry.requestID)
+			continue
+		}
+		owned = append(owned, entry)
+	}
+	if len(owned) == 0 {
+		return
+	}
+
 	if err := retryRedisOp(ctx, func(ctx context.Context) error {
 		pipe := r.rdb.Pipeline()
-		for _, entry := range entries {
+		for _, entry := range owned {
 			pipe.ZAdd(ctx, entry.queue, entry.value)
 		}
 		_, err := pipe.Exec(ctx)
@@ -1402,35 +1445,13 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 		// Persistence failed after retries — stop heartbeating so the
 		// lease can expire and the request is redelivered via reclaim
 		// instead of being orphaned forever.
-		for _, entry := range entries {
+		for _, entry := range owned {
 			if entry.requestID != "" {
 				r.claimTokens.Delete(claimKey(entry.requestID, entry.requestToken))
 			}
 		}
 		logger.V(logutil.DEFAULT).Error(err, "Failed to push retry batch, claim released for redelivery", "batchSize", len(batch))
 		return
-	}
-	for _, entry := range entries {
-		if entry.requestID == "" {
-			continue
-		}
-		var token string
-		if v, ok := r.claimTokens.Load(claimKey(entry.requestID, entry.requestToken)); ok {
-			if h, ok := v.(*claimHandle); ok {
-				token = h.token
-			}
-		}
-		if token == "" {
-			continue
-		}
-		res, err := r.renewClaim(ctx, entry.originQueue, entry.requestID, entry.requestToken, entry.requestDeadline, token)
-		if err != nil {
-			logger.V(logutil.DEFAULT).Error(err, "Failed to renew claim for retried request", "id", entry.requestID)
-			continue
-		}
-		if res != 1 {
-			r.claimTokens.Delete(claimKey(entry.requestID, entry.requestToken))
-		}
 	}
 	logger.V(logutil.DEBUG).Info("Pushed retry batch", "batchSize", len(batch))
 }
