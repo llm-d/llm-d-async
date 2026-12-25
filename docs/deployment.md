@@ -86,6 +86,8 @@ These two flags let metric gates query a Prometheus API that requires a bearer t
 | `tls-insecure-skip-verify` | `false` | Skip TLS certificate verification (dev/test only). |
 | `tls-min-version` | `1.3` | Minimum TLS version for the inference gateway, Redis/Valkey, and PostgreSQL. |
 
+`tls-ca-cert`, `tls-cert`, and `tls-key` are re-read when their file contents change, so a rotated mounted Secret applies to new TLS handshakes without require Async pod restart. Existing TLS connections continue until they close.
+
 `tls-min-version` does not enable TLS. Use `https://` for the inference gateway,
 `rediss://` for Redis/Valkey, and PostgreSQL `sslmode=require`, `sslmode=verify-ca`,
 or `sslmode=verify-full`. PostgreSQL `sslmode=prefer` (the default when omitted)
