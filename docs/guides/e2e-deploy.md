@@ -186,7 +186,7 @@ The values file (`docs/guides/e2e-deploy/llm-d-async-values.yaml`) configures:
 - Image: `ghcr.io/llm-d/llm-d-async:938cd44`
 - Queue: `redis-sortedset` transport, configured via `transport` / `transportConfig`.
   Connection: `transportConfig.urlSecret.url` — the chart creates a Secret from the URL and
-  injects it as `REDIS_URL` (kept out of the pod args). This dev Redis is unauthenticated;
+  mounts it as a file (kept out of the pod args). This dev Redis is unauthenticated;
   for a **credentialed or production** Redis, reference an existing Secret instead with
   `ap.transportConfig.urlSecret: {name: <secret>, key: url}`
 - Gate: `prometheus-budget` with pool=`optimized-baseline`, namespace=`${NAMESPACE}`, max_concurrency=100, baseline=0.05 (per-queue).

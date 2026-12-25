@@ -206,7 +206,7 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 
 	var queuesReloadDone <-chan struct{}
 	if watchEnabled {
-		queuesReloadDone = startQueuesConfigReload(ctx, opts.Transport.ConfigFile,
+		queuesReloadDone = startQueuesConfigReload(ctx, opts.Transport,
 			opts.Transport.ConfigWatchInterval, sortedSetConfig,
 			reconfigurer, dynamicPolicy, poolsMap, setupLog)
 	}

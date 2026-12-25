@@ -81,18 +81,9 @@ Transport config JSON document passed via --transport-config. On the new surface
 it is ap.transportConfig verbatim; otherwise it is synthesized from the deprecated
 per-backend values so existing values files keep working.
 */}}
-{{- define "llm-d-async.urlEnvVar" -}}
-{{- $transport := include "llm-d-async.transport" . -}}
-{{- if hasPrefix "redis" $transport -}}
-REDIS_URL
-{{- else if eq $transport "sql" -}}
-SQL_URL
-{{- end -}}
-{{- end -}}
-
 {{- define "llm-d-async.transportConfig" -}}
 {{- if .Values.ap.transport -}}
-{{- /* urlSecret is a chart-only directive (it wires REDIS_URL from a Secret);
+{{- /* urlSecret is a chart-only directive (it mounts the Secret and passes its URL through --transport-url-file);
        strip it so it is never passed to the processor or rendered into args. */ -}}
 {{- omit .Values.ap.transportConfig "urlSecret" | toJson -}}
 {{- else -}}
@@ -103,7 +94,7 @@ SQL_URL
 {{/*
 Synthesize a transport config JSON document from the deprecated per-backend chart
 values (ap.redis.* / ap.gcpPubSub.* / ap.otel.redisTracing). The Redis "url" is
-deliberately left unset so the injected REDIS_URL env var supplies it.
+deliberately left unset so the mounted urlSecret supplies it.
 */}}
 {{- define "llm-d-async.legacyTransportConfig" -}}
 {{- $ap := .Values.ap -}}

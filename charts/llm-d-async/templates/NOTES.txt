@@ -36,7 +36,7 @@ WARNING: the redis-pubsub transport is deprecated.
 
 WARNING: deprecated Redis connection values in use.
   ap.redis.url / ap.redis.secretName are deprecated. Provide the Redis/Valkey
-  connection on the transport surface instead — the chart injects it as REDIS_URL
+  connection on the transport surface instead — the chart mounts it as a file
   and keeps it out of the pod args:
 
     ap:

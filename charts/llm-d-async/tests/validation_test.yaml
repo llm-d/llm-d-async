@@ -125,7 +125,7 @@ tests:
             igw_base_url: "http://igw:80"
     asserts:
       - failedTemplate:
-          errorMessage: "redis transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or an inline url in ap.transportConfig (dev only). The deprecated ap.redis.url / ap.redis.secretName still work. The resolved Secret is injected as REDIS_URL."
+          errorMessage: "redis transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or an inline url in ap.transportConfig (dev only). The deprecated ap.redis.url / ap.redis.secretName still work. The resolved Secret is mounted as a file and passed with --transport-url-file."
 
   - it: should fail when the sql transport has no connection
     set:
@@ -136,7 +136,7 @@ tests:
             igw_base_url: "http://igw:80"
     asserts:
       - failedTemplate:
-          errorMessage: "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or an inline url in ap.transportConfig (dev only). The resolved Secret is injected as SQL_URL."
+          errorMessage: "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or an inline url in ap.transportConfig (dev only). The resolved Secret is mounted as a file and passed with --transport-url-file."
 
   - it: should not use a deprecated Redis secret as the SQL connection
     set:
@@ -148,4 +148,4 @@ tests:
       ap.redis.secretName: stale-redis-credentials
     asserts:
       - failedTemplate:
-          errorMessage: "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or an inline url in ap.transportConfig (dev only). The resolved Secret is injected as SQL_URL."
+          errorMessage: "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or an inline url in ap.transportConfig (dev only). The resolved Secret is mounted as a file and passed with --transport-url-file."
