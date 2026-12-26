@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -43,6 +45,10 @@ type SortedSetQueueConfig struct {
 	// this queue needs to meet its deadlines.
 	DeadlineScaling *deadlinescaling.Config `json:"deadline_scaling,omitempty"`
 	Labels          map[string]string       `json:"labels,omitempty"`
+	// DeferLateRequests, when true, dispatches requests with less time left
+	// than recent requests took after the others, unless the others have time
+	// to wait for them.
+	DeferLateRequests bool `json:"defer_late_requests,omitempty"`
 }
 
 type requestChannelData struct {
@@ -64,6 +70,7 @@ type queueRuntime struct {
 	done    chan struct{}
 	wakeCh  chan struct{}
 	started bool
+	times   requestTimes // recorded only with defer_late_requests
 }
 
 // QueueReconfigureResult describes what one ReconfigureQueues call changed,
@@ -822,7 +829,8 @@ func (r *RedisSortedSetFlow) processMessages(ctx context.Context, msgChannel cha
 }
 
 func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgChannel chan *api.InternalRequest, queueName string, queueID string, gate pipeline.Gate, logger logr.Logger, cfg SortedSetQueueConfig) {
-	currentTime := float64(time.Now().Unix())
+	now := time.Now()
+	currentTime := float64(now.Unix())
 
 	budget := gate.Budget(ctx)
 	poolName := cfg.WorkerPoolID
@@ -846,18 +854,18 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 	// Peek instead of pop (#404): a crash below loses nothing because the
 	// claim lease, not the pop, transfers ownership. Scores are kept so
 	// release/redelivery restores the original position.
-	zs, err := r.rdb.ZRangeByScoreWithScores(ctx, queueName, &redis.ZRangeBy{
-		Min:   "-inf",
-		Max:   "+inf",
-		Count: int64(batchSize),
-	}).Result()
+	var need time.Duration
+	if times := r.requestTimesOf(queueID); times != nil {
+		need = times.needed()
+	}
+	zs, inTimeFrom, err := r.peek(ctx, queueName, batchSize, now, need)
 	if err != nil {
 		logger.V(logutil.DEFAULT).Error(err, "Failed to peek from sorted set")
 		return
 	}
 
 	var ready []claimedRequest
-	handled := 0
+	taken, handled := 0, 0
 	defer func() { r.releaseClaimed(queueName, ready[handled:], logger) }()
 
 	pg := r.preClaimPoolGate(poolName)
@@ -937,6 +945,18 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 				return
 			}
 			continue
+		}
+
+		// When late requests go last, zs holds them on top of a full batch, to
+		// take the places of requests that are refused or cancelled below.
+		if taken == batchSize {
+			break
+		}
+		// Dispatch blocks until a worker takes the request, so one that was
+		// read in time can be late when its turn comes. The order is out of
+		// date then, and the next poll reads the queue again.
+		if z.Score >= inTimeFrom && time.Until(time.Unix(int64(deadline), 0)) < need {
+			break
 		}
 
 		var skipKey string
@@ -1051,6 +1071,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			pipeline.ReleaseGateReleases(releases)
 			continue
 		}
+		taken++
 		if ir.PayloadRef != "" {
 			ready = append(ready, claimedRequest{ir: ir, member: member, token: token, releases: releases})
 			continue
@@ -1088,6 +1109,46 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 		}
 		handled++
 	}
+}
+
+// peek reads the entries of one poll in the order they are handled: the first
+// batchSize by deadline.
+//
+// With need set, a request with less than need left before its deadline is
+// late. The late requests end within need, one way or another, so they keep
+// their place while the next request has at least twice need left. When it has
+// less, the requests in time go first and the late ones follow them.
+// inTimeFrom is then the lowest score of a request in time, and +Inf otherwise.
+func (r *RedisSortedSetFlow) peek(ctx context.Context, queueName string, batchSize int, now time.Time, need time.Duration) (zs []redis.Z, inTimeFrom float64, err error) {
+	read := func(c redis.Cmdable, from string) *redis.ZSliceCmd {
+		return c.ZRangeByScoreWithScores(ctx, queueName, &redis.ZRangeBy{Min: from, Max: "+inf", Count: int64(batchSize)})
+	}
+	if need == 0 {
+		zs, err := read(r.rdb, "-inf").Result()
+		if err != nil {
+			return nil, 0, fmt.Errorf("read queue %q: %w", queueName, err)
+		}
+		return zs, math.Inf(1), nil
+	}
+
+	// A score is a deadline in whole seconds plus a fraction for the submission
+	// order, so now+need is rounded up to a second.
+	from := now.Add(need + time.Second - time.Nanosecond).Unix()
+	pipe := r.rdb.Pipeline()
+	byDeadline, inTime := read(pipe, "-inf"), read(pipe, strconv.FormatInt(from, 10))
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, 0, fmt.Errorf("read queue %q: %w", queueName, err)
+	}
+	zs = byDeadline.Val()
+	next := inTime.Val()
+	if len(next) == 0 || time.Unix(int64(next[0].Score), 0).Sub(now) >= 2*need {
+		return zs, math.Inf(1), nil
+	}
+	countBefore := func(second int64) int {
+		return sort.Search(len(zs), func(i int) bool { return zs[i].Score >= float64(second) })
+	}
+	expired, late := zs[:countBefore(now.Unix())], zs[countBefore(now.Unix()):countBefore(from)]
+	return slices.Concat(expired, next, late), float64(from), nil
 }
 
 // RegisterPreClaimPoolGate registers a worker-pool gate to run together with
@@ -1443,6 +1504,7 @@ func (r *RedisSortedSetFlow) resultWorker(ctx context.Context) {
 		batch := drainBatch(msg, r.resultChannel, maxBatchSize)
 		wokeQueues := make(map[string]struct{})
 		for _, m := range batch {
+			r.recordRequestTime(m)
 			if m.Routing.DeliveryToken == 0 {
 				continue
 			}

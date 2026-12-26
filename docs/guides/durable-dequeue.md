@@ -77,7 +77,8 @@ Every exit path is paired with exactly one claim outcome:
   (`owners[claimKey]==claimToken`). Note that claim fencing is per-claim; it does
   not by itself guarantee a single terminal record across separate redelivery
   generations if downstream systems allow multiple active executions.
-- Ordering within a queue remains earliest-deadline-first; release and
+- Ordering within a queue remains earliest-deadline-first, except on a queue
+  with [`defer_late_requests`](../transports.md#dispatch-order); release and
   redelivery restore the original sort score.
 
 ## Configuration
