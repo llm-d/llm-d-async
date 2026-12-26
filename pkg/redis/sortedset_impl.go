@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"strconv"
@@ -49,7 +50,7 @@ type requestChannelData struct {
 	channel   pipeline.RequestChannel
 	queueName string
 	queueID   string
-	gate      pipeline.Gate
+	gate      *queueGate
 }
 
 // queueRuntime tracks one live queue: its dispatch channel plus the consume
@@ -79,7 +80,9 @@ type QueueReconfigureResult struct {
 // sorted-set flow that supports replacing its queue set at runtime, e.g.
 // after a hot reload of a queues configuration file. beforeCommit receives
 // every new or replacement channel after preparation but before live state is
-// changed. If it returns an error, the old registry and workers are untouched.
+// changed. The callback should only register channels. Sampling a candidate
+// gate can publish metrics even if the callback rejects the reload.
+// If it returns an error, the old registry and workers are untouched.
 type SortedSetQueueReconfigurer interface {
 	ReconfigureQueues(queues []SortedSetQueueConfig, beforeCommit func([]pipeline.RequestChannel) error) (QueueReconfigureResult, error)
 }
@@ -120,6 +123,7 @@ type RedisSortedSetFlow struct {
 	deliverySeq         atomic.Uint64 // last DeliveryToken that dispatch handed out
 	gate                pipeline.Gate
 	gateFactory         pipeline.GateFactory
+	drainingGates       metrics.DrainingGates
 	poolGates           map[string]pipeline.Gate
 
 	// queueMu guards the complete live queue state: queues, queueOrder,
@@ -235,37 +239,57 @@ func (r *RedisSortedSetFlow) validateSortedSetQueues(queues []SortedSetQueueConf
 	return nil
 }
 
-// newRequestChannel builds the dispatch channel (and attached gate) for a
-// single already-normalized, already-validated queue config.
-func (r *RedisSortedSetFlow) newRequestChannel(cfg SortedSetQueueConfig) (requestChannelData, error) {
-	workerPoolID := cfg.WorkerPoolID
+func (cfg SortedSetQueueConfig) gateOwner() pipeline.GateOwner {
+	return pipeline.GateOwner{QueueID: cfg.ID, QueueName: cfg.QueueName, WorkerPoolID: cfg.WorkerPoolID}
+}
 
-	var gate pipeline.Gate
-	if r.gateFactory != nil && cfg.GateType != "" {
-		gateCfg := cfg.GateConfig
-		gateCfg.Owner = pipeline.GateOwner{
-			QueueID:      cfg.ID,
-			QueueName:    cfg.QueueName,
-			WorkerPoolID: workerPoolID,
+// CreateGateWithOwner supplies the normalized queue's identity to the factory
+// for metric labels and admission defaults, including those of nested gates.
+func (cfg SortedSetQueueConfig) CreateGateWithOwner(factory pipeline.GateFactory) (pipeline.Gate, error) {
+	gateCfg := cfg.GateConfig
+	gateCfg.Owner = cfg.gateOwner()
+	gate, err := factory.CreateGate(gateCfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create gate for queue %q (gate_type=%q): %w", cfg.QueueName, cfg.GateType, err)
+	}
+	return gate, nil
+}
+
+// Queue routing may change independently of its admission policy.
+func (r *RedisSortedSetFlow) prepareGate(cfg SortedSetQueueConfig, old *queueRuntime) (*queueGate, error) {
+	var previous *queueGate
+	if old != nil {
+		previous = old.data.gate
+		inheritedPoolChanged := previous.usesOwnerPool && old.config.WorkerPoolID != cfg.WorkerPoolID
+		if !inheritedPoolChanged && reflect.DeepEqual(old.config.GateConfig, cfg.GateConfig) {
+			return previous, nil
 		}
-		created, err := r.gateFactory.CreateGate(gateCfg)
+	}
+	gate := r.gate
+	if r.gateFactory != nil && cfg.GateType != "" {
+		created, err := cfg.CreateGateWithOwner(r.gateFactory)
 		if err != nil {
-			return requestChannelData{}, fmt.Errorf("failed to create gate for queue %q (gate_type=%q): %w", cfg.QueueName, cfg.GateType, err)
+			return nil, err
 		}
 		gate = created
-	} else if r.gate != nil {
-		gate = r.gate
-	} else {
-		gate = pipeline.ConstOpenGate()
 	}
+	return newQueueGate(gate, previous), nil
+}
 
+// newRequestChannel builds the dispatch channel (and attached gate) for a
+// single already-normalized, already-validated queue config.
+func (r *RedisSortedSetFlow) newRequestChannel(cfg SortedSetQueueConfig, old *queueRuntime) (requestChannelData, error) {
+	gate, err := r.prepareGate(cfg, old)
+	if err != nil {
+		return requestChannelData{}, err
+	}
 	ch := pipeline.RequestChannel{
 		Channel:            make(chan *api.InternalRequest),
 		InferenceObjective: cfg.InferenceObjective,
 		RequestPathURL:     cfg.RequestPathURL,
 		IGWBaseURL:         cfg.IGWBaseURL,
 		Gate:               gate,
-		WorkerPoolID:       workerPoolID,
+		WorkerPoolID:       cfg.WorkerPoolID,
 	}
 	return requestChannelData{
 		channel:   ch,
@@ -301,6 +325,7 @@ func NewRedisSortedSetFlow(cfg SortedSetConfig, workerPools []pipeline.WorkerPoo
 		retryQueueName:         cfg.RetryQueueName,
 		defaultResultQueueName: cfg.ResultQueueName,
 		workerPools:            workerPools,
+		gate:                   pipeline.ConstOpenGate(),
 		gateFactory:            gateFactory,
 		enableTracing:          cfg.EnableTracing,
 		claimLeaseTTL:          time.Duration(cfg.ClaimLeaseTTLSeconds) * time.Second,
@@ -340,7 +365,7 @@ func NewRedisSortedSetFlow(cfg SortedSetConfig, workerPools []pipeline.WorkerPoo
 
 	r.configMap = make(map[string]SortedSetQueueConfig, len(queues))
 	for _, queueCfg := range queues {
-		data, err := r.newRequestChannel(queueCfg)
+		data, err := r.newRequestChannel(queueCfg, nil)
 		if err != nil {
 			_ = r.rdb.Close()
 			return nil, err
@@ -348,10 +373,6 @@ func NewRedisSortedSetFlow(cfg SortedSetConfig, workerPools []pipeline.WorkerPoo
 		r.configMap[queueCfg.ID] = queueCfg
 		r.queues[queueCfg.ID] = &queueRuntime{data: data, config: queueCfg, done: make(chan struct{}), wakeCh: make(chan struct{}, 1)}
 		r.queueOrder = append(r.queueOrder, queueCfg.ID)
-	}
-
-	if r.gate == nil {
-		r.gate = pipeline.ConstOpenGate()
 	}
 
 	return r, nil
@@ -467,29 +488,24 @@ func (r *RedisSortedSetFlow) ReconfigureQueues(queues []SortedSetQueueConfig, be
 		return QueueReconfigureResult{}, err
 	}
 
-	r.queueMu.Lock()
+	r.queueMu.RLock()
 	if r.stopped {
-		r.queueMu.Unlock()
+		r.queueMu.RUnlock()
 		return QueueReconfigureResult{}, errFlowStopped
 	}
-	r.queueMu.Unlock()
+	current := maps.Clone(r.queues)
+	r.queueMu.RUnlock()
 
 	// Gate creation and channel allocation may fail or be slow. Prepare only
 	// new or changed queues before touching live state; unchanged gates may
 	// own resources and must not be recreated and discarded on every poll.
 	prepared := make(map[string]*queueRuntime, len(normalized))
-	r.queueMu.RLock()
-	currentConfigs := make(map[string]SortedSetQueueConfig, len(r.queues))
-	for id, entry := range r.queues {
-		currentConfigs[id] = entry.config
-	}
-	r.queueMu.RUnlock()
 	for _, queueCfg := range normalized {
-		oldConfig, exists := currentConfigs[queueCfg.ID]
-		if exists && reflect.DeepEqual(oldConfig, queueCfg) {
+		old := current[queueCfg.ID]
+		if old != nil && reflect.DeepEqual(old.config, queueCfg) {
 			continue
 		}
-		data, err := r.newRequestChannel(queueCfg)
+		data, err := r.newRequestChannel(queueCfg, old)
 		if err != nil {
 			return QueueReconfigureResult{}, err
 		}
@@ -513,7 +529,7 @@ func (r *RedisSortedSetFlow) ReconfigureQueues(queues []SortedSetQueueConfig, be
 	newOrder := make([]string, 0, len(normalized))
 	for _, queueCfg := range normalized {
 		old, exists := r.queues[queueCfg.ID]
-		if exists && reflect.DeepEqual(old.config, queueCfg) {
+		if prepared[queueCfg.ID] == nil {
 			// Unchanged: keep channel, gate and worker exactly as they are.
 			newQueues[queueCfg.ID] = old
 			newOrder = append(newOrder, queueCfg.ID)
@@ -549,17 +565,21 @@ func (r *RedisSortedSetFlow) ReconfigureQueues(queues []SortedSetQueueConfig, be
 		if old.cancel != nil {
 			old.cancel()
 		}
-		if r.gateFactory != nil && old.config.GateType != "" {
-			metrics.RetireGateMetrics(old.data.gate)
+		next := newQueues[old.data.queueID]
+		if next == nil || next.data.gate != old.data.gate {
+			old.data.gate.retire(&r.drainingGates)
 		}
 	}
 	for _, queueCfg := range normalized {
-		old, exists := r.queues[queueCfg.ID]
-		if exists && reflect.DeepEqual(old.config, queueCfg) {
+		entry := prepared[queueCfg.ID]
+		if entry == nil {
 			continue
 		}
+		for _, instance := range entry.data.gate.instances {
+			instance.Activate(&r.drainingGates, queueCfg.gateOwner())
+		}
 		if r.ctxForQueues != nil {
-			r.startQueueWorkerLocked(r.ctxForQueues, newQueues[queueCfg.ID])
+			r.startQueueWorkerLocked(r.ctxForQueues, entry)
 		}
 	}
 
@@ -778,9 +798,9 @@ func (r *RedisSortedSetFlow) requestWorker(ctx context.Context, entry *queueRunt
 	ticker := time.NewTicker(r.pollInterval)
 	defer ticker.Stop()
 
-	gate := d.gate
-	if gate == nil {
-		gate = r.gate
+	gate := r.gate
+	if d.gate != nil {
+		gate = d.gate
 	}
 
 	metrics.InitGateDecisions(d.queueID, d.queueName, cfg.WorkerPoolID)
@@ -1151,6 +1171,9 @@ func poolRefusalSkipKey(pg, gate pipeline.Gate, ir *api.InternalRequest) (string
 	bkg, ok := pg.(bandKeyedGate)
 	if !ok {
 		return "", false
+	}
+	if tracked, ok := gate.(*queueGate); ok {
+		gate = tracked.Gate
 	}
 	switch g := gate.(type) {
 	case pipeline.DispatchGateFunc:

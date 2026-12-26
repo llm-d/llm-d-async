@@ -1662,7 +1662,7 @@ func TestSortedSetFlow_RequestWorkerRequeuesOnShutdown(t *testing.T) {
 			"": {data: requestChannelData{
 				channel:   pipeline.RequestChannel{Channel: msgChan},
 				queueName: queue,
-				gate:      noopGate(),
+				gate:      newQueueGate(noopGate(), nil),
 			}},
 		},
 		queueOrder:   []string{""},
@@ -2462,6 +2462,30 @@ func (g *stubCountingQueueGate) Apply(_ context.Context, _ *api.InternalRequest,
 	return pipeline.Continue(), nil
 }
 
+func TestQueueGateRetireDuringApply(t *testing.T) {
+	started, resume := make(chan struct{}), make(chan struct{})
+	gate := newQueueGate(pipeline.DispatchGateFunc(func(context.Context) float64 {
+		close(started)
+		<-resume
+		return 1
+	}), nil)
+	var releases []pipeline.GateReleaseFunc
+	done := make(chan pipeline.Verdict)
+	go func() {
+		v, err := gate.Apply(t.Context(), nil, &releases)
+		if err != nil {
+			t.Errorf("apply: %v", err)
+		}
+		done <- v
+	}()
+	<-started
+	gate.retire(&metrics.DrainingGates{})
+	close(resume)
+	if v := <-done; v.Action != pipeline.ActionRefuse || len(releases) != 0 {
+		t.Fatalf("stale admission: verdict=%v releases=%d", v, len(releases))
+	}
+}
+
 func TestSortedSetFlow_PreClaimPoolGateRollsBackQueueGateAndWakes(t *testing.T) {
 	server, rdb, ctx, cancel := setupTest(t)
 	defer server.Close()
@@ -2491,7 +2515,7 @@ func TestSortedSetFlow_PreClaimPoolGateRollsBackQueueGateAndWakes(t *testing.T) 
 	})
 
 	qGate := &stubCountingQueueGate{releasedCh: make(chan struct{}, 4)}
-	flow.queues["q1"].data.gate = qGate
+	flow.queues["q1"].data.gate = newQueueGate(qGate, nil)
 
 	poolGate := &stubPreClaimPoolGate{limit: 1}
 	if flow.RegisterPreClaimPoolGate("", poolGate) || flow.RegisterPreClaimPoolGate("pool-a", nil) {

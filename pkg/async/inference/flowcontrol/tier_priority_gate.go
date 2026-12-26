@@ -26,6 +26,9 @@ func NewTierPriorityAdmissionGate(saturationGate pipeline.Gate, tierLabel string
 	}
 }
 
+// VisitChildren lets a queue bind reload state to the saturation gate.
+func (g *TierPriorityAdmissionGate) VisitChildren(visit func(pipeline.Gate)) { visit(g.saturationGate) }
+
 func (g *TierPriorityAdmissionGate) RetireGateMetrics() {
 	metrics.RetireGateMetrics(g.saturationGate)
 }

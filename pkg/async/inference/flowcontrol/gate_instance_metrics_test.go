@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/llm-d/llm-d-async/api"
 	"github.com/llm-d/llm-d-async/pipeline"
 	"github.com/llm-d/llm-d-async/pkg/metrics"
 	redisflow "github.com/llm-d/llm-d-async/pkg/redis"
@@ -174,8 +175,14 @@ func TestGateInstanceMetricsAcrossQueueReload(t *testing.T) {
 	require.Equal(t, map[string]float64{first: 0, second: 0}, samples("threshold"))
 	require.Equal(t, map[string]float64{first: 1, second: 1, missing: 0}, samples("source_available"))
 
+	queue.Labels = map[string]string{"tier": "batch"}
+	changed, err := flow.ReconfigureQueues([]redisflow.SortedSetQueueConfig{queue}, nil)
+	require.NoError(t, err)
+	require.Same(t, old, changed.Added[0].Gate)
+	require.Equal(t, map[string]float64{first: .7, second: .1}, samples("value"))
+
 	queue.GateConfig = pipeline.GateConfig{GateType: "prometheus-saturation", GateParams: map[string]any{"threshold": .5, "pool": "shared"}}
-	_, err := flow.ReconfigureQueues([]redisflow.SortedSetQueueConfig{queue}, func([]pipeline.RequestChannel) error {
+	_, err = flow.ReconfigureQueues([]redisflow.SortedSetQueueConfig{queue}, func([]pipeline.RequestChannel) error {
 		return errors.New("reject replacement")
 	})
 	require.Error(t, err)
@@ -204,6 +211,69 @@ func TestGateInstanceMetricsAcrossQueueReload(t *testing.T) {
 	for _, metric := range []string{"value", "threshold", "source_available"} {
 		require.Empty(t, samples(metric))
 	}
+}
+
+func TestQueueGateMetricsDrain(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		value := "0.8"
+		if r.FormValue("query") == "new_capacity" {
+			value = "0.7"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"%s"]}]}}`, value)
+	}))
+	t.Cleanup(server.Close)
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(metrics.GetAsyncProcessorCollectors(false)...)
+	q := redisflow.SortedSetQueueConfig{ID: t.Name(), QueueName: "original", IGWBaseURL: "http://gw"}
+	config := func(pool, query string) pipeline.GateConfig {
+		return pipeline.GateConfig{GateType: "prometheus-query", GateParams: map[string]any{
+			"query": query, "pool": pool,
+		}}
+	}
+	q.GateConfig = config("a", "capacity")
+	flow := newMetricTestFlow(t, NewGateFactoryWithCacheTTL(server.URL, 0), q)
+	reload := func() pipeline.Gate {
+		t.Helper()
+		result, err := flow.ReconfigureQueues([]redisflow.SortedSetQueueConfig{q}, nil)
+		require.NoError(t, err)
+		return result.Added[0].Gate
+	}
+	values := func(queue, pool string) map[string]float64 {
+		owner := pipeline.GateOwner{QueueID: q.ID, QueueName: queue, WorkerPoolID: "default"}
+		return gateInstanceSamples(t, registry, "value", owner, pool)
+	}
+	g := flow.RequestChannels()[0].Gate
+	var releases []pipeline.GateReleaseFunc
+	v, err := g.Apply(t.Context(), &api.InternalRequest{}, &releases)
+	require.NoError(t, err)
+	require.Equal(t, pipeline.ActionContinue, v.Action)
+	q.QueueName = "renamed"
+	require.Same(t, g, reload())
+	g.Budget(t.Context())
+	require.Empty(t, values("original", "a"))
+	require.NotEmpty(t, values("renamed", "a"))
+	q.GateConfig = config("b", "capacity")
+	reload().Budget(t.Context())
+	require.NotEmpty(t, values("renamed", "a"))
+	pipeline.ReleaseGateReleases(releases)
+	require.Empty(t, values("renamed", "a"))
+
+	// The last release from a replaced gate must not delete a newer series with identical labels.
+	releases = nil
+	v, err = flow.RequestChannels()[0].Gate.Apply(t.Context(), &api.InternalRequest{}, &releases)
+	require.NoError(t, err)
+	require.Equal(t, pipeline.ActionContinue, v.Action)
+	q.GateConfig = config("b", "new_capacity")
+	current := reload()
+	require.Equal(t, .8, values("renamed", "b")["prometheus-query/"])
+	current.Budget(t.Context())
+	require.Equal(t, .7, values("renamed", "b")["prometheus-query/"])
+	pipeline.ReleaseGateReleases(releases)
+	require.Equal(t, .7, values("renamed", "b")["prometheus-query/"])
+	_, err = flow.ReconfigureQueues(nil, nil)
+	require.NoError(t, err)
+	require.Empty(t, values("renamed", "b"))
 }
 
 func gateInstanceSamples(t *testing.T, registry *prometheus.Registry, suffix string, owner pipeline.GateOwner, inferencePool string) map[string]float64 {

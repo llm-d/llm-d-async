@@ -33,12 +33,24 @@ var _ pipeline.Gate = (*RedisLeasedRateGate)(nil)
 // wait-on-refuse. Budget reports only whether a positive lease is active; the
 // exact request rate is enforced by Apply.
 type RedisLeasedRateGate struct {
-	rdb          goredis.UniversalClient
-	controlKey   string
-	stateKey     string
-	poolID       string
-	burstSeconds float64
+	rdb           goredis.UniversalClient
+	controlKey    string
+	stateKey      string
+	poolID        string
+	poolFromOwner bool
+	burstSeconds  float64
 }
+
+// NewRedisLeasedRateGateForOwner binds an implicit pool_id to the owner.
+// A queue moving to another worker pool must resolve that default again.
+func NewRedisLeasedRateGateForOwner(client goredis.UniversalClient, controlKey, stateKey string, owner pipeline.GateOwner, burstSeconds float64) *RedisLeasedRateGate {
+	gate := NewRedisLeasedRateGate(client, controlKey, stateKey, owner.WorkerPoolID, burstSeconds)
+	gate.poolFromOwner = true
+	return gate
+}
+
+// UsesOwnerPool reports whether the owning pool determines lease validity.
+func (g *RedisLeasedRateGate) UsesOwnerPool() bool { return g.poolFromOwner }
 
 // NewRedisLeasedRateGate constructs a leased rate gate. A one-second token
 // bucket is the conventional default; callers may choose a smaller burst.
