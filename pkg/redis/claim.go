@@ -201,6 +201,8 @@ type claimHandle struct {
 	deadline     float64
 	requestID    string
 	requestToken string
+	claimedAt    time.Time
+	times        *requestTimes // of the queue that claimed it; nil without defer_late_requests
 }
 
 // claimExpiry computes the lease deadline for a request claimed now: the
@@ -244,6 +246,8 @@ func (r *RedisSortedSetFlow) claimRequest(ctx context.Context, queueName string,
 		deadline:     deadline,
 		requestID:    reqID,
 		requestToken: reqToken,
+		claimedAt:    time.Now(),
+		times:        r.requestTimesOf(ir.QueueID),
 	})
 	return token, true, nil
 }
