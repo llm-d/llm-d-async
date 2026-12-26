@@ -384,7 +384,7 @@ The available gate types, at a glance:
   - `attribute` (optional): The message attribute to use for quota (e.g., `userid`). Default is `userid`.
   - `mode` (optional): `rate-limit` or `concurrency`. Default is `rate-limit`. In `concurrency` mode each admitted acquire and each release also writes a `quota-call:<counter key>:<token>` guard that expires after 2 minutes. These keys sit outside `prefix`, so a Redis ACL scoped by key pattern must allow them.
   - `limit` (**required**): The quota limit. Must be positive.
-  - `window` (optional): The time window for rate limiting (e.g., `1m`, `10s`). Default is `1m`.
+  - `window` (optional): The time window for rate limiting (e.g., `1m`, `10s`). Default is `1m`. In `concurrency` mode it is the TTL of the counter. The processor refreshes it while it holds a slot, so a request may run longer than `window`. The slots of a crashed processor stay counted until no acquire, release or refresh has touched the counter for `window`.
   - `prefix` (optional): Redis key prefix. Default is `quota:`.
   - `gating_mode` (optional): `blocking` or `classifying`. In `classifying` mode, the gate never blocks but tags the message with its quota status (`reserved` or `overflow`) in the internal metadata — see [Reserved and Overflow](../README.md#reserved-and-overflow). Default is `blocking`.
 
