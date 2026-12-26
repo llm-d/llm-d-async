@@ -2737,3 +2737,83 @@ func TestSortedSetFlow_PreClaimPoolGateSkipsRefusedScopeInPass(t *testing.T) {
 		t.Fatalf("open queue gate_closed delta = %v, want 1", afterOpen-beforeOpen)
 	}
 }
+
+// pauseOncePoolGate models a response-feedback gate whose pause begins on the
+// first queued admission check. That check is the only external wake.
+type pauseOncePoolGate struct {
+	deadline time.Time
+	checks   chan time.Time
+}
+
+func (g *pauseOncePoolGate) Budget(context.Context) float64 { return 1 }
+
+func (g *pauseOncePoolGate) Apply(ctx context.Context, msg *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	verdict, _, err := g.ApplyWithPauseDeadline(ctx, msg, releases)
+	return verdict, err
+}
+
+func (g *pauseOncePoolGate) ApplyWithPauseDeadline(context.Context, *api.InternalRequest, *[]pipeline.GateReleaseFunc) (pipeline.Verdict, time.Time, error) {
+	if g.deadline.IsZero() {
+		g.deadline = time.Now().Add(75 * time.Millisecond)
+		g.checks <- g.deadline
+	}
+	if time.Now().Before(g.deadline) {
+		return pipeline.Refuse().WithReason(metrics.ReasonGateClosed), g.deadline, nil
+	}
+	return pipeline.Continue(), time.Time{}, nil
+}
+
+func TestSortedSetFlow_WakesAfterPoolPauseWithoutPolling(t *testing.T) {
+	server, rdb, ctx, cancel := setupTest(t)
+	defer server.Close()
+	defer rdb.Close() // nolint:errcheck
+	defer cancel()
+
+	qCfg := SortedSetQueueConfig{
+		ID: "q-pause", QueueName: "pause-requests", WorkerPoolID: "pool-pause", IGWBaseURL: "http://gateway",
+	}
+	cfg := SortedSetConfig{
+		URL: "redis://" + server.Addr(), PollIntervalMs: 10000, BatchSize: 1,
+		Queues: []SortedSetQueueConfig{qCfg},
+	}
+	cfg.ApplyDefaults()
+	flow, err := NewRedisSortedSetFlow(cfg, []pipeline.WorkerPoolConfig{{ID: "pool-pause", Workers: 1}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = flow.rdb.Close() })
+	gate := &pauseOncePoolGate{checks: make(chan time.Time, 1)}
+	if !flow.RegisterPreClaimPoolGate("pool-pause", gate) {
+		t.Fatal("could not register pool gate")
+	}
+	message := api.RequestMessage{
+		ID: "pause-msg", Created: time.Now().Unix(), Deadline: time.Now().Add(time.Minute).Unix(),
+		Payload: testPayload(map[string]any{"model": "test"}),
+	}
+	if err := rdb.ZAdd(ctx, qCfg.QueueName, redis.Z{Score: float64(message.Deadline), Member: envelopeJSON(message)}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	entry := flow.queues[qCfg.ID]
+	entry.wakeCh <- struct{}{}
+	done := make(chan struct{})
+	go func() { defer close(done); flow.requestWorker(ctx, entry) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	var deadline time.Time
+	select {
+	case deadline = <-gate.checks:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not check the pending request")
+	}
+	select {
+	case got := <-entry.data.channel.Channel:
+		if got.PublicRequest.ReqID() != message.ID || time.Now().Before(deadline) {
+			t.Fatalf("unexpected dispatch: %v", got.PublicRequest.ReqID())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queue did not wake after the pool pause expired")
+	}
+}
