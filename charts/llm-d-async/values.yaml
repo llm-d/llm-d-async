@@ -45,6 +45,8 @@ ap:
     capabilities:
       drop:
         - ALL
+  networkPolicy:
+    enabled: true
   resources:
     requests:
       cpu: 100m
@@ -214,12 +216,14 @@ ap:
   #   Redis/Valkey or SQL connection: DO NOT put a credentialed "url" directly in
   #   transportConfig -- inline values are rendered into the pod args (visible via
   #   `kubectl get pod` / `helm get values`). Use transportConfig.urlSecret instead;
-  #   the chart injects it as the REDIS_URL (redis-*) or SQL_URL (sql) env var and
-  #   keeps it out of the args.
+  #   the chart mounts it as a file and keeps it out of the args.
   #   urlSecret is a chart-only directive, stripped before the config reaches the
   #   processor. Two forms:
   #     urlSecret: {name: <secret>, key: url}  # reference an existing Secret
   #     urlSecret: {url: "redis://..."}        # chart creates the Secret for you
+  # The chart mounts only the selected key from the resolved Secret as a file
+  # and passes its path to the processor with --transport-url-file, so the URL
+  # is never exposed as a Kubernetes environment variable.
   # Example (redis-sortedset):
   #   transport: redis-sortedset
   #   transportConfig:
