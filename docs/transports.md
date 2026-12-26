@@ -130,6 +130,7 @@ Each entry in `queues`/`topics` describes one request source and where its reque
 | `result_queue_name` | no | top-level `result_queue_name` | Per-queue result destination override. |
 | `result_ttl_seconds` | no | `0` (no expiry) | When > 0, sets an expiry on the result destination each time results are pushed. Used for per-request result keys (frontend enqueue mode) so unfetched results are cleaned up. |
 | `deadline_scaling` | no | — | **Experimental.** Publishes the replicas the queue's deployment needs to meet its deadlines, as a gauge for an autoscaler. See [Deadline Scaling](deadline-scaling.md). |
+| `defer_late_requests` | no | `false` | **Experimental.** `redis-sortedset` only. When `true`, requests that have less time left than recent requests took are dispatched last while the ones behind them are about to run out of time too. See [Dispatch order](#dispatch-order). |
 
 **Additional fields (`gcp-pubsub` only):**
 
@@ -265,6 +266,17 @@ The `redis`, `redis-quota` and `redis-leased-rate` gates reuse this transport's 
 A persisted implementation based on Redis SortedSets. Recommended for production: it offers persistence, priority sorting, and per-queue dispatch gates.
 
 ![Async Processor - Redis Sorted Set architecture](/docs/images/redis_sortedset_architecture.png "AP - Redis SortedSet")
+
+#### Dispatch order
+
+Each poll dispatches the requests with the earliest deadlines first. When requests arrive faster than they complete for long enough, the earliest deadlines are too close to meet, and the requests behind them are not dispatched until theirs are too close as well.
+
+With `defer_late_requests: true` on a queue, each replica estimates how long a request takes from the last 128 it dispatched that completed or missed their deadline. The estimate is 1.25 times the longest completed one, from claim to result. If more of the 128 missed their deadline than completed, it is at least twice the most time a missed one had left. A request with less time left than the estimate is late.
+
+- While the next request that is not late has at least twice the estimate left, dispatch stays by deadline. Every late request is over by the time that request would become late.
+- When it has less, a poll dispatches the requests that are not late first, by deadline, and gives late ones what is left of the batch.
+
+No request is ended before its deadline. One long request raises the estimate for the whole queue, so give requests of very different lengths separate queues.
 
 #### Payload storage
 

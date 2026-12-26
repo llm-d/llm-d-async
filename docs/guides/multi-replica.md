@@ -107,7 +107,8 @@ request generation at a time. With several consumers, however, multiple
 requests can be claimed and dispatched concurrently. The result queue reflects
 completion order, not a globally serialized deadline order.
 
-Consequently, earlier-deadline work is selected first from the broker, but
+Consequently, earlier-deadline work is selected first from the broker (except
+on a queue with [`defer_late_requests`](../transports.md#dispatch-order)), but
 strict result ordering is not guaranteed across replicas. Requests with equal
 deadlines may complete in any order. Applications that require ordered output
 must reorder results using application-level sequence data.

@@ -115,6 +115,16 @@ func TestParseSortedSetQueueConfigs(t *testing.T) {
 			},
 		},
 		{
+			name:    "defer_late_requests",
+			input:   `[{"queue_name":"q1","igw_base_url":"http://gw","defer_late_requests":true}]`,
+			wantLen: 1,
+			validate: func(t *testing.T, configs []SortedSetQueueConfig) {
+				if !configs[0].DeferLateRequests {
+					t.Error("DeferLateRequests = false, want true")
+				}
+			},
+		},
+		{
 			name:    "numeric gate params preserved as native types",
 			input:   `[{"queue_name":"q1","igw_base_url":"http://gw","gate_type":"prometheus-saturation","gate_params":{"threshold":0.7,"pool":"p1"}}]`,
 			wantLen: 1,
