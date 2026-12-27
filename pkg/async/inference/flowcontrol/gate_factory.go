@@ -241,7 +241,7 @@ func (f *GateFactory) redisClient(addr string) goredis.UniversalClient {
 	}
 	client, ok := f.redisClients[addr]
 	if !ok {
-		client = goredis.NewClient(&goredis.Options{Addr: addr})
+		client = goredis.NewClient(&goredis.Options{Addr: addr, ContextTimeoutEnabled: true})
 		f.redisClients[addr] = client
 	}
 	return client
@@ -266,8 +266,9 @@ func (f *GateFactory) Close() error {
 //   - "constant": Always returns budget 1.0 (fully open)
 //   - "redis": Queries Redis for dispatch budget
 //   - "redis-quota": Limits requests per value of a metadata attribute, counted in Redis.
-//     Params: address (required), attribute (default userid), mode (rate-limit or
-//     concurrency), limit (required), window (default 1m), prefix (default quota:),
+//     Params: address (required), attribute (default userid), attribute_value (optional
+//     static tenant identity overriding metadata), mode (rate-limit or concurrency),
+//     limit (required), window (default 1m), prefix (default quota:),
 //     gating_mode (blocking or classifying, default blocking)
 //   - "sql-quota": redis-quota counted in the sql transport's Postgres database.
 //     Takes the same params without address; window is unused in concurrency mode.
@@ -1073,20 +1074,22 @@ func paramMapAny(params map[string]any, key string) (map[string]any, error) {
 }
 
 type quotaConfig struct {
-	attribute  string
-	mode       QuotaMode
-	gatingMode GatingMode
-	limit      int
-	window     time.Duration
-	prefix     string
+	attribute      string
+	attributeValue string
+	mode           QuotaMode
+	gatingMode     GatingMode
+	limit          int
+	window         time.Duration
+	prefix         string
 }
 
 func quotaParams(gateType string, params map[string]any) (quotaConfig, error) {
 	q := quotaConfig{
-		attribute:  paramString(params, "attribute", "userid"),
-		mode:       QuotaMode(paramString(params, "mode", string(QuotaModeRateLimit))),
-		gatingMode: GatingMode(paramString(params, "gating_mode", string(GatingModeBlocking))),
-		prefix:     paramString(params, "prefix", "quota:"),
+		attribute:      paramString(params, "attribute", "userid"),
+		attributeValue: paramString(params, "attribute_value", ""),
+		mode:           QuotaMode(paramString(params, "mode", string(QuotaModeRateLimit))),
+		gatingMode:     GatingMode(paramString(params, "gating_mode", string(GatingModeBlocking))),
+		prefix:         paramString(params, "prefix", "quota:"),
 	}
 	if q.mode != QuotaModeRateLimit && q.mode != QuotaModeConcurrency {
 		return q, fmt.Errorf("%s gate: mode must be %q or %q, got %q", gateType, QuotaModeRateLimit, QuotaModeConcurrency, q.mode)
@@ -1113,5 +1116,9 @@ func quotaParams(gateType string, params map[string]any) (quotaConfig, error) {
 }
 
 func (q quotaConfig) gate(store QuotaStore) *QuotaGate {
-	return NewQuotaGate(store, q.attribute, q.mode, q.limit, q.window, q.prefix).WithGatingMode(q.gatingMode)
+	g := NewQuotaGate(store, q.attribute, q.mode, q.limit, q.window, q.prefix).WithGatingMode(q.gatingMode)
+	if q.attributeValue != "" {
+		g.WithAttributeValue(q.attributeValue)
+	}
+	return g
 }

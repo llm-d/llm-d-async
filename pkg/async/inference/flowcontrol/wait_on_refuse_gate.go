@@ -31,6 +31,16 @@ func (w *WaitOnRefuseGate) RetireGateMetrics() {
 	metrics.RetireGateMetrics(w.inner)
 }
 
+// BeginReleaseShutdown forwards shutdown cancellation to the inner gate if supported.
+func (w *WaitOnRefuseGate) BeginReleaseShutdown(ctx context.Context) {
+	type releaseShutdowner interface {
+		BeginReleaseShutdown(context.Context)
+	}
+	if s, ok := w.inner.(releaseShutdowner); ok {
+		s.BeginReleaseShutdown(ctx)
+	}
+}
+
 // ObserveOutcome forwards dispatch feedback to the wrapped gate if it observes outcomes.
 func (w *WaitOnRefuseGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, outcome feedback.DispatchOutcome) {
 	if obs, ok := w.inner.(feedback.Observer); ok {

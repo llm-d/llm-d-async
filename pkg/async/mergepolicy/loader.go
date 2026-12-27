@@ -7,6 +7,7 @@ import (
 	"os"
 
 	_ "github.com/llm-d/llm-d-async/pkg/async/mergepolicy/randomrobin"
+	_ "github.com/llm-d/llm-d-async/pkg/async/mergepolicy/tenantpriority"
 	_ "github.com/llm-d/llm-d-async/pkg/async/mergepolicy/tierpriority"
 )
 

@@ -84,6 +84,7 @@ func universalOptions(c ConnectionConfig) (*redis.UniversalOptions, error) {
 		DialTimeout:           o.DialTimeout,
 		ReadTimeout:           o.ReadTimeout,
 		WriteTimeout:          o.WriteTimeout,
+		ContextTimeoutEnabled: true,
 		PoolFIFO:              o.PoolFIFO,
 		PoolSize:              o.PoolSize,
 		PoolTimeout:           o.PoolTimeout,
@@ -99,6 +100,21 @@ func universalOptions(c ConnectionConfig) (*redis.UniversalOptions, error) {
 		IsClusterMode:         c.Mode == ModeCluster,
 		MasterName:            c.MasterName,
 	}, nil
+}
+
+// newUniversalClientWithTransport builds the go-redis client with an
+// interruptible dialer wrapper so shutdown can unblock pinned sockets.
+func newUniversalClientWithTransport(c ConnectionConfig) (redis.UniversalClient, *redis.UniversalOptions, *trackedReleaseTransport, error) {
+	opts, err := universalOptions(c)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	tr := &trackedReleaseTransport{}
+	opts.Dialer = tr.wrapDialer(redis.NewDialer(&redis.Options{
+		DialTimeout: opts.DialTimeout,
+		TLSConfig:   opts.TLSConfig,
+	}))
+	return redis.NewUniversalClient(opts), opts, tr, nil
 }
 
 // newUniversalClient builds the go-redis client for the configured topology and

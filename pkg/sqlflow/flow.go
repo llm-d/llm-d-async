@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -25,11 +27,12 @@ import (
 )
 
 const (
-	resultChannelBuffer = 64
-	storeAttempts       = 3
-	storeBackoff        = 100 * time.Millisecond
-	releaseTimeout      = 5 * time.Second
-	resultExpiryBatch   = 1000
+	resultChannelBuffer   = 64
+	storeAttempts         = 3
+	storeBackoff          = 100 * time.Millisecond
+	releaseTimeout        = 5 * time.Second
+	resultExpiryBatch     = 1000
+	sqlUndeliveredWorkers = 8
 )
 
 var (
@@ -40,10 +43,18 @@ var (
 )
 
 type queueRuntime struct {
-	config   QueueConfig
-	channel  pipeline.RequestChannel
-	gate     pipeline.Gate
-	consumer *sqlqueue.Consumer
+	config     QueueConfig
+	channel    pipeline.RequestChannel
+	gate       pipeline.Gate
+	consumer   *sqlqueue.Consumer
+	retiredCh  chan struct{}
+	retireOnce sync.Once
+}
+
+func (q *queueRuntime) closeRetired() {
+	if q.retiredCh != nil {
+		q.retireOnce.Do(func() { close(q.retiredCh) })
+	}
 }
 
 type Flow struct {
@@ -63,7 +74,21 @@ type Flow struct {
 	defaultResultQueueName string
 
 	activeReleases sync.Map
+	dispatched     sync.Map // sqlqueue.Stamp -> *queueRuntime
 	cancelChecks   *cancelBatcher
+
+	undeliveredMu           sync.Mutex
+	undispatchQ             []sqlqueue.Stamp
+	releaseQ                []sqlqueue.Stamp
+	undispatchWake          chan struct{}
+	releaseWake             chan struct{}
+	undeliveredStop         chan struct{}
+	undeliveredStarted      bool
+	undeliveredClosed       bool
+	undeliveredWg           sync.WaitGroup
+	undeliveredShutdownOnce sync.Once
+	undeliveredCtx          context.Context
+	undeliveredCancel       context.CancelFunc
 
 	consumeCancel context.CancelFunc
 	consumeWg     sync.WaitGroup
@@ -150,10 +175,12 @@ func NewWithStore(ctx context.Context, store *sqlqueue.Store, cfg Config, worker
 			}
 			gate = created
 		}
+		retiredCh := make(chan struct{})
 		rt := &queueRuntime{
-			config:   q,
-			gate:     gate,
-			consumer: sqlqueue.NewConsumer(store, q.QueueName, owner, f.leaseTTL, f.handoffTimeout),
+			config:    q,
+			gate:      gate,
+			consumer:  sqlqueue.NewConsumer(store, q.QueueName, owner, f.leaseTTL, f.handoffTimeout),
+			retiredCh: retiredCh,
 			channel: pipeline.RequestChannel{
 				Channel:            make(chan *api.InternalRequest),
 				InferenceObjective: q.InferenceObjective,
@@ -161,6 +188,10 @@ func NewWithStore(ctx context.Context, store *sqlqueue.Store, cfg Config, worker
 				IGWBaseURL:         q.IGWBaseURL,
 				Gate:               gate,
 				WorkerPoolID:       q.WorkerPoolID,
+				QueueID:            q.ID,
+				Labels:             maps.Clone(q.Labels),
+				OnUndelivered:      f.enqueueUndelivered,
+				Retired:            retiredCh,
 			},
 		}
 		f.queues = append(f.queues, rt)
@@ -283,6 +314,10 @@ func (f *Flow) Shutdown() {
 		f.hbCancel()
 	}
 	f.hbWg.Wait()
+	for _, q := range f.queues {
+		q.closeRetired()
+	}
+	f.shutdownUndelivered()
 	f.cancelChecks.stop()
 	f.quota.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
@@ -539,11 +574,13 @@ func (f *Flow) dispatchPolled(ctx context.Context, q *queueRuntime, e polled, ba
 	if len(out.releases) > 0 {
 		f.trackGateReleases(stamp, out.releases)
 	}
+	f.dispatched.Store(stamp, q)
 	ir.IngestionTime = time.Now()
 	select {
 	case q.channel.Channel <- ir:
 		return true
 	case <-ctx.Done():
+		f.dispatched.Delete(stamp)
 		f.releaseGateReleases(stamp)
 		back.now = append(back.now, row.Stamp())
 		return false
@@ -629,6 +666,224 @@ func (f *Flow) releaseGateReleases(stamp sqlqueue.Stamp) {
 	}
 }
 
+type sqlReleaseShutdowner interface {
+	BeginReleaseShutdown(context.Context)
+}
+
+func (f *Flow) enqueueUndelivered(ir *api.InternalRequest) {
+	if ir == nil || ir.PublicRequest == nil {
+		return
+	}
+	stamp := sqlqueue.Stamp{
+		Key:     sqlqueue.Key{ID: ir.PublicRequest.ReqID(), Token: ir.RequestToken},
+		Attempt: ir.DispatchAttempt,
+	}
+	f.undeliveredMu.Lock()
+	if f.undeliveredClosed {
+		f.undeliveredMu.Unlock()
+		return
+	}
+	f.undispatchQ = append(f.undispatchQ, stamp)
+	f.releaseQ = append(f.releaseQ, stamp)
+	if !f.undeliveredStarted {
+		f.undeliveredStarted = true
+		f.undispatchWake = make(chan struct{}, 1)
+		f.releaseWake = make(chan struct{}, 1)
+		f.undeliveredStop = make(chan struct{})
+		f.undeliveredCtx, f.undeliveredCancel = context.WithCancel(context.Background())
+		f.undeliveredWg.Add(2)
+		go f.undispatchLoop()
+		go f.releaseLoop()
+	}
+	undispatchWake := f.undispatchWake
+	releaseWake := f.releaseWake
+	f.undeliveredMu.Unlock()
+	select {
+	case undispatchWake <- struct{}{}:
+	default:
+	}
+	select {
+	case releaseWake <- struct{}{}:
+	default:
+	}
+}
+
+func (f *Flow) drainUndispatchQueue() []sqlqueue.Stamp {
+	f.undeliveredMu.Lock()
+	items := f.undispatchQ
+	f.undispatchQ = nil
+	f.undeliveredMu.Unlock()
+	return items
+}
+
+func (f *Flow) drainReleaseQueue() []sqlqueue.Stamp {
+	f.undeliveredMu.Lock()
+	items := f.releaseQ
+	f.releaseQ = nil
+	f.undeliveredMu.Unlock()
+	return items
+}
+
+func (f *Flow) undispatchLoop() {
+	defer f.undeliveredWg.Done()
+	ctx := f.undeliveredCtx
+	wake := f.undispatchWake
+	stop := f.undeliveredStop
+	for {
+		if items := f.drainUndispatchQueue(); len(items) > 0 {
+			f.processUndispatchBatch(ctx, items)
+			continue
+		}
+		select {
+		case <-stop:
+			if items := f.drainUndispatchQueue(); len(items) > 0 {
+				f.processUndispatchBatch(ctx, items)
+			}
+			return
+		case <-wake:
+		}
+	}
+}
+
+func (f *Flow) releaseLoop() {
+	defer f.undeliveredWg.Done()
+	wake := f.releaseWake
+	stop := f.undeliveredStop
+	for {
+		if items := f.drainReleaseQueue(); len(items) > 0 {
+			f.processReleaseBatch(items)
+			continue
+		}
+		select {
+		case <-stop:
+			if items := f.drainReleaseQueue(); len(items) > 0 {
+				f.processReleaseBatch(items)
+			}
+			return
+		case <-wake:
+		}
+	}
+}
+
+func runBoundedStampBatch(items []sqlqueue.Stamp, fn func(sqlqueue.Stamp)) {
+	if len(items) == 0 {
+		return
+	}
+	workers := min(len(items), sqlUndeliveredWorkers)
+	if workers == 1 {
+		for _, stamp := range items {
+			fn(stamp)
+		}
+		return
+	}
+	var idx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(idx.Add(1) - 1)
+				if i >= len(items) {
+					return
+				}
+				fn(items[i])
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (f *Flow) processUndispatchBatch(ctx context.Context, items []sqlqueue.Stamp) {
+	runBoundedStampBatch(items, func(stamp sqlqueue.Stamp) {
+		f.settleUndispatch(ctx, stamp)
+	})
+}
+
+func (f *Flow) processReleaseBatch(items []sqlqueue.Stamp) {
+	runBoundedStampBatch(items, func(stamp sqlqueue.Stamp) {
+		f.releaseGateReleases(stamp)
+	})
+}
+
+func (f *Flow) settleUndispatch(parentCtx context.Context, stamp sqlqueue.Stamp) {
+	val, ok := f.dispatched.LoadAndDelete(stamp)
+	if !ok {
+		return
+	}
+	q, ok := val.(*queueRuntime)
+	if !ok || q == nil || q.consumer == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, releaseTimeout)
+	defer cancel()
+	if err := q.consumer.Undispatch(ctx, []sqlqueue.Stamp{stamp}); err != nil {
+		log.FromContext(parentCtx).V(logutil.DEFAULT).Error(err, "Failed to return undelivered request; rebalance will redeliver", "id", stamp.ID)
+	}
+}
+
+func (f *Flow) shutdownUndelivered() {
+	f.undeliveredShutdownOnce.Do(func() {
+		sweepCtx, sweepCancel := context.WithTimeout(context.Background(), releaseTimeout)
+		defer sweepCancel()
+
+		for _, q := range f.queues {
+			if rs, ok := q.gate.(sqlReleaseShutdowner); ok {
+				rs.BeginReleaseShutdown(sweepCtx)
+			}
+		}
+
+		f.undeliveredMu.Lock()
+		f.undeliveredClosed = true
+		started := f.undeliveredStarted
+		stop := f.undeliveredStop
+		cancel := f.undeliveredCancel
+		f.undeliveredMu.Unlock()
+
+		if started {
+			close(stop)
+			stopCancel := context.AfterFunc(sweepCtx, cancel)
+			f.undeliveredWg.Wait()
+			stopCancel()
+			cancel()
+		}
+
+		var remDispatched []sqlqueue.Stamp
+		f.dispatched.Range(func(k, _ any) bool {
+			if stamp, ok := k.(sqlqueue.Stamp); ok {
+				remDispatched = append(remDispatched, stamp)
+			}
+			return true
+		})
+		var remReleases []sqlqueue.Stamp
+		f.activeReleases.Range(func(k, _ any) bool {
+			if stamp, ok := k.(sqlqueue.Stamp); ok {
+				remReleases = append(remReleases, stamp)
+			}
+			return true
+		})
+		if len(remDispatched) == 0 && len(remReleases) == 0 {
+			return
+		}
+		var sweepWg sync.WaitGroup
+		if len(remDispatched) > 0 {
+			sweepWg.Add(1)
+			go func() {
+				defer sweepWg.Done()
+				f.processUndispatchBatch(sweepCtx, remDispatched)
+			}()
+		}
+		if len(remReleases) > 0 {
+			sweepWg.Add(1)
+			go func() {
+				defer sweepWg.Done()
+				f.processReleaseBatch(remReleases)
+			}()
+		}
+		sweepWg.Wait()
+	})
+}
+
 func withRetries[T any](ctx context.Context, op func(context.Context) (T, error)) (T, error) {
 	var out T
 	var err error
@@ -659,6 +914,7 @@ func (f *Flow) retryWorker(ctx context.Context) {
 		}
 		reqID := msg.PublicRequest.ReqID()
 		stamp := sqlqueue.Stamp{Key: sqlqueue.Key{ID: reqID, Token: msg.RequestToken}, Attempt: msg.DispatchAttempt}
+		f.dispatched.Delete(stamp)
 		f.releaseGateReleases(stamp)
 		q, ok := f.originQueue(msg.InternalRouting)
 		if !ok {
@@ -711,6 +967,7 @@ func (f *Flow) resultWorker(ctx context.Context) {
 				Key:     sqlqueue.Key{ID: result.ID, Token: result.Routing.RequestToken},
 				Attempt: result.Routing.DispatchAttempt,
 			}
+			f.dispatched.Delete(stamp)
 			f.releaseGateReleases(stamp)
 			q, ok := f.originQueue(result.Routing)
 			if !ok {

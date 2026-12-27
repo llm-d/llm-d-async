@@ -49,6 +49,18 @@ func (c *CompositeGate) RetireGateMetrics() {
 	}
 }
 
+// BeginReleaseShutdown forwards shutdown cancellation to inner gates that support it.
+func (c *CompositeGate) BeginReleaseShutdown(ctx context.Context) {
+	type releaseShutdowner interface {
+		BeginReleaseShutdown(context.Context)
+	}
+	for _, gate := range c.gates {
+		if s, ok := gate.(releaseShutdowner); ok {
+			s.BeginReleaseShutdown(ctx)
+		}
+	}
+}
+
 // ObserveOutcome forwards dispatch feedback to every inner gate that observes outcomes.
 func (c *CompositeGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, outcome feedback.DispatchOutcome) {
 	for _, gate := range c.gates {

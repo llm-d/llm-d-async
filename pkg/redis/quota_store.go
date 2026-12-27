@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -14,8 +15,19 @@ import (
 // after slotTTL without an acquire or release, which frees slots a crashed
 // dispatcher never returned.
 type QuotaStore struct {
-	rdb     redis.UniversalClient
-	slotTTL time.Duration
+	rdb                redis.UniversalClient
+	slotTTL            time.Duration
+	releaseMu          sync.Mutex
+	releaseShutdown    bool
+	releaseTerminating bool
+	releaseShutdownCh  chan struct{}
+	releaseDoneCh      chan struct{}
+	releaseDoneErr     error
+	releaseDeadline    time.Time
+	releaseTimer       *time.Timer
+	watchedDone        map[<-chan struct{}]struct{}
+	releaseWatches     []func() bool
+	activeTransports   map[*trackedReleaseTransport]struct{}
 }
 
 func NewQuotaStore(rdb redis.UniversalClient, slotTTL time.Duration) *QuotaStore {
@@ -95,8 +107,8 @@ func (s *QuotaStore) AcquireSlot(ctx context.Context, key string, limit int) (fu
 	}
 
 	release := func() {
-		// Use a background context for release to ensure it runs even if the request context is canceled
-		remaining, err := s.releaseSlot(context.Background(), key, ttl)
+		// Derive release from the store base context so shutdown can bound in-flight releases.
+		remaining, err := s.releaseSlot(s.releaseBaseContext(), key, ttl)
 		switch {
 		case err != nil:
 			log.Log.Error(err, "Failed to release concurrency quota", "key", key)
@@ -168,7 +180,10 @@ func (s *QuotaStore) releaseSlot(ctx context.Context, key string, ttl int) (int6
 	keys := []string{key, quotaCallGuardKey(key, token)}
 	callCtx, cancel := context.WithTimeout(ctx, quotaCallTimeout)
 	defer cancel()
-	res, err := s.rdb.Eval(callCtx, releaseScript, keys, ttl, quotaCallGuardTTL.Milliseconds()).Int64()
+	if err := callCtx.Err(); err != nil {
+		return 0, fmt.Errorf("release concurrency quota: %w", err)
+	}
+	res, err := s.evalRelease(callCtx, releaseScript, keys, ttl, quotaCallGuardTTL.Milliseconds())
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return 0, fmt.Errorf("release concurrency quota: %w", err)
 	}

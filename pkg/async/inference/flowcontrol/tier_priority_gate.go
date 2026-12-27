@@ -30,6 +30,16 @@ func (g *TierPriorityAdmissionGate) RetireGateMetrics() {
 	metrics.RetireGateMetrics(g.saturationGate)
 }
 
+// BeginReleaseShutdown forwards shutdown cancellation to the saturation gate if supported.
+func (g *TierPriorityAdmissionGate) BeginReleaseShutdown(ctx context.Context) {
+	type releaseShutdowner interface {
+		BeginReleaseShutdown(context.Context)
+	}
+	if s, ok := g.saturationGate.(releaseShutdowner); ok {
+		s.BeginReleaseShutdown(ctx)
+	}
+}
+
 func (g *TierPriorityAdmissionGate) Budget(ctx context.Context) float64 {
 	return g.saturationGate.Budget(ctx)
 }

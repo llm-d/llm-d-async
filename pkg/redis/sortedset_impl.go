@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"strconv"
@@ -46,10 +47,18 @@ type SortedSetQueueConfig struct {
 }
 
 type requestChannelData struct {
-	channel   pipeline.RequestChannel
-	queueName string
-	queueID   string
-	gate      pipeline.Gate
+	channel    pipeline.RequestChannel
+	queueName  string
+	queueID    string
+	gate       pipeline.Gate
+	retiredCh  chan struct{}
+	retireOnce *sync.Once
+}
+
+func (d *requestChannelData) closeRetired() {
+	if d.retiredCh != nil && d.retireOnce != nil {
+		d.retireOnce.Do(func() { close(d.retiredCh) })
+	}
 }
 
 // queueRuntime tracks one live queue: its dispatch channel plus the consume
@@ -105,22 +114,112 @@ end
 return 0
 `)
 
+const (
+	undeliveredWorkers            = 8
+	undeliveredOpTimeout          = 2 * time.Second
+	undeliveredShutdownTimeout    = 5 * time.Second
+	shutdownGraceBudget           = 8 * time.Second
+	shutdownOuterGrace            = 9500 * time.Millisecond
+	minParkedClaimDropBudget      = 1500 * time.Millisecond
+	minUndeliveredCleanupBudget   = 1500 * time.Millisecond
+	minPostAckParkedReserve       = 1 * time.Second
+	shutdownPostAckCleanupTimeout = 2 * time.Second
+	undeliveredClaimMaxAttempts   = 2
+	undeliveredClaimRetryBackoff  = 10 * time.Millisecond
+)
+
+// releaseUndeliveredClaimScript atomically returns a claimed request to pending
+// using the member stored in KEYS[2] (claimed), strictly fenced against the
+// delivery's original ownership token ARGV[3].
+var releaseUndeliveredClaimScript = redis.NewScript(`
+if redis.call('HGET', KEYS[3], ARGV[1]) ~= ARGV[3] then
+  return 0
+end
+local member = redis.call('HGET', KEYS[2], ARGV[1])
+if not member then
+  redis.call('HDEL', KEYS[3], ARGV[1])
+  redis.call('ZREM', KEYS[4], ARGV[1])
+  return 0
+end
+redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), member)
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('HDEL', KEYS[3], ARGV[1])
+redis.call('ZREM', KEYS[4], ARGV[1])
+return 1
+`)
+
+type deliveryClaimRecord struct {
+	claimID   string
+	queueName string
+	queueID   string
+	token     string
+	score     float64
+	handle    *claimHandle
+}
+
+type gateShutdownCall struct {
+	done chan struct{}
+}
+
+type undeliveredItem struct {
+	deliveryToken uint64
+	queueID       string
+}
+
+type opsClientBox struct {
+	client redis.UniversalClient
+}
+
 type RedisSortedSetFlow struct {
-	rdb redis.UniversalClient
+	rdb                   redis.UniversalClient
+	rdbTransport          *trackedReleaseTransport
+	shutdownOpsClient     atomic.Pointer[opsClientBox]
+	shutdownOuterDeadline atomic.Int64 // UnixNano of outer post-drain shutdown deadline (0 outside Shutdown)
+	shutdownOpsMu         sync.Mutex
+	shutdownOpsClose      func()
+	shutdownOpsDone       bool
 	// clusterKeys selects the hash-tagged layout for private claim keys so
 	// each per-queue script stays within one Redis Cluster slot.
-	clusterKeys         bool
-	cancellationChecker api.CancellationChecker
-	retryChannel        chan pipeline.RetryMessage
-	resultChannel       chan api.ResultMessage
-	pollInterval        time.Duration
-	batchSize           int
-	retryQueueName      string
-	activeReleases      sync.Map
-	deliverySeq         atomic.Uint64 // last DeliveryToken that dispatch handed out
-	gate                pipeline.Gate
-	gateFactory         pipeline.GateFactory
-	poolGates           map[string]pipeline.Gate
+	clusterKeys            bool
+	cancellationChecker    api.CancellationChecker
+	retryChannel           chan pipeline.RetryMessage
+	resultChannel          chan api.ResultMessage
+	pollInterval           time.Duration
+	batchSize              int
+	retryQueueName         string
+	activeReleases         sync.Map
+	deliveryClaims         sync.Map      // uint64 DeliveryToken -> *deliveryClaimRecord
+	inFlightDeliveryClaims sync.Map      // uint64 DeliveryToken -> *deliveryClaimRecord (kept until Redis confirms)
+	deliverySeq            atomic.Uint64 // last DeliveryToken that dispatch handed out
+	gate                   pipeline.Gate
+	gateFactory            pipeline.GateFactory
+	poolGates              map[string]pipeline.Gate
+
+	// undeliveredMu is a leaf mutex (never nested with queueMu) guarding the
+	// transport-owned decoupled claim/release cleanup queues.
+	undeliveredMu             sync.Mutex
+	claimQ                    []undeliveredItem
+	releaseQ                  []undeliveredItem
+	claimWake                 chan struct{}
+	releaseWake               chan struct{}
+	undeliveredStop           chan struct{}
+	undeliveredStarted        bool
+	undeliveredClosed         bool
+	claimWg                   sync.WaitGroup
+	releaseWg                 sync.WaitGroup
+	undeliveredShutdownOnce   sync.Once
+	shutdownOnce              sync.Once
+	undeliveredShutdownBudget time.Duration
+	undeliveredCtx            context.Context
+	undeliveredCancel         context.CancelFunc
+	inFlightReleaseGates      map[uint64][]pipeline.Gate
+	shutdownReleaseCtx        context.Context
+	shutdownGateCalls         map[any]*gateShutdownCall
+	shutdownCompleted         bool
+	preShutdownClaimCtx       context.Context
+	preShutdownClaimCancel    context.CancelFunc
+	preShutdownClaimsCanceled bool
+	claimWorkerAbort          atomic.Bool
 
 	// queueMu guards the complete live queue state: queues, queueOrder,
 	// configMap, defaultRequestQueueName and stopped. consumeWg.Add for a
@@ -268,6 +367,7 @@ func (r *RedisSortedSetFlow) newRequestChannel(cfg SortedSetQueueConfig) (reques
 		gate = pipeline.ConstOpenGate()
 	}
 
+	retiredCh := make(chan struct{})
 	ch := pipeline.RequestChannel{
 		Channel:            make(chan *api.InternalRequest),
 		InferenceObjective: cfg.InferenceObjective,
@@ -275,12 +375,18 @@ func (r *RedisSortedSetFlow) newRequestChannel(cfg SortedSetQueueConfig) (reques
 		IGWBaseURL:         cfg.IGWBaseURL,
 		Gate:               gate,
 		WorkerPoolID:       workerPoolID,
+		QueueID:            cfg.ID,
+		Labels:             maps.Clone(cfg.Labels),
+		OnUndelivered:      r.enqueueUndelivered,
+		Retired:            retiredCh,
 	}
 	return requestChannelData{
-		channel:   ch,
-		queueName: cfg.QueueName,
-		queueID:   cfg.ID,
-		gate:      gate,
+		channel:    ch,
+		queueName:  cfg.QueueName,
+		queueID:    cfg.ID,
+		gate:       gate,
+		retiredCh:  retiredCh,
+		retireOnce: &sync.Once{},
 	}, nil
 }
 
@@ -290,8 +396,75 @@ type RedisClientRegistrar interface {
 	RegisterRedisClient(client redis.UniversalClient, options *redis.UniversalOptions)
 }
 
+func (r *RedisSortedSetFlow) opsClientWithRecovery() (redis.UniversalClient, bool) {
+	if box := r.shutdownOpsClient.Load(); box != nil && box.client != nil {
+		return box.client, true
+	}
+	return r.rdb, false
+}
+
+func (r *RedisSortedSetFlow) opsClient() redis.UniversalClient {
+	cli, _ := r.opsClientWithRecovery()
+	return cli
+}
+
+func (r *RedisSortedSetFlow) ensureShutdownOpsClient() (redis.UniversalClient, bool) {
+	if box := r.shutdownOpsClient.Load(); box != nil && box.client != nil {
+		return box.client, true
+	}
+	r.shutdownOpsMu.Lock()
+	defer r.shutdownOpsMu.Unlock()
+	if r.shutdownOpsDone {
+		return r.rdb, false
+	}
+	if box := r.shutdownOpsClient.Load(); box != nil && box.client != nil {
+		return box.client, true
+	}
+	opsCli, closeOps := newShutdownOpsClient(r.rdb)
+	if closeOps == nil {
+		return r.rdb, false
+	}
+	r.shutdownOpsClose = closeOps
+	r.shutdownOpsClient.Store(&opsClientBox{client: opsCli})
+	return opsCli, true
+}
+
+func (r *RedisSortedSetFlow) closeShutdownOpsClient() {
+	r.shutdownOpsMu.Lock()
+	r.shutdownOpsDone = true
+	closeOps := r.shutdownOpsClose
+	r.shutdownOpsClose = nil
+	r.shutdownOpsClient.Store(nil)
+	r.shutdownOpsMu.Unlock()
+	if closeOps != nil {
+		closeOps()
+	}
+}
+
+func (r *RedisSortedSetFlow) preShutdownClaimContext() context.Context {
+	r.undeliveredMu.Lock()
+	defer r.undeliveredMu.Unlock()
+	if r.preShutdownClaimCtx == nil {
+		r.preShutdownClaimCtx, r.preShutdownClaimCancel = context.WithCancel(context.Background())
+		if r.preShutdownClaimsCanceled {
+			r.preShutdownClaimCancel()
+		}
+	}
+	return r.preShutdownClaimCtx
+}
+
+func (r *RedisSortedSetFlow) cancelPreShutdownClaims() {
+	r.undeliveredMu.Lock()
+	r.preShutdownClaimsCanceled = true
+	cancel := r.preShutdownClaimCancel
+	r.undeliveredMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func NewRedisSortedSetFlow(cfg SortedSetConfig, workerPools []pipeline.WorkerPoolConfig, gateFactory pipeline.GateFactory) (*RedisSortedSetFlow, error) {
-	rdb, redisOptions, err := newUniversalClient(cfg.connection())
+	rdb, redisOptions, rdbTransport, err := newUniversalClientWithTransport(cfg.connection())
 	if err != nil {
 		return nil, fmt.Errorf("invalid Redis connection config: %w", err)
 	}
@@ -300,6 +473,7 @@ func NewRedisSortedSetFlow(cfg SortedSetConfig, workerPools []pipeline.WorkerPoo
 	}
 	r := &RedisSortedSetFlow{
 		rdb:                    rdb,
+		rdbTransport:           rdbTransport,
 		clusterKeys:            cfg.Mode == ModeCluster,
 		queues:                 make(map[string]*queueRuntime, len(cfg.Queues)),
 		queueOrder:             make([]string, 0, len(cfg.Queues)),
@@ -558,6 +732,7 @@ func (r *RedisSortedSetFlow) ReconfigureQueues(queues []SortedSetQueueConfig, be
 		if old.cancel != nil {
 			old.cancel()
 		}
+		old.data.closeRetired()
 		if r.gateFactory != nil && old.config.GateType != "" {
 			metrics.RetireGateMetrics(old.data.gate)
 		}
@@ -607,17 +782,115 @@ func (r *RedisSortedSetFlow) ReconfigureQueues(queues []SortedSetQueueConfig, be
 	return result, nil
 }
 
+func (r *RedisSortedSetFlow) undeliveredCleanupTimeout() time.Duration {
+	if r.undeliveredShutdownBudget > 0 {
+		return r.undeliveredShutdownBudget
+	}
+	return undeliveredShutdownTimeout
+}
+
 func (r *RedisSortedSetFlow) Shutdown() {
-	if r.drainCancel != nil {
-		r.drainCancel()
-	}
-	r.drainWg.Wait()
-	if r.hbCancel != nil {
-		r.hbCancel()
-	}
-	r.hbWg.Wait()
-	r.dropParkedClaims(context.Background())
-	_ = r.rdb.Close()
+	r.shutdownOnce.Do(func() {
+		shutdownStart := time.Now()
+		budget := r.undeliveredCleanupTimeout()
+		totalBudget := max(shutdownGraceBudget, budget)
+		outerGrace := max(shutdownOuterGrace, totalBudget)
+		graceDeadline := shutdownStart.Add(totalBudget)
+		outerDeadline := shutdownStart.Add(outerGrace)
+		releaseSweepCtx, releaseSweepCancel := context.WithTimeout(context.Background(), min(budget, totalBudget))
+		defer releaseSweepCancel()
+		defer r.finishGateReleaseShutdown()
+
+		r.shutdownOuterDeadline.Store(outerDeadline.UnixNano())
+		defer r.shutdownOuterDeadline.Store(0)
+
+		// Reserve an isolated shutdown client so result, retry, claim, and
+		// parked-retry cleanup never starve on a constrained transport pool
+		// held by a stalled in-flight quota release.
+		if _, isolated := r.ensureShutdownOpsClient(); isolated {
+			// Unblock any pre-shutdown claim return waiting on the original pool
+			// so shutdownUndelivered can retry it promptly via shutdownOpsClient.
+			r.cancelPreShutdownClaims()
+		}
+
+		// Install and broadcast shutdownReleaseCtx before waiting on drainWg so
+		// in-flight and drained result/retry releases observe the shutdown budget.
+		r.beginGateReleaseShutdown(releaseSweepCtx)
+
+		if r.drainCancel != nil {
+			r.drainCancel()
+		}
+		r.drainWg.Wait()
+		if r.hbCancel != nil {
+			r.hbCancel()
+		}
+		r.hbWg.Wait()
+
+		// Run undelivered recovery and parked-retry claim drops concurrently
+		// under the grace deadline, allowing bounded floors on slow drains
+		// while clamping both to the single outer shutdown deadline.
+		remainingGrace := time.Until(graceDeadline)
+		remainingOuter := time.Until(outerDeadline)
+		undeliveredFloor := min(budget, minUndeliveredCleanupBudget)
+
+		var dropBudget, undeliveredWindow time.Duration
+		if remainingGrace >= minParkedClaimDropBudget {
+			dropBudget = min(remainingGrace, parkedClaimDropTimeout)
+			undeliveredWindow = remainingGrace
+		} else if remainingOuter > 0 {
+			dropBudget = min(parkedClaimDropTimeout, min(minParkedClaimDropBudget, remainingOuter))
+			undeliveredWindow = min(undeliveredFloor, remainingOuter)
+		}
+
+		var dropParentCtx context.Context
+		var dropParentCancel context.CancelFunc
+		if dropBudget > 0 {
+			dropParentCtx, dropParentCancel = context.WithTimeout(context.Background(), dropBudget)
+		} else {
+			dropParentCtx, dropParentCancel = context.WithCancel(context.Background())
+			dropParentCancel()
+		}
+		defer dropParentCancel()
+
+		var undeliveredCtx context.Context
+		var undeliveredCancel context.CancelFunc
+		if undeliveredWindow > 0 {
+			undeliveredCtx, undeliveredCancel = context.WithTimeout(context.Background(), undeliveredWindow)
+		} else {
+			undeliveredCtx, undeliveredCancel = context.WithCancel(context.Background())
+			undeliveredCancel()
+		}
+		defer undeliveredCancel()
+
+		var claimWorkersDone <-chan struct{}
+		var cleanupWg sync.WaitGroup
+		cleanupWg.Add(2)
+		go func() {
+			defer cleanupWg.Done()
+			claimWorkersDone = r.shutdownUndelivered(undeliveredCtx, budget)
+		}()
+		go func() {
+			defer cleanupWg.Done()
+			r.dropParkedClaims(dropParentCtx)
+		}()
+		cleanupWg.Wait()
+
+		r.closeShutdownOpsClient()
+		if r.rdbTransport != nil {
+			r.rdbTransport.interrupt()
+		}
+		if r.rdb != nil {
+			_ = r.rdb.Close()
+		}
+		if claimWorkersDone != nil {
+			<-claimWorkersDone
+		}
+		r.claimWg.Wait()
+		r.undeliveredMu.Lock()
+		r.claimQ = nil
+		r.releaseQ = nil
+		r.undeliveredMu.Unlock()
+	})
 }
 
 func (r *RedisSortedSetFlow) RequestChannels() []pipeline.RequestChannel {
@@ -872,6 +1145,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 
 	pg := r.preClaimPoolGate(poolName)
 	var refusedPoolKeys map[string]struct{}
+	var seenClaimIDs map[string]struct{}
 
 	for _, z := range zs {
 		member, _ := z.Member.(string)
@@ -912,19 +1186,24 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			}
 		}
 
+		claimID := claimKey(reqID, ir.RequestToken)
+
 		// Runs off the cancelled ctx so the hand-back still reaches Redis.
-		releaseOnShutdown := func(token string, requestToken string) {
+		releaseOnShutdown := func(handle *claimHandle) {
 			if err := retryRedisOp(context.Background(), func(ctx context.Context) error {
-				return r.releaseClaim(ctx, queueName, reqID, requestToken, member, ir.QueueScore(), token)
+				return r.releaseClaimHandle(ctx, queueName, handle, member, ir.QueueScore())
 			}); err != nil {
 				logger.V(logutil.DEFAULT).Error(err, "Failed to release claim on shutdown", "id", reqID)
 			}
 		}
 
 		if deadline < currentTime {
+			if _, dup := seenClaimIDs[claimID]; dup {
+				continue
+			}
 			logger.V(logutil.DEFAULT).Info("Deadline expired", "id", reqID)
 			metrics.RecordExceededDeadlineReq(queueID, queueName, poolName)
-			token, claimed, claimErr := r.claimRequest(ctx, queueName, ir, member, deadline)
+			handle, claimed, claimErr := r.claimRequestHandle(ctx, queueName, ir, member, deadline)
 			if claimErr != nil {
 				logger.V(logutil.DEFAULT).Error(claimErr, "Failed to claim expired request", "id", reqID)
 				continue
@@ -934,6 +1213,10 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 				// terminal record for this request now.
 				continue
 			}
+			if seenClaimIDs == nil {
+				seenClaimIDs = make(map[string]struct{})
+			}
+			seenClaimIDs[claimID] = struct{}{}
 			if err := r.cleanupRequestStateByIDAndToken(ctx, reqID, ir.RequestToken); err != nil {
 				logger.V(logutil.DEFAULT).Error(err, "Failed to cleanup expired request state", "id", reqID)
 			}
@@ -943,7 +1226,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			select {
 			case r.resultChannel <- api.NewDeadlineExceededResult(rview, ir.InternalRouting):
 			case <-ctx.Done():
-				releaseOnShutdown(token, ir.RequestToken)
+				releaseOnShutdown(handle)
 				return
 			}
 			continue
@@ -966,7 +1249,10 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			// authoritative pre-dispatch cancellation check and fails closed.
 			logger.V(logutil.DEFAULT).Error(err, "Failed to check request cancellation", "id", reqID)
 		} else if cancelled {
-			token, claimed, claimErr := r.claimRequest(ctx, queueName, ir, member, deadline)
+			if _, dup := seenClaimIDs[claimID]; dup {
+				continue
+			}
+			handle, claimed, claimErr := r.claimRequestHandle(ctx, queueName, ir, member, deadline)
 			if claimErr != nil {
 				logger.V(logutil.DEFAULT).Error(claimErr, "Failed to claim cancelled request", "id", reqID)
 				continue
@@ -974,12 +1260,22 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			if !claimed {
 				continue
 			}
+			if seenClaimIDs == nil {
+				seenClaimIDs = make(map[string]struct{})
+			}
+			seenClaimIDs[claimID] = struct{}{}
 			select {
 			case r.resultChannel <- api.NewCancelledResult(rview, ir.InternalRouting):
 			case <-ctx.Done():
-				releaseOnShutdown(token, ir.RequestToken)
+				releaseOnShutdown(handle)
 				return
 			}
+			continue
+		}
+
+		// Defer duplicate claimIDs (e.g. legacy empty-RequestToken entries) to the
+		// next poll so one batch never overwrites its own claim ownership.
+		if _, dup := seenClaimIDs[claimID]; dup {
 			continue
 		}
 
@@ -1031,7 +1327,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			} else {
 				resultMsg = api.NewGateDroppedResult(rview, ir.InternalRouting)
 			}
-			token, claimed, claimErr := r.claimRequest(ctx, queueName, ir, member, deadline)
+			handle, claimed, claimErr := r.claimRequestHandle(ctx, queueName, ir, member, deadline)
 			if claimErr != nil {
 				logger.V(logutil.DEFAULT).Error(claimErr, "Failed to claim dropped request", "id", reqID)
 				continue
@@ -1039,10 +1335,14 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			if !claimed {
 				continue
 			}
+			if seenClaimIDs == nil {
+				seenClaimIDs = make(map[string]struct{})
+			}
+			seenClaimIDs[claimID] = struct{}{}
 			select {
 			case r.resultChannel <- resultMsg:
 			case <-ctx.Done():
-				releaseOnShutdown(token, ir.RequestToken)
+				releaseOnShutdown(handle)
 				return
 			}
 			continue
@@ -1051,7 +1351,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 		// Claim before handing downstream: past msgChannel the request
 		// lives only in process memory, so this lease is its sole recovery
 		// path if the process dies.
-		token, claimed, claimErr := r.claimRequest(ctx, queueName, ir, member, deadline)
+		handle, claimed, claimErr := r.claimRequestHandle(ctx, queueName, ir, member, deadline)
 		if claimErr != nil {
 			logger.V(logutil.DEFAULT).Error(claimErr, "Failed to claim request", "id", reqID)
 			pipeline.ReleaseGateReleases(releases)
@@ -1061,12 +1361,16 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			pipeline.ReleaseGateReleases(releases)
 			continue
 		}
+		if seenClaimIDs == nil {
+			seenClaimIDs = make(map[string]struct{})
+		}
+		seenClaimIDs[claimID] = struct{}{}
 		if ir.PayloadRef != "" {
-			ready = append(ready, claimedRequest{ir: ir, member: member, token: token, releases: releases})
+			ready = append(ready, claimedRequest{ir: ir, member: member, token: handle.token, handle: handle, releases: releases})
 			continue
 		}
-		if !r.dispatch(ctx, msgChannel, ir, releases) {
-			releaseOnShutdown(token, ir.RequestToken)
+		if !r.dispatchWithClaim(ctx, msgChannel, ir, handle, releases, gate, pg) {
+			releaseOnShutdown(handle)
 			pipeline.ReleaseGateReleases(releases)
 			return
 		}
@@ -1093,7 +1397,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			handled++
 			continue
 		}
-		if !r.dispatch(ctx, msgChannel, ir, c.releases) {
+		if !r.dispatchWithClaim(ctx, msgChannel, ir, c.handle, c.releases, gate, pg) {
 			return
 		}
 		handled++
@@ -1172,18 +1476,85 @@ func poolRefusalSkipKey(pg, gate pipeline.Gate, ir *api.InternalRequest) (string
 	}
 }
 
-// dispatch hands a claimed request downstream, reporting false when ctx ends
-// first.
-func (r *RedisSortedSetFlow) dispatch(ctx context.Context, msgChannel chan *api.InternalRequest, ir *api.InternalRequest, releases []pipeline.GateReleaseFunc) bool {
-	// Reservations are held per dispatch: the request carries its own
-	// DeliveryToken to its result or retry, so two dispatches of one request
-	// (a generation claimed again after its lease expired, or an ID sent
-	// without a RequestToken) never share a key, and a result made before
-	// dispatch, whose token is zero, releases nothing.
-	var token uint64
+type activeReleaseEntry struct {
+	releases []pipeline.GateReleaseFunc
+	gates    []pipeline.Gate
+}
+
+func collectShutdownGates(gates ...pipeline.Gate) []pipeline.Gate {
+	var out []pipeline.Gate
+	for _, g := range gates {
+		if g == nil {
+			continue
+		}
+		if _, ok := g.(releaseShutdowner); ok {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+func extractActiveRelease(val any) ([]pipeline.GateReleaseFunc, []pipeline.Gate) {
+	switch v := val.(type) {
+	case activeReleaseEntry:
+		return v.releases, v.gates
+	case []pipeline.GateReleaseFunc:
+		return v, nil
+	default:
+		return nil, nil
+	}
+}
+
+func (r *RedisSortedSetFlow) runReleaseEntry(token uint64, val any) bool {
+	rels, gates := extractActiveRelease(val)
+	if len(rels) == 0 {
+		return false
+	}
+	if len(gates) > 0 {
+		r.undeliveredMu.Lock()
+		if r.inFlightReleaseGates == nil {
+			r.inFlightReleaseGates = make(map[uint64][]pipeline.Gate)
+		}
+		r.inFlightReleaseGates[token] = gates
+		sctx := r.shutdownReleaseCtx
+		r.undeliveredMu.Unlock()
+		if sctx != nil {
+			r.notifyReleaseShutdownGates(sctx, gates)
+		}
+		defer func() {
+			r.undeliveredMu.Lock()
+			delete(r.inFlightReleaseGates, token)
+			r.undeliveredMu.Unlock()
+		}()
+	}
+	pipeline.ReleaseGateReleases(rels)
+	return true
+}
+
+// dispatchWithClaim hands a claimed request downstream using the exact
+// immutable ownership handle captured at claim time without reading r.claimTokens.
+func (r *RedisSortedSetFlow) dispatchWithClaim(ctx context.Context, msgChannel chan *api.InternalRequest, ir *api.InternalRequest, handle *claimHandle, releases []pipeline.GateReleaseFunc, gates ...pipeline.Gate) bool {
+	// Assign a unique DeliveryToken on every dispatch (including ungated
+	// deliveries) so both activeReleases and immutable claim ownership records
+	// are consumed strictly once per delivery incarnation.
+	token := r.deliverySeq.Add(1)
 	if len(releases) > 0 {
-		token = r.deliverySeq.Add(1)
-		r.activeReleases.Store(token, releases)
+		r.activeReleases.Store(token, activeReleaseEntry{
+			releases: releases,
+			gates:    collectShutdownGates(gates...),
+		})
+	}
+	var rec *deliveryClaimRecord
+	if handle != nil && handle.token != "" && handle.queue != "" {
+		rec = &deliveryClaimRecord{
+			claimID:   claimKey(handle.requestID, handle.requestToken),
+			queueName: handle.queue,
+			queueID:   ir.QueueID,
+			token:     handle.token,
+			score:     ir.QueueScore(),
+			handle:    handle,
+		}
+		r.deliveryClaims.Store(token, rec)
 	}
 	ir.DeliveryToken = token
 
@@ -1195,8 +1566,11 @@ func (r *RedisSortedSetFlow) dispatch(ctx context.Context, msgChannel chan *api.
 	case msgChannel <- ir:
 		return true
 	case <-ctx.Done():
-		if token != 0 {
+		if len(releases) > 0 {
 			r.activeReleases.Delete(token)
+		}
+		if rec != nil {
+			r.deliveryClaims.Delete(token)
 		}
 		return false
 	}
@@ -1206,6 +1580,7 @@ type claimedRequest struct {
 	ir       *api.InternalRequest
 	member   string
 	token    string
+	handle   *claimHandle
 	releases []pipeline.GateReleaseFunc
 }
 
@@ -1215,12 +1590,592 @@ func (r *RedisSortedSetFlow) releaseClaimed(queueName string, claimed []claimedR
 	for _, c := range claimed {
 		reqID := c.ir.PublicRequest.ReqID()
 		if err := retryRedisOp(context.Background(), func(ctx context.Context) error {
+			if c.handle != nil {
+				return r.releaseClaimHandle(ctx, queueName, c.handle, c.member, c.ir.QueueScore())
+			}
 			return r.releaseClaim(ctx, queueName, reqID, c.ir.RequestToken, c.member, c.ir.QueueScore(), c.token)
 		}); err != nil {
 			logger.V(logutil.DEFAULT).Error(err, "Failed to release claim", "id", reqID)
 		}
 		pipeline.ReleaseGateReleases(c.releases)
 	}
+}
+
+type releaseShutdowner interface {
+	BeginReleaseShutdown(context.Context)
+}
+
+func isNilGateValue(g any) bool {
+	if g == nil {
+		return true
+	}
+	rv := reflect.ValueOf(g)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Chan, reflect.Func:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+// isComparableGateValue checks runtime comparability (not just static type)
+// so value-struct gates holding uncomparable interface payloads never panic.
+func isComparableGateValue(g any) bool {
+	if isNilGateValue(g) {
+		return false
+	}
+	return reflect.ValueOf(g).Comparable()
+}
+
+func (r *RedisSortedSetFlow) retainedReleaseGateCount() int {
+	var gates []pipeline.Gate
+	r.queueMu.RLock()
+	if r.gate != nil {
+		gates = append(gates, r.gate)
+	}
+	for _, qr := range r.queues {
+		if qr != nil && qr.data.gate != nil {
+			gates = append(gates, qr.data.gate)
+		}
+	}
+	for _, pg := range r.poolGates {
+		if pg != nil {
+			gates = append(gates, pg)
+		}
+	}
+	r.queueMu.RUnlock()
+
+	r.undeliveredMu.Lock()
+	for _, gs := range r.inFlightReleaseGates {
+		gates = append(gates, gs...)
+	}
+	r.undeliveredMu.Unlock()
+
+	r.activeReleases.Range(func(_, v any) bool {
+		if entry, ok := v.(activeReleaseEntry); ok {
+			gates = append(gates, entry.gates...)
+		}
+		return true
+	})
+
+	count := 0
+	seen := make(map[any]struct{}, len(gates))
+	for _, g := range gates {
+		if isNilGateValue(g) {
+			continue
+		}
+		if _, ok := g.(releaseShutdowner); !ok {
+			continue
+		}
+		if isComparableGateValue(g) {
+			if _, dup := seen[g]; dup {
+				continue
+			}
+			seen[g] = struct{}{}
+		}
+		count++
+	}
+	return count
+}
+
+// enqueueUndelivered schedules claim return and gate release on independent
+// async lanes without touching queueMu or performing Redis I/O on the caller.
+func (r *RedisSortedSetFlow) enqueueUndelivered(ir *api.InternalRequest) {
+	if ir == nil || ir.DeliveryToken == 0 {
+		return
+	}
+	item := undeliveredItem{deliveryToken: ir.DeliveryToken, queueID: ir.QueueID}
+	r.undeliveredMu.Lock()
+	if r.undeliveredClosed {
+		r.undeliveredMu.Unlock()
+		return
+	}
+	r.claimQ = append(r.claimQ, item)
+	r.releaseQ = append(r.releaseQ, item)
+	if !r.undeliveredStarted {
+		r.undeliveredStarted = true
+		r.claimWake = make(chan struct{}, 1)
+		r.releaseWake = make(chan struct{}, 1)
+		r.undeliveredStop = make(chan struct{})
+		r.undeliveredCtx, r.undeliveredCancel = context.WithCancel(context.Background())
+		r.claimWg.Add(1)
+		r.releaseWg.Add(1)
+		go r.undeliveredClaimLoop()
+		go r.undeliveredReleaseLoop()
+	}
+	claimWake := r.claimWake
+	releaseWake := r.releaseWake
+	r.undeliveredMu.Unlock()
+	select {
+	case claimWake <- struct{}{}:
+	default:
+	}
+	select {
+	case releaseWake <- struct{}{}:
+	default:
+	}
+}
+
+func (r *RedisSortedSetFlow) drainClaimQueue() []undeliveredItem {
+	r.undeliveredMu.Lock()
+	items := r.claimQ
+	r.claimQ = nil
+	r.undeliveredMu.Unlock()
+	return items
+}
+
+func (r *RedisSortedSetFlow) drainReleaseQueue() []undeliveredItem {
+	r.undeliveredMu.Lock()
+	items := r.releaseQ
+	r.releaseQ = nil
+	r.undeliveredMu.Unlock()
+	return items
+}
+
+func (r *RedisSortedSetFlow) undeliveredClaimLoop() {
+	defer r.claimWg.Done()
+	ctx := r.undeliveredCtx
+	wake := r.claimWake
+	stop := r.undeliveredStop
+	for {
+		if r.claimWorkerAbort.Load() {
+			return
+		}
+		if items := r.drainClaimQueue(); len(items) > 0 {
+			r.processBackgroundClaimBatch(ctx, items)
+			continue
+		}
+		select {
+		case <-stop:
+			if r.claimWorkerAbort.Load() {
+				return
+			}
+			if items := r.drainClaimQueue(); len(items) > 0 {
+				r.processBackgroundClaimBatch(ctx, items)
+			}
+			return
+		case <-wake:
+		}
+	}
+}
+
+func (r *RedisSortedSetFlow) undeliveredReleaseLoop() {
+	defer r.releaseWg.Done()
+	wake := r.releaseWake
+	stop := r.undeliveredStop
+	for {
+		if items := r.drainReleaseQueue(); len(items) > 0 {
+			r.processUndeliveredReleaseBatch(items)
+			continue
+		}
+		select {
+		case <-stop:
+			if items := r.drainReleaseQueue(); len(items) > 0 {
+				r.processUndeliveredReleaseBatch(items)
+			}
+			return
+		case <-wake:
+		}
+	}
+}
+
+func runBoundedBatch(items []undeliveredItem, fn func(undeliveredItem)) {
+	if len(items) == 0 {
+		return
+	}
+	workers := min(len(items), undeliveredWorkers)
+	if workers == 1 {
+		for _, item := range items {
+			fn(item)
+		}
+		return
+	}
+	var idx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(idx.Add(1) - 1)
+				if i >= len(items) {
+					return
+				}
+				fn(items[i])
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (r *RedisSortedSetFlow) processBackgroundClaimBatch(ctx context.Context, items []undeliveredItem) {
+	runBoundedBatch(items, func(item undeliveredItem) {
+		if r.claimWorkerAbort.Load() {
+			return
+		}
+		r.settleBackgroundUndeliveredClaim(ctx, item)
+	})
+}
+
+func (r *RedisSortedSetFlow) processUndeliveredClaimBatch(ctx context.Context, items []undeliveredItem) {
+	runBoundedBatch(items, func(item undeliveredItem) {
+		r.settleUndeliveredClaim(ctx, item)
+	})
+}
+
+func (r *RedisSortedSetFlow) processUndeliveredReleaseBatch(items []undeliveredItem) {
+	runBoundedBatch(items, func(item undeliveredItem) {
+		r.settleUndeliveredRelease(item)
+	})
+}
+
+func (r *RedisSortedSetFlow) settleUndeliveredRelease(item undeliveredItem) {
+	if val, ok := r.activeReleases.LoadAndDelete(item.deliveryToken); ok {
+		if r.runReleaseEntry(item.deliveryToken, val) {
+			r.wakePoolByQueueID(item.queueID)
+		}
+	}
+}
+
+func (r *RedisSortedSetFlow) settleBackgroundUndeliveredClaim(parentCtx context.Context, item undeliveredItem) {
+	r.settleUndeliveredClaimWithRecovery(parentCtx, item, false)
+}
+
+func (r *RedisSortedSetFlow) settleUndeliveredClaim(parentCtx context.Context, item undeliveredItem) {
+	r.settleUndeliveredClaimWithRecovery(parentCtx, item, true)
+}
+
+func (r *RedisSortedSetFlow) settleUndeliveredClaimWithRecovery(parentCtx context.Context, item undeliveredItem, allowRecovery bool) {
+	val, ok := r.deliveryClaims.Load(item.deliveryToken)
+	if !ok {
+		return
+	}
+	rec, _ := val.(*deliveryClaimRecord)
+	if rec == nil || rec.queueName == "" || rec.token == "" {
+		r.deliveryClaims.CompareAndDelete(item.deliveryToken, val)
+		return
+	}
+	// Claim ownership in inFlightDeliveryClaims via LoadOrStore before deleting
+	// from deliveryClaims so duplicate callbacks never delete the winner's entry.
+	if _, loaded := r.inFlightDeliveryClaims.LoadOrStore(item.deliveryToken, rec); loaded {
+		return
+	}
+	if !r.deliveryClaims.CompareAndDelete(item.deliveryToken, val) {
+		r.inFlightDeliveryClaims.CompareAndDelete(item.deliveryToken, rec)
+		return
+	}
+	// Stop heartbeat renewal for this exact abandoned handle before any Redis I/O;
+	// rec.token retains the immutable proof for releaseUndeliveredClaimScript.
+	r.claimTokens.CompareAndDelete(rec.claimID, rec.handle)
+	r.settleClaimRecordWithRecovery(parentCtx, item.deliveryToken, rec, allowRecovery)
+}
+
+func (r *RedisSortedSetFlow) settleClaimRecord(parentCtx context.Context, token uint64, rec *deliveryClaimRecord) {
+	r.settleClaimRecordWithRecovery(parentCtx, token, rec, true)
+}
+
+func (r *RedisSortedSetFlow) settleClaimRecordWithRecovery(parentCtx context.Context, token uint64, rec *deliveryClaimRecord, allowRecovery bool) {
+	if rec == nil || rec.queueName == "" || rec.token == "" {
+		r.inFlightDeliveryClaims.CompareAndDelete(token, rec)
+		return
+	}
+	r.claimTokens.CompareAndDelete(rec.claimID, rec.handle)
+	client := r.rdb
+	usingRecovery := false
+	if allowRecovery {
+		client, usingRecovery = r.opsClientWithRecovery()
+	}
+	var preCtx context.Context
+	if !usingRecovery {
+		preCtx = r.preShutdownClaimContext()
+		if preCtx.Err() != nil || parentCtx.Err() != nil {
+			// Retain rec so shutdownUndelivered retries via opsClient.
+			return
+		}
+	}
+	maxAttempts := 1
+	if !usingRecovery {
+		maxAttempts = undeliveredClaimMaxAttempts
+	}
+	keys := newClaimKeys(rec.queueName, r.clusterKeys)
+	var lastErr error
+	for attempt := range maxAttempts {
+		if !usingRecovery && (preCtx.Err() != nil || parentCtx.Err() != nil) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, undeliveredOpTimeout)
+		var stopPre func() bool
+		if !usingRecovery {
+			stopPre = context.AfterFunc(preCtx, cancel)
+		}
+		err := releaseUndeliveredClaimScript.Run(ctx, client, []string{
+			keys.pending, keys.claimed, keys.owners, keys.idx,
+		}, rec.claimID, rec.score, rec.token).Err()
+		if stopPre != nil {
+			stopPre()
+		}
+		cancel()
+		if err == nil {
+			r.inFlightDeliveryClaims.CompareAndDelete(token, rec)
+			return
+		}
+		lastErr = err
+		if !usingRecovery && (preCtx.Err() != nil || parentCtx.Err() != nil) {
+			log.FromContext(parentCtx).V(logutil.DEFAULT).Error(err,
+				"Failed to release undelivered claim; deferring to shutdown recovery",
+				"claimID", rec.claimID, "queue", rec.queueName)
+			// Retain rec without re-storing so shutdown sweep ownership wins cleanly.
+			return
+		}
+		if attempt+1 < maxAttempts {
+			timer := time.NewTimer(undeliveredClaimRetryBackoff)
+			select {
+			case <-timer.C:
+			case <-preCtx.Done():
+				timer.Stop()
+				return
+			case <-parentCtx.Done():
+				timer.Stop()
+				return
+			}
+		}
+	}
+	log.FromContext(parentCtx).V(logutil.DEFAULT).Error(lastErr,
+		"Failed to release undelivered claim; lease recovery will redeliver",
+		"claimID", rec.claimID, "queue", rec.queueName)
+	r.inFlightDeliveryClaims.CompareAndDelete(token, rec)
+}
+
+type claimedGateNotify struct {
+	rs   releaseShutdowner
+	call *gateShutdownCall
+}
+
+// notifyReleaseShutdownGates invokes BeginReleaseShutdown at most once per
+// comparable gate across the initial shutdown scan and late runReleaseEntry
+// callers, waiting for in-progress notifications without holding mutexes.
+func (r *RedisSortedSetFlow) notifyReleaseShutdownGates(ctx context.Context, gates []pipeline.Gate) {
+	if len(gates) == 0 {
+		return
+	}
+	var toRun []claimedGateNotify
+	var toWait []*gateShutdownCall
+
+	r.undeliveredMu.Lock()
+	if r.shutdownCompleted || r.shutdownReleaseCtx == nil {
+		r.undeliveredMu.Unlock()
+		return
+	}
+	if r.shutdownGateCalls == nil {
+		r.shutdownGateCalls = make(map[any]*gateShutdownCall, len(gates))
+	}
+	for _, g := range gates {
+		if isNilGateValue(g) {
+			continue
+		}
+		rs, ok := g.(releaseShutdowner)
+		if !ok {
+			continue
+		}
+		if isComparableGateValue(g) {
+			if existing, dup := r.shutdownGateCalls[g]; dup {
+				toWait = append(toWait, existing)
+				continue
+			}
+			call := &gateShutdownCall{done: make(chan struct{})}
+			r.shutdownGateCalls[g] = call
+			toRun = append(toRun, claimedGateNotify{rs: rs, call: call})
+			continue
+		}
+		toRun = append(toRun, claimedGateNotify{rs: rs})
+	}
+	r.undeliveredMu.Unlock()
+
+	for _, item := range toRun {
+		func() {
+			if item.call != nil {
+				defer close(item.call.done)
+			}
+			item.rs.BeginReleaseShutdown(ctx)
+		}()
+	}
+	for _, call := range toWait {
+		<-call.done
+	}
+}
+
+func (r *RedisSortedSetFlow) finishGateReleaseShutdown() {
+	r.undeliveredMu.Lock()
+	r.shutdownCompleted = true
+	r.shutdownGateCalls = nil
+	r.undeliveredMu.Unlock()
+}
+
+func (r *RedisSortedSetFlow) beginGateReleaseShutdown(ctx context.Context) {
+	var gates []pipeline.Gate
+	r.queueMu.RLock()
+	if r.gate != nil {
+		gates = append(gates, r.gate)
+	}
+	for _, qr := range r.queues {
+		if qr != nil && qr.data.gate != nil {
+			gates = append(gates, qr.data.gate)
+		}
+	}
+	for _, pg := range r.poolGates {
+		if pg != nil {
+			gates = append(gates, pg)
+		}
+	}
+	r.queueMu.RUnlock()
+
+	r.undeliveredMu.Lock()
+	r.shutdownReleaseCtx = ctx
+	for _, gs := range r.inFlightReleaseGates {
+		gates = append(gates, gs...)
+	}
+	r.undeliveredMu.Unlock()
+
+	r.activeReleases.Range(func(_, v any) bool {
+		if entry, ok := v.(activeReleaseEntry); ok {
+			gates = append(gates, entry.gates...)
+		}
+		return true
+	})
+
+	r.notifyReleaseShutdownGates(ctx, gates)
+}
+
+func (r *RedisSortedSetFlow) shutdownUndelivered(parentCtx context.Context, budget time.Duration) <-chan struct{} {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	var claimWorkersDone chan struct{}
+	r.undeliveredShutdownOnce.Do(func() {
+		if budget <= 0 {
+			budget = r.undeliveredCleanupTimeout()
+		}
+
+		r.undeliveredMu.Lock()
+		r.undeliveredClosed = true
+		started := r.undeliveredStarted
+		stop := r.undeliveredStop
+		cancel := r.undeliveredCancel
+		r.undeliveredMu.Unlock()
+
+		if started {
+			close(stop)
+		}
+
+		hasRecovery := r.shutdownOpsClient.Load() != nil
+		if started && hasRecovery {
+			claimWorkersDone = make(chan struct{})
+			go func() {
+				defer close(claimWorkersDone)
+				r.claimWg.Wait()
+			}()
+		}
+
+		// Drain and sweep the claim lane independently so an in-flight slow
+		// slot release never delays or expires deliveryClaims recovery.
+		var doneWg sync.WaitGroup
+		doneWg.Add(2)
+		go func() {
+			defer doneWg.Done()
+			var claimSweepCtx context.Context
+			var claimSweepCancel context.CancelFunc
+			if hasRecovery {
+				if started {
+					waitCap := max(min(budget/4, 50*time.Millisecond), time.Millisecond)
+					timer := time.NewTimer(waitCap)
+					select {
+					case <-claimWorkersDone:
+					case <-timer.C:
+						r.claimWorkerAbort.Store(true)
+						cancel()
+					}
+					timer.Stop()
+					cancel()
+				}
+				claimSweepCtx, claimSweepCancel = context.WithTimeout(parentCtx, budget)
+				defer claimSweepCancel()
+			} else {
+				claimSweepCtx, claimSweepCancel = context.WithTimeout(parentCtx, budget)
+				defer claimSweepCancel()
+				if started {
+					stopCancel := context.AfterFunc(claimSweepCtx, cancel)
+					r.claimWg.Wait()
+					stopCancel()
+					cancel()
+				}
+			}
+			sweepRecs := make(map[uint64]*deliveryClaimRecord)
+			var sweepItems []undeliveredItem
+			r.deliveryClaims.Range(func(k, v any) bool {
+				tok, ok := k.(uint64)
+				if !ok {
+					return true
+				}
+				rec, _ := v.(*deliveryClaimRecord)
+				if rec == nil || rec.queueName == "" || rec.token == "" {
+					r.deliveryClaims.CompareAndDelete(tok, v)
+					return true
+				}
+				actual, loaded := r.inFlightDeliveryClaims.LoadOrStore(tok, rec)
+				if !loaded {
+					if !r.deliveryClaims.CompareAndDelete(tok, v) {
+						r.inFlightDeliveryClaims.CompareAndDelete(tok, rec)
+						return true
+					}
+				} else {
+					r.deliveryClaims.CompareAndDelete(tok, v)
+					if existing, ok := actual.(*deliveryClaimRecord); ok && existing != nil {
+						rec = existing
+					}
+				}
+				sweepRecs[tok] = rec
+				sweepItems = append(sweepItems, undeliveredItem{deliveryToken: tok, queueID: rec.queueID})
+				return true
+			})
+			r.inFlightDeliveryClaims.Range(func(k, v any) bool {
+				tok, ok := k.(uint64)
+				if !ok {
+					return true
+				}
+				if _, dup := sweepRecs[tok]; dup {
+					return true
+				}
+				if rec, ok := v.(*deliveryClaimRecord); ok && rec != nil {
+					sweepRecs[tok] = rec
+					sweepItems = append(sweepItems, undeliveredItem{deliveryToken: tok, queueID: rec.queueID})
+				}
+				return true
+			})
+			if len(sweepItems) > 0 {
+				runBoundedBatch(sweepItems, func(item undeliveredItem) {
+					r.settleClaimRecord(claimSweepCtx, item.deliveryToken, sweepRecs[item.deliveryToken])
+				})
+			}
+		}()
+		go func() {
+			defer doneWg.Done()
+			if started {
+				r.releaseWg.Wait()
+			}
+			var remReleases []undeliveredItem
+			r.activeReleases.Range(func(k, _ any) bool {
+				if tok, ok := k.(uint64); ok {
+					remReleases = append(remReleases, undeliveredItem{deliveryToken: tok})
+				}
+				return true
+			})
+			if len(remReleases) > 0 {
+				r.processUndeliveredReleaseBatch(remReleases)
+			}
+		}()
+		doneWg.Wait()
+	})
+	return claimWorkersDone
 }
 
 // fetchPayloads attaches each request's referenced payload with one MGET and
@@ -1317,9 +2272,10 @@ func (r *RedisSortedSetFlow) retryWorker(ctx context.Context) {
 			if m.InternalRequest == nil || m.PublicRequest == nil || m.DeliveryToken == 0 {
 				continue
 			}
+			r.deliveryClaims.Delete(m.DeliveryToken)
+			r.inFlightDeliveryClaims.Delete(m.DeliveryToken)
 			if val, ok := r.activeReleases.LoadAndDelete(m.DeliveryToken); ok {
-				if rels, ok := val.([]pipeline.GateReleaseFunc); ok {
-					pipeline.ReleaseGateReleases(rels)
+				if r.runReleaseEntry(m.DeliveryToken, val) {
 					wokeQueues[m.QueueID] = struct{}{}
 				}
 			}
@@ -1365,7 +2321,18 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 	// a parked retry would dispatch it again.
 	var sameSlot, crossSlot []retryEntry
 	for _, msg := range batch {
-		if msg.InternalRequest == nil || msg.PublicRequest == nil {
+		if msg.InternalRequest == nil {
+			logger.V(logutil.DEFAULT).Error(nil, "Retry message missing its request")
+			continue
+		}
+		// Clear undelivered tracking here as well so direct callers (such as
+		// tests bypassing retryWorker) never have shutdownUndelivered return a
+		// claim that has already been handled for retry (even if unowned or dropped).
+		if msg.DeliveryToken != 0 {
+			r.deliveryClaims.Delete(msg.DeliveryToken)
+			r.inFlightDeliveryClaims.Delete(msg.DeliveryToken)
+		}
+		if msg.PublicRequest == nil {
 			logger.V(logutil.DEFAULT).Error(nil, "Retry message missing its request")
 			continue
 		}
@@ -1430,7 +2397,7 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 	if len(sameSlot) > 0 {
 		cmds := make([]*redis.Cmd, len(sameSlot))
 		_ = retryRedisOp(ctx, func(ctx context.Context) error {
-			pipe := r.rdb.Pipeline()
+			pipe := r.opsClient().Pipeline()
 			for i, entry := range sameSlot {
 				// EVAL, not EVALSHA: a pipelined script cannot fall back on NOSCRIPT.
 				cmds[i] = parkRetryScript.Eval(ctx, pipe, []string{
@@ -1459,7 +2426,7 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 				return err
 			}
 			if res == 1 {
-				if err := r.rdb.ZAdd(ctx, r.retryQueue(), entry.value).Err(); err != nil {
+				if err := r.opsClient().ZAdd(ctx, r.retryQueue(), entry.value).Err(); err != nil {
 					return fmt.Errorf("park retry of %q: %w", entry.h.requestID, err)
 				}
 			}
@@ -1484,9 +2451,10 @@ func (r *RedisSortedSetFlow) resultWorker(ctx context.Context) {
 			if m.Routing.DeliveryToken == 0 {
 				continue
 			}
+			r.deliveryClaims.Delete(m.Routing.DeliveryToken)
+			r.inFlightDeliveryClaims.Delete(m.Routing.DeliveryToken)
 			if val, ok := r.activeReleases.LoadAndDelete(m.Routing.DeliveryToken); ok {
-				if rels, ok := val.([]pipeline.GateReleaseFunc); ok {
-					pipeline.ReleaseGateReleases(rels)
+				if r.runReleaseEntry(m.Routing.DeliveryToken, val) {
 					wokeQueues[m.Routing.QueueID] = struct{}{}
 				}
 			}
@@ -1517,8 +2485,14 @@ func (r *RedisSortedSetFlow) resultWorker(ctx context.Context) {
 func (r *RedisSortedSetFlow) flushResultBatch(ctx context.Context, batch []api.ResultMessage) {
 	logger := log.FromContext(ctx)
 	defaultQueue := r.defaultResultQueueName
-	pushed := 0
+	// Phase 1: publish and ack every result first so slow or stalled post-ack
+	// generation cleanups cannot delay remaining acknowledgments in the batch.
+	acked := make([]api.ResultMessage, 0, len(batch))
 	for _, result := range batch {
+		if result.Routing.DeliveryToken != 0 {
+			r.deliveryClaims.Delete(result.Routing.DeliveryToken)
+			r.inFlightDeliveryClaims.Delete(result.Routing.DeliveryToken)
+		}
 		resultQueue := defaultQueue
 		var resultTTL int64
 		if result.Routing.ResultRoutingResolved {
@@ -1570,12 +2544,104 @@ func (r *RedisSortedSetFlow) flushResultBatch(ctx context.Context, batch []api.R
 		if !ok {
 			continue
 		}
-		pushed++
-		if err := r.cleanupRequestState(ctx, result); err != nil {
+		acked = append(acked, result)
+	}
+
+	// Phase 2: clean up per-generation state for acked results. During
+	// isolated shutdown, share one absolute deadline across the whole batch
+	// (capped to leave reserve for parked-claim cleanup) and run concurrently.
+	if len(acked) > 0 {
+		if r.shutdownOpsClient.Load() != nil {
+			r.cleanupAckedBatchDuringShutdown(logger, acked)
+		} else {
+			for i, result := range acked {
+				if err := r.cleanupResultStateAfterAck(ctx, result); err != nil {
+					logger.V(logutil.DEFAULT).Error(err, "Failed to cleanup request state after result flush", "id", result.ID)
+				}
+				if i+1 < len(acked) && r.shutdownOpsClient.Load() != nil {
+					r.cleanupAckedBatchDuringShutdown(logger, acked[i+1:])
+					break
+				}
+			}
+		}
+	}
+	logger.V(logutil.DEBUG).Info("Pushed result batch", "batchSize", len(acked))
+}
+
+func (r *RedisSortedSetFlow) postAckCleanupDeadline(now time.Time) time.Time {
+	deadline := now.Add(shutdownPostAckCleanupTimeout)
+	if outerNano := r.shutdownOuterDeadline.Load(); outerNano > 0 {
+		reserveCap := time.Unix(0, outerNano).Add(-minPostAckParkedReserve)
+		if reserveCap.Before(deadline) {
+			deadline = reserveCap
+		}
+	}
+	return deadline
+}
+
+func (r *RedisSortedSetFlow) cleanupAckedBatchDuringShutdown(logger logr.Logger, acked []api.ResultMessage) {
+	deadline := r.postAckCleanupDeadline(time.Now())
+	if !time.Now().Before(deadline) {
+		logger.V(logutil.DEFAULT).Info("Skipping post-ack cleanup during shutdown to preserve parked-claim reserve", "batchSize", len(acked))
+		return
+	}
+	cleanupCtx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+
+	runOne := func(result api.ResultMessage) {
+		if cleanupCtx.Err() != nil {
+			return
+		}
+		if err := r.cleanupRequestState(cleanupCtx, result); err != nil {
 			logger.V(logutil.DEFAULT).Error(err, "Failed to cleanup request state after result flush", "id", result.ID)
 		}
 	}
-	logger.V(logutil.DEBUG).Info("Pushed result batch", "batchSize", pushed)
+	workers := min(len(acked), undeliveredWorkers)
+	if workers == 1 {
+		for _, result := range acked {
+			runOne(result)
+		}
+		return
+	}
+	var idx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if cleanupCtx.Err() != nil {
+					return
+				}
+				i := int(idx.Add(1) - 1)
+				if i >= len(acked) {
+					return
+				}
+				runOne(acked[i])
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (r *RedisSortedSetFlow) cleanupResultStateAfterAck(ctx context.Context, result api.ResultMessage) error {
+	runBounded := func() error {
+		deadline := r.postAckCleanupDeadline(time.Now())
+		if !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
+		cleanupCtx, cancel := context.WithDeadline(context.Background(), deadline)
+		defer cancel()
+		return r.cleanupRequestState(cleanupCtx, result)
+	}
+	if ctx.Err() != nil && r.shutdownOpsClient.Load() != nil {
+		return runBounded()
+	}
+	err := r.cleanupRequestState(ctx, result)
+	if err != nil && errors.Is(err, context.Canceled) && ctx.Err() != nil && r.shutdownOpsClient.Load() != nil {
+		return runBounded()
+	}
+	return err
 }
 
 func (r *RedisSortedSetFlow) cleanupRequestState(ctx context.Context, result api.ResultMessage) error {
@@ -1587,13 +2653,13 @@ func (r *RedisSortedSetFlow) cleanupRequestStateByIDAndToken(ctx context.Context
 		return nil
 	}
 	for _, key := range []string{api.RequestActiveTokenKey(requestID), api.RequestCancellationKey(requestID)} {
-		if err := deleteIfTokenScript.Run(ctx, r.rdb, []string{key}, requestToken).Err(); err != nil {
+		if err := deleteIfTokenScript.Run(ctx, r.opsClient(), []string{key}, requestToken).Err(); err != nil {
 			return err
 		}
 	}
 	// The generation is finished: drop its token from the ID's generation sets,
 	// so a reused ID's history does not grow with every submission.
-	pipe := r.rdb.Pipeline()
+	pipe := r.opsClient().Pipeline()
 	pipe.SRem(ctx, api.RequestGenerationsKey(requestID), requestToken)
 	pipe.SRem(ctx, api.RequestCancelledGenerationsKey(requestID), requestToken)
 	_, err := pipe.Exec(ctx)

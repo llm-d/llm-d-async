@@ -5,7 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/llm-d/llm-d-async/api"
@@ -37,6 +41,12 @@ const (
 
 	// parkedClaimDropTimeout is half the ~10s a full 2m drain leaves of a 130s grace period.
 	parkedClaimDropTimeout = 5 * time.Second
+
+	// parkedDropStarvationPollInterval and parkedDropStarvationTicks bound how
+	// long an original-client parked drop may sit waiting for a pooled socket
+	// before switching to the isolated shutdown recovery client.
+	parkedDropStarvationPollInterval = 25 * time.Millisecond
+	parkedDropStarvationTicks        = 3
 )
 
 // claimKeys bundles the Redis keys implementing claims for one queue. The
@@ -263,12 +273,12 @@ func (r *RedisSortedSetFlow) claimExpiry(deadline float64) float64 {
 	return expiry
 }
 
-// claimRequest claims one peeked request. On success the caller owns the
-// request until it acks a terminal result, releases it, or dies.
-func (r *RedisSortedSetFlow) claimRequest(ctx context.Context, queueName string, ir *api.InternalRequest, member string, deadline float64) (token string, ok bool, err error) {
-	token, err = newClaimToken()
+// claimRequestHandle claims one peeked request and returns its immutable
+// ownership handle so callers never re-read the latest handle at dispatch.
+func (r *RedisSortedSetFlow) claimRequestHandle(ctx context.Context, queueName string, ir *api.InternalRequest, member string, deadline float64) (*claimHandle, bool, error) {
+	token, err := newClaimToken()
 	if err != nil {
-		return "", false, err
+		return nil, false, err
 	}
 	keys := newClaimKeys(queueName, r.clusterKeys)
 	// Key Redis claim state by generation (ID + RequestToken) so concurrent
@@ -280,19 +290,30 @@ func (r *RedisSortedSetFlow) claimRequest(ctx context.Context, queueName string,
 		keys.pending, keys.claimed, keys.owners, keys.idx,
 	}, claimID, member, token, r.claimExpiry(deadline)).Int()
 	if err != nil {
-		return "", false, fmt.Errorf("claim request %q on queue %q: %w", reqID, queueName, err)
+		return nil, false, fmt.Errorf("claim request %q on queue %q: %w", reqID, queueName, err)
 	}
 	if res == 0 {
-		return "", false, nil
+		return nil, false, nil
 	}
-	r.claimTokens.Store(claimID, &claimHandle{
+	h := &claimHandle{
 		token:        token,
 		queue:        queueName,
 		deadline:     deadline,
 		requestID:    reqID,
 		requestToken: reqToken,
-	})
-	return token, true, nil
+	}
+	r.claimTokens.Store(claimID, h)
+	return h, true, nil
+}
+
+// claimRequest claims one peeked request. On success the caller owns the
+// request until it acks a terminal result, releases it, or dies.
+func (r *RedisSortedSetFlow) claimRequest(ctx context.Context, queueName string, ir *api.InternalRequest, member string, deadline float64) (token string, ok bool, err error) {
+	h, ok, err := r.claimRequestHandle(ctx, queueName, ir, member, deadline)
+	if !ok || err != nil {
+		return "", ok, err
+	}
+	return h.token, true, nil
 }
 
 // releaseClaim returns a claimed request to pending during graceful shutdown.
@@ -306,6 +327,24 @@ func (r *RedisSortedSetFlow) releaseClaim(ctx context.Context, queueName string,
 		return fmt.Errorf("release claim for %q on queue %q: %w", requestID, queueName, err)
 	}
 	r.claimTokens.Delete(claimID)
+	return nil
+}
+
+// releaseClaimHandle returns a claimed request to pending and drops only the
+// exact local handle so a reclaimed or cross-queue successor keeps its token.
+func (r *RedisSortedSetFlow) releaseClaimHandle(ctx context.Context, queueName string, handle *claimHandle, member string, score float64) error {
+	if handle == nil {
+		return nil
+	}
+	keys := newClaimKeys(queueName, r.clusterKeys)
+	claimID := claimKey(handle.requestID, handle.requestToken)
+	err := releaseClaimScript.Run(ctx, r.rdb, []string{
+		keys.pending, keys.claimed, keys.owners, keys.idx,
+	}, claimID, member, score, handle.token).Err()
+	if err != nil {
+		return fmt.Errorf("release claim for %q on queue %q: %w", handle.requestID, queueName, err)
+	}
+	r.claimTokens.CompareAndDelete(claimID, handle)
 	return nil
 }
 
@@ -334,7 +373,7 @@ func (r *RedisSortedSetFlow) ackResult(ctx context.Context, claimQueueName strin
 		// may touch it alongside the claim keys; it is dropped afterwards.
 		pushed, err := r.ackResultCluster(ctx, keys, resultList, claimID, requestID, deadline, token, resultJSON, listTTLSec)
 		if err == nil && pushed && payloadRef != "" {
-			if derr := r.rdb.Del(ctx, payloadRef).Err(); derr != nil {
+			if derr := r.opsClient().Del(ctx, payloadRef).Err(); derr != nil {
 				// The payload expires with the request on its own.
 				log.FromContext(ctx).V(logutil.DEFAULT).Error(derr, "Result acked but payload key not deleted; it expires on its own", "id", requestID)
 			}
@@ -345,7 +384,7 @@ func (r *RedisSortedSetFlow) ackResult(ctx context.Context, claimQueueName strin
 	if payloadRef != "" {
 		scriptKeys = append(scriptKeys, payloadRef)
 	}
-	res, err := ackResultScript.Run(ctx, r.rdb, scriptKeys, claimID, resultJSON, token, listTTLSec).Int()
+	res, err := ackResultScript.Run(ctx, r.opsClient(), scriptKeys, claimID, resultJSON, token, listTTLSec).Int()
 	if err != nil {
 		return false, fmt.Errorf("ack result for %q: %w", requestID, err)
 	}
@@ -365,7 +404,7 @@ func (r *RedisSortedSetFlow) ackResult(ctx context.Context, claimQueueName strin
 // already documents, and durable result delivery de-duplicates by generation.
 func (r *RedisSortedSetFlow) ackResultCluster(ctx context.Context, keys claimKeys, resultList, claimID, requestID string, deadline float64, token, resultJSON string, listTTLSec int64) (bool, error) {
 	if sameHashSlot(keys.owners, resultList) {
-		res, err := ackResultScript.Run(ctx, r.rdb, []string{keys.claimed, keys.owners, keys.idx, resultList},
+		res, err := ackResultScript.Run(ctx, r.opsClient(), []string{keys.claimed, keys.owners, keys.idx, resultList},
 			claimID, resultJSON, token, listTTLSec).Int()
 		if err != nil {
 			return false, fmt.Errorf("ack result for %q: %w", requestID, err)
@@ -373,7 +412,7 @@ func (r *RedisSortedSetFlow) ackResultCluster(ctx context.Context, keys claimKey
 		r.claimTokens.Delete(claimID)
 		return res == 1, nil
 	}
-	res, err := renewClaimScript.Run(ctx, r.rdb, []string{keys.claimed, keys.idx, keys.owners},
+	res, err := renewClaimScript.Run(ctx, r.opsClient(), []string{keys.claimed, keys.idx, keys.owners},
 		claimID, r.claimExpiry(deadline), token).Int()
 	if err != nil {
 		return false, fmt.Errorf("fence claim for %q: %w", requestID, err)
@@ -382,11 +421,11 @@ func (r *RedisSortedSetFlow) ackResultCluster(ctx context.Context, keys claimKey
 		r.claimTokens.Delete(claimID)
 		return false, nil
 	}
-	if err := pushResultScript.Run(ctx, r.rdb, []string{resultList}, resultJSON, listTTLSec).Err(); err != nil {
+	if err := pushResultScript.Run(ctx, r.opsClient(), []string{resultList}, resultJSON, listTTLSec).Err(); err != nil {
 		return false, fmt.Errorf("push result for %q: %w", requestID, err)
 	}
 	r.claimTokens.Delete(claimID)
-	if err := dropClaimScript.Run(ctx, r.rdb, []string{keys.claimed, keys.owners, keys.idx}, claimID, token).Err(); err != nil {
+	if err := dropClaimScript.Run(ctx, r.opsClient(), []string{keys.claimed, keys.owners, keys.idx}, claimID, token).Err(); err != nil {
 		// The record is delivered. Without its handle the claim lapses and
 		// the reclaimer redelivers it, so the consumer de-duplicates rather
 		// than the caller retrying a push that already succeeded.
@@ -400,7 +439,7 @@ func (r *RedisSortedSetFlow) ackResultCluster(ctx context.Context, keys claimKey
 func (r *RedisSortedSetFlow) renewClaim(ctx context.Context, queueName string, requestID string, requestToken string, deadline float64, token string) (int, error) {
 	keys := newClaimKeys(queueName, r.clusterKeys)
 	claimID := claimKey(requestID, requestToken)
-	res, err := renewClaimScript.Run(ctx, r.rdb, []string{keys.claimed, keys.idx, keys.owners},
+	res, err := renewClaimScript.Run(ctx, r.opsClient(), []string{keys.claimed, keys.idx, keys.owners},
 		claimID, r.claimExpiry(deadline), token).Int()
 	if err != nil {
 		return 0, fmt.Errorf("renew claim for %q on queue %q: %w", requestID, queueName, err)
@@ -537,6 +576,246 @@ func (r *RedisSortedSetFlow) startHeartbeat(ctx context.Context) {
 	}
 }
 
+func isPoolStarvationErr(err error) bool {
+	return errors.Is(err, redis.ErrPoolTimeout) || errors.Is(err, redis.ErrPoolExhausted)
+}
+
+func clientPipelinePoolSaturated(c *redis.Client) bool {
+	if c == nil {
+		return false
+	}
+	opts := c.Options()
+	if opts == nil {
+		return false
+	}
+	stats := c.PoolStats()
+	if stats == nil {
+		return false
+	}
+	// When PipelinePoolSize >= 0, Pipeline() tries the dedicated pipeline pool
+	// first and only spills to the main connPool when the pipeline pool is full.
+	if opts.PipelinePoolSize >= 0 && stats.PipelineStats != nil {
+		pLimit := opts.PipelinePoolSize
+		if pLimit == 0 {
+			pLimit = redis.DefaultPipelinePoolSize
+		}
+		if stats.PipelineStats.PendingRequests == 0 &&
+			(stats.PipelineStats.IdleConns > 0 || int(stats.PipelineStats.TotalConns) < pLimit) {
+			return false
+		}
+	}
+	limit := opts.PoolSize
+	if limit <= 0 {
+		limit = 10 * runtime.GOMAXPROCS(0)
+	}
+	if opts.MaxActiveConns > 0 && opts.MaxActiveConns < limit {
+		limit = opts.MaxActiveConns
+	}
+	return (stats.IdleConns == 0 && int(stats.TotalConns) >= limit) || stats.PendingRequests > 0
+}
+
+func clusterPipelinePoolSaturated(ctx context.Context, cc *redis.ClusterClient) bool {
+	if cc == nil {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	var saturated atomic.Bool
+	if err := cc.ForEachShard(probeCtx, func(_ context.Context, shard *redis.Client) error {
+		if clientPipelinePoolSaturated(shard) {
+			saturated.Store(true)
+		}
+		return nil
+	}); err != nil {
+		return true
+	}
+	return saturated.Load()
+}
+
+func (r *RedisSortedSetFlow) isOriginalPipelinePoolSaturated(ctx context.Context) bool {
+	switch c := r.rdb.(type) {
+	case *redis.Client:
+		return clientPipelinePoolSaturated(c)
+	case *redis.ClusterClient:
+		return clusterPipelinePoolSaturated(ctx, c)
+	default:
+		return false
+	}
+}
+
+func syncMapNonEmpty(m *sync.Map) bool {
+	nonEmpty := false
+	m.Range(func(_, _ any) bool {
+		nonEmpty = true
+		return false
+	})
+	return nonEmpty
+}
+
+func (r *RedisSortedSetFlow) usesSharedPipelinePool() bool {
+	switch c := r.rdb.(type) {
+	case *redis.Client:
+		opts := c.Options()
+		return opts != nil && opts.PipelinePoolSize < 0
+	case *redis.ClusterClient:
+		opts := c.Options()
+		return opts != nil && opts.PipelinePoolSize < 0
+	default:
+		return false
+	}
+}
+
+func (r *RedisSortedSetFlow) hasCompetingShutdownWork() bool {
+	if syncMapNonEmpty(&r.activeReleases) ||
+		syncMapNonEmpty(&r.deliveryClaims) ||
+		syncMapNonEmpty(&r.inFlightDeliveryClaims) {
+		return true
+	}
+	r.undeliveredMu.Lock()
+	busy := len(r.releaseQ) > 0 || len(r.claimQ) > 0 || len(r.inFlightReleaseGates) > 0
+	r.undeliveredMu.Unlock()
+	return busy
+}
+
+func clientPoolCheckoutBlocked(limit int, stats *redis.PoolStats) bool {
+	if stats == nil || stats.PendingRequests == 0 {
+		return false
+	}
+	return (stats.IdleConns == 0 && int(stats.TotalConns) >= limit) || int(stats.PendingRequests) > limit
+}
+
+func clientPipelineCheckoutBlocked(c *redis.Client) bool {
+	if c == nil {
+		return false
+	}
+	opts := c.Options()
+	if opts == nil {
+		return false
+	}
+	stats := c.PoolStats()
+	if stats == nil {
+		return false
+	}
+	if opts.PipelinePoolSize >= 0 && stats.PipelineStats != nil {
+		pLimit := opts.PipelinePoolSize
+		if pLimit == 0 {
+			pLimit = redis.DefaultPipelinePoolSize
+		}
+		if clientPoolCheckoutBlocked(pLimit, (*redis.PoolStats)(stats.PipelineStats)) {
+			return true
+		}
+		if stats.PendingRequests == 0 && (stats.PipelineStats.IdleConns > 0 || int(stats.PipelineStats.TotalConns) < pLimit) {
+			return false
+		}
+	}
+	limit := opts.PoolSize
+	if limit <= 0 {
+		limit = 10 * runtime.GOMAXPROCS(0)
+	}
+	if opts.MaxActiveConns > 0 && opts.MaxActiveConns < limit {
+		limit = opts.MaxActiveConns
+	}
+	return clientPoolCheckoutBlocked(limit, stats)
+}
+
+func clusterPipelineCheckoutBlocked(cc *redis.ClusterClient) bool {
+	if cc == nil {
+		return false
+	}
+	opts := cc.Options()
+	if opts == nil {
+		return false
+	}
+	stats := cc.PoolStats()
+	if stats == nil {
+		return false
+	}
+	if opts.PipelinePoolSize >= 0 && stats.PipelineStats != nil {
+		pLimit := opts.PipelinePoolSize
+		if pLimit == 0 {
+			pLimit = redis.DefaultPipelinePoolSize
+		}
+		if stats.PipelineStats.PendingRequests > 0 {
+			return true
+		}
+		if stats.PendingRequests == 0 && int(stats.PipelineStats.TotalConns) < pLimit {
+			return false
+		}
+	}
+	return stats.PendingRequests > 0
+}
+
+func (r *RedisSortedSetFlow) isOriginalPipelineCheckoutBlocked() bool {
+	switch c := r.rdb.(type) {
+	case *redis.Client:
+		return clientPipelineCheckoutBlocked(c)
+	case *redis.ClusterClient:
+		return clusterPipelineCheckoutBlocked(c)
+	default:
+		return false
+	}
+}
+
+func (r *RedisSortedSetFlow) execParkedDropAttempt(
+	dropCtx context.Context,
+	client redis.UniversalClient,
+	watchCheckout bool,
+	build func(context.Context, redis.Pipeliner),
+) (error, bool) {
+	if !watchCheckout {
+		pipe := client.Pipeline()
+		build(dropCtx, pipe)
+		_, err := pipe.Exec(dropCtx)
+		if err != nil {
+			err = fmt.Errorf("exec parked claim drop pipeline: %w", err)
+		}
+		return err, false
+	}
+
+	execCtx, attemptCancel := context.WithCancel(dropCtx)
+	defer attemptCancel()
+
+	var blocked atomic.Bool
+	stopWatch := make(chan struct{})
+	var watchWg sync.WaitGroup
+	watchWg.Add(1)
+	go func() {
+		defer watchWg.Done()
+		ticker := time.NewTicker(parkedDropStarvationPollInterval)
+		defer ticker.Stop()
+		blockedTicks := 0
+		for {
+			select {
+			case <-stopWatch:
+				return
+			case <-dropCtx.Done():
+				return
+			case <-ticker.C:
+				if r.isOriginalPipelineCheckoutBlocked() {
+					blockedTicks++
+					if blockedTicks >= parkedDropStarvationTicks {
+						blocked.Store(true)
+						attemptCancel()
+						return
+					}
+				} else {
+					blockedTicks = 0
+				}
+			}
+		}
+	}()
+
+	pipe := client.Pipeline()
+	build(execCtx, pipe)
+	_, err := pipe.Exec(execCtx)
+	close(stopWatch)
+	watchWg.Wait()
+	if err != nil {
+		err = fmt.Errorf("exec parked claim drop pipeline: %w", err)
+	}
+	return err, blocked.Load()
+}
+
 // dropParkedClaims drops the claims of requests parked for retry: while the
 // retry is queued, a claim left to lapse would redeliver a duplicate. A claim
 // whose retry is in neither sorted set is kept and lapses (dropParkedClaimScript).
@@ -568,30 +847,62 @@ func (r *RedisSortedSetFlow) dropParkedClaims(ctx context.Context) {
 	}
 
 	logger := log.FromContext(ctx)
-	ctx, cancel := context.WithTimeout(ctx, parkedClaimDropTimeout)
+	dropCtx, cancel := context.WithTimeout(ctx, parkedClaimDropTimeout)
 	defer cancel()
+	recovery, hasRecovery := r.ensureShutdownOpsClient()
+	client := r.rdb
+	if hasRecovery && (r.claimWorkerAbort.Load() ||
+		r.isOriginalPipelinePoolSaturated(dropCtx) ||
+		(r.usesSharedPipelinePool() && r.hasCompetingShutdownWork())) {
+		client = recovery
+	}
 	res := make([]*redis.Cmd, len(parked))
-	// Every attempt runs on the bounded ctx, not on the uncancelled context
-	// retryRedisOp falls back to: past the bound the claims are left to lapse.
-	err := retryRedisOp(ctx, func(context.Context) error {
-		pipe := r.rdb.Pipeline()
-		for i, p := range parked {
-			// EVAL, not EVALSHA: a pipelined script cannot fall back on NOSCRIPT.
-			res[i] = dropParkedClaimScript.Eval(ctx, pipe, p.keys, p.id, p.h.token, p.h.retryMember)
+	var lastErr error
+	switched := false
+	for attempt := 0; attempt < maxRetries; {
+		if dropCtx.Err() != nil {
+			if lastErr == nil {
+				lastErr = dropCtx.Err()
+			}
+			break
 		}
-		if _, err := pipe.Exec(ctx); err != nil {
-			return fmt.Errorf("drop %d parked claims: %w", len(parked), err)
+		watchCheckout := hasRecovery && !switched && client != recovery
+		err, checkoutBlocked := r.execParkedDropAttempt(dropCtx, client, watchCheckout, func(cmdCtx context.Context, pipe redis.Pipeliner) {
+			for i, p := range parked {
+				// EVAL, not EVALSHA: a pipelined script cannot fall back on NOSCRIPT.
+				res[i] = dropParkedClaimScript.Eval(cmdCtx, pipe, p.keys, p.id, p.h.token, p.h.retryMember)
+			}
+		})
+		if err == nil {
+			lastErr = nil
+			break
 		}
-		return nil
-	})
-	if err != nil {
-		logger.V(logutil.DEFAULT).Error(err, "Failed to drop the claims of parked retries; they lapse and are redelivered")
+		lastErr = err
+		if hasRecovery && !switched && client != recovery && dropCtx.Err() == nil &&
+			(checkoutBlocked || isPoolStarvationErr(err) || r.claimWorkerAbort.Load() || r.isOriginalPipelinePoolSaturated(dropCtx)) {
+			client = recovery
+			switched = true
+			continue
+		}
+		attempt++
+		if attempt >= maxRetries || dropCtx.Err() != nil {
+			break
+		}
+		timer := time.NewTimer(time.Duration(1<<uint(attempt-1)) * 100 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-dropCtx.Done():
+			timer.Stop()
+		}
+	}
+	if lastErr != nil {
+		logger.V(logutil.DEFAULT).Error(lastErr, "Failed to drop the claims of parked retries; they lapse and are redelivered")
 		return
 	}
 	for i, p := range parked {
 		if n, _ := res[i].Int(); n == -1 {
 			logger.V(logutil.DEFAULT).Info("Kept the claim of a parked retry that is in neither sorted set; it lapses and is redelivered", "id", p.h.requestID)
 		}
-		r.claimTokens.Delete(p.id)
+		r.claimTokens.CompareAndDelete(p.id, p.h)
 	}
 }

@@ -95,6 +95,18 @@ type RequestChannel struct {
 	RequestPathURL     string
 	Gate               Gate
 	WorkerPoolID       string
+	QueueID            string
+	Labels             map[string]string
+	// OnUndelivered, when non-nil, is called by a merge policy when an already-
+	// dequeued request cannot be handed to any worker (e.g. shutdown drain timeout
+	// or retired source eviction). Transports release held gate reservations and
+	// return the request to the backing queue without blocking indefinitely.
+	OnUndelivered func(*api.InternalRequest)
+	// Retired, when non-nil, is closed by the owning transport when this queue
+	// incarnation is removed or replaced (e.g. during hot reload), allowing merge
+	// policies to wake blocked readers and evict buffered work even when the
+	// queue is ungated, uses a dynamic gate, or shares a gate pointer.
+	Retired <-chan struct{}
 }
 
 // PoolDispatch is the merge policy's output: one buffered channel per
