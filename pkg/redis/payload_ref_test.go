@@ -432,7 +432,7 @@ func TestFlushRetryBatch_ParksOnlyTheEnvelopeOfAPointerRequest(t *testing.T) {
 	}
 	ir.RequestQueueName = "q"
 	rdb.Set(ctx, ir.PayloadRef, `{"prompt":"retry me"}`, 0)
-	registerTestClaim(ctx, flow, "q", "r1", ir.RequestToken)
+	ir.RedisClaimToken = registerTestClaim(ctx, flow, "q", "r1", ir.RequestToken)
 
 	flow.flushRetryBatch(ctx, []pipeline.RetryMessage{{EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{InternalRequest: ir}}})
 
@@ -468,7 +468,7 @@ func TestAckResult_DeletesThePayloadOnlyForTheClaimOwner(t *testing.T) {
 	}
 
 	stale := &RedisSortedSetFlow{rdb: rdb}
-	pushed, err := stale.ackResult(ctx, "q", "results", "c1", ir.RequestToken, ir.PayloadRef, `{"id":"c1"}`, 0)
+	pushed, err := stale.ackResult(ctx, "q", "results", "c1", ir.RequestToken, ir.RedisClaimToken, ir.PayloadRef, `{"id":"c1"}`, 0)
 	if err != nil || pushed {
 		t.Fatalf("stale ack: pushed=%v err=%v", pushed, err)
 	}
@@ -476,7 +476,7 @@ func TestAckResult_DeletesThePayloadOnlyForTheClaimOwner(t *testing.T) {
 		t.Fatal("a fenced ack deleted the payload")
 	}
 
-	pushed, err = flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, ir.PayloadRef, `{"id":"c1"}`, 0)
+	pushed, err = flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, ir.RedisClaimToken, ir.PayloadRef, `{"id":"c1"}`, 0)
 	if err != nil || !pushed {
 		t.Fatalf("owner ack: pushed=%v err=%v", pushed, err)
 	}
@@ -500,7 +500,7 @@ func TestAckResult_InlineRequestLeavesPayloadKeysAlone(t *testing.T) {
 	if _, ok, err := flow.claimRequest(ctx, "q", ir, member, float64(testDeadline)); err != nil || !ok {
 		t.Fatalf("claim: ok=%v err=%v", ok, err)
 	}
-	pushed, err := flow.ackResult(ctx, "q", "results", "c2", ir.RequestToken, "", `{"id":"c2"}`, 0)
+	pushed, err := flow.ackResult(ctx, "q", "results", "c2", ir.RequestToken, ir.RedisClaimToken, "", `{"id":"c2"}`, 0)
 	if err != nil || !pushed {
 		t.Fatalf("ack: pushed=%v err=%v", pushed, err)
 	}

@@ -47,6 +47,11 @@ type InternalRouting struct {
 	// delivery, and redis-sortedset (pkg/redis) on each dispatch that holds
 	// gate reservations; other transports leave it zero.
 	DeliveryToken uint64 `json:"-"`
+	// RedisClaimToken is a transport-private, per-claim-attempt ownership token
+	// stamped by redis-sortedset (pkg/redis) when a request is claimed. Empty
+	// means unset. It is in-process only, never persisted in JSON, and
+	// independent of DeliveryToken (which tracks gate reservation lifetime).
+	RedisClaimToken string `json:"-"`
 	// EnqueueSeq is the producer's 1-based submission order among requests
 	// sharing this queue and deadline.
 	EnqueueSeq int64 `json:"enqueue_seq,omitempty"`

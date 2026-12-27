@@ -214,6 +214,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 							var resultMsg asyncapi.ResultMessage
 							if verdict.Result != nil {
 								resultMsg = *verdict.Result
+								resultMsg.Routing = mergeDropRouting(msg.InternalRouting, resultMsg.Routing)
 							} else {
 								resultMsg = asyncapi.NewGateDroppedResult(msg.PublicRequest, msg.InternalRouting)
 							}
@@ -906,6 +907,33 @@ func payloadModel(payload json.RawMessage) string {
 		return ""
 	}
 	return p.Model
+}
+
+// mergeDropRouting preserves authoritative dispatch, ownership, and request
+// identity fields from base while honoring explicit gate-chosen result-delivery
+// overrides (ResultQueueName, ResultTTLSeconds, ResultRoutingResolved, Labels).
+func mergeDropRouting(base, override asyncapi.InternalRouting) asyncapi.InternalRouting {
+	merged := base
+	if override.ResultQueueName != "" {
+		merged.ResultQueueName = override.ResultQueueName
+	}
+	if override.ResultRoutingResolved {
+		merged.ResultRoutingResolved = true
+		merged.ResultTTLSeconds = override.ResultTTLSeconds
+	} else if override.ResultTTLSeconds > 0 {
+		merged.ResultTTLSeconds = override.ResultTTLSeconds
+	}
+	if len(override.Labels) > 0 {
+		labels := make(map[string]string, len(base.Labels)+len(override.Labels))
+		for k, v := range base.Labels {
+			labels[k] = v
+		}
+		for k, v := range override.Labels {
+			labels[k] = v
+		}
+		merged.Labels = labels
+	}
+	return merged
 }
 
 // gateDecisionReason maps a Refuse or Wait verdict to the reason label of

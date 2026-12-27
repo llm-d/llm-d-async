@@ -1,9 +1,11 @@
 package redis
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/llm-d/llm-d-async/api"
 	"github.com/llm-d/llm-d-async/pipeline"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
 )
 
 // newClaimTestFlow builds a bare flow wired to miniredis with a short lease so
@@ -36,6 +39,14 @@ func newClaimTestFlow(t *testing.T) (*miniredis.Miniredis, *redis.Client, contex
 		queueOrder: []string{"q"},
 	}
 	return s, rdb, context.Background(), flow
+}
+
+func (r *RedisSortedSetFlow) ackResult(ctx context.Context, queue, list, id, gen, token, payloadRef, result string, ttl time.Duration) (bool, error) {
+	h := r.loadClaimHandle(token, queue, id, gen)
+	if h == nil {
+		return false, nil
+	}
+	return r.ackClaimHandle(ctx, h, queue, list, payloadRef, result, ttl)
 }
 
 func claimEnvelope(t *testing.T, id string, deadline int64) (*api.InternalRequest, string) {
@@ -75,6 +86,7 @@ func TestClaimRequest_MovesOutOfPendingAndRejectsDoubleClaim(t *testing.T) {
 	if token == "" {
 		t.Fatal("empty ownership token")
 	}
+	require.Equal(t, token, ir.RedisClaimToken)
 	if n, _ := rdb.ZCard(ctx, "q").Result(); n != 0 {
 		t.Fatalf("pending zcard = %d, want 0", n)
 	}
@@ -151,11 +163,11 @@ func TestAckResult_PushesOnceThenFencesDuplicates(t *testing.T) {
 		t.Fatalf("claim: ok=%v err=%v", ok, err)
 	}
 
-	pushed, err := flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, "", `{"id":"c1"}`, 0)
+	pushed, err := flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, ir.RedisClaimToken, "", `{"id":"c1"}`, 0)
 	if err != nil || !pushed {
 		t.Fatalf("first ack: pushed=%v err=%v", pushed, err)
 	}
-	pushed, err = flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, "", `{"id":"c1"}`, 0)
+	pushed, err = flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, ir.RedisClaimToken, "", `{"id":"c1"}`, 0)
 	// Second ack after handle deletion and owner removal must be fenced (returns false, nil).
 	if err != nil || pushed {
 		t.Fatalf("second ack should be fenced: pushed=%v err=%v, want false/nil", pushed, err)
@@ -179,7 +191,7 @@ func TestAckResult_StaleTokenLeavesForeignClaimIntact(t *testing.T) {
 	rdb.HSet(ctx, keys.owners, "c1", "foreign-token")
 	rdb.ZAdd(ctx, keys.idx, redis.Z{Score: float64(time.Now().Add(time.Hour).Unix()), Member: "c1"})
 
-	pushed, err := flow.ackResult(ctx, "q", "results", "c1", "", "", `{"id":"c1"}`, 0)
+	pushed, err := flow.ackResult(ctx, "q", "results", "c1", "", "", "", `{"id":"c1"}`, 0)
 	if err != nil || pushed {
 		t.Fatalf("stale ack should be fenced: pushed=%v err=%v", pushed, err)
 	}
@@ -477,7 +489,7 @@ func TestRenewClaim_ExtendsLiveAndIgnoresMissing(t *testing.T) {
 	flow.claimLeaseTTL = time.Hour
 	var c1Token string
 	claimID := claimKey("c1", ir.RequestToken)
-	if v, ok := flow.claimTokens.Load(claimID); ok {
+	if v, ok := flow.claimTokens.Load(ir.RedisClaimToken); ok {
 		if h, ok := v.(*claimHandle); ok {
 			c1Token = h.token
 		}
@@ -596,7 +608,7 @@ func TestClaimRequest_MultipleGenerationsSameReqID_DoNotOverwrite(t *testing.T) 
 	}
 
 	// Ack Gen 1
-	pushed1, err := flow.ackResult(ctx, "q", "result-list", "shared-id", "token-gen1", "", `{"id":"shared-id"}`, 0)
+	pushed1, err := flow.ackResult(ctx, "q", "result-list", "shared-id", "token-gen1", tok1, "", `{"id":"shared-id"}`, 0)
 	if !pushed1 || err != nil {
 		t.Fatalf("ack gen1: pushed=%v err=%v", pushed1, err)
 	}
@@ -610,7 +622,7 @@ func TestClaimRequest_MultipleGenerationsSameReqID_DoNotOverwrite(t *testing.T) 
 	}
 
 	// Ack Gen 2
-	pushed2, err := flow.ackResult(ctx, "q", "result-list", "shared-id", "token-gen2", "", `{"id":"shared-id"}`, 0)
+	pushed2, err := flow.ackResult(ctx, "q", "result-list", "shared-id", "token-gen2", tok2, "", `{"id":"shared-id"}`, 0)
 	if !pushed2 || err != nil {
 		t.Fatalf("ack gen2: pushed=%v err=%v", pushed2, err)
 	}
@@ -660,6 +672,7 @@ func TestHeartbeatClaims_KeepsHandleOfReclaimDuringRenewal(t *testing.T) {
 	if _, ok, err := flow.claimRequest(ctx, "q", ir, member, float64(testDeadline)); !ok || err != nil {
 		t.Fatalf("first claim: ok=%v err=%v", ok, err)
 	}
+	firstToken := ir.RedisClaimToken
 
 	hook := &holdOneScriptHook{
 		armed:   make(chan struct{}, 1),
@@ -690,8 +703,9 @@ func TestHeartbeatClaims_KeepsHandleOfReclaimDuringRenewal(t *testing.T) {
 	close(hook.release)
 	<-done
 
-	claimID := claimKey("c1", ir.RequestToken)
-	v, held := flow.claimTokens.Load(claimID)
+	_, oldHeld := flow.claimTokens.Load(firstToken)
+	require.False(t, oldHeld, "heartbeat kept the superseded claim")
+	v, held := flow.claimTokens.Load(newToken)
 	if !held {
 		t.Fatal("heartbeat deleted the handle of the new claim")
 	}
@@ -699,7 +713,7 @@ func TestHeartbeatClaims_KeepsHandleOfReclaimDuringRenewal(t *testing.T) {
 		t.Fatalf("held handle is not the new claim: %+v", v)
 	}
 
-	pushed, err := flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, "", `{"id":"c1"}`, 0)
+	pushed, err := flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, newToken, "", `{"id":"c1"}`, 0)
 	if err != nil || !pushed {
 		t.Fatalf("ack of the new claim: pushed=%v err=%v, want true/nil", pushed, err)
 	}
@@ -723,7 +737,161 @@ func TestHeartbeatClaims_DropsStaleHandle(t *testing.T) {
 	rdb.ZRem(ctx, keys.idx, "c1")
 
 	flow.heartbeatClaims(ctx)
-	if _, held := flow.claimTokens.Load(claimKey("c1", ir.RequestToken)); held {
+	if _, held := flow.claimTokens.Load(ir.RedisClaimToken); held {
 		t.Fatal("heartbeat kept the handle of a missing claim")
+	}
+}
+
+func claimPointer(t *testing.T, flow *RedisSortedSetFlow, id string) (pipeline.RetryMessage, string) {
+	t.Helper()
+	ir, member := pointerRequest(t, id, testDeadline, `{"prompt":"work"}`)
+	ir.RequestQueueName, ir.QueueID, ir.ResultRoutingResolved = "q", "q", true
+	flow.rdb.ZAdd(t.Context(), "q", redis.Z{Score: testScore, Member: member})
+	_, ok, err := flow.claimRequest(t.Context(), "q", ir, member, float64(testDeadline))
+	require.True(t, ok && ir.RedisClaimToken != "" && err == nil, "claim %s: %v", id, err)
+	return pipeline.RetryMessage{EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{InternalRequest: ir}}, member
+}
+
+func claimTwiceSameReplica(t *testing.T, ctx context.Context, flow *RedisSortedSetFlow, id string, between func(pipeline.RetryMessage)) (pipeline.RetryMessage, *api.InternalRequest, string) {
+	flow.claimLeaseTTL = -2 * time.Second
+	a, member := claimPointer(t, flow, id)
+	require.NoError(t, flow.rdb.MSet(ctx, a.PayloadRef, `{"prompt":"work"}`, api.RequestActiveTokenKey(id), a.RequestToken, api.RequestCancellationKey(id), a.RequestToken).Err())
+	require.NoError(t, flow.rdb.SAdd(ctx, api.RequestGenerationsKey(id), a.RequestToken).Err())
+	require.NoError(t, flow.rdb.SAdd(ctx, api.RequestCancelledGenerationsKey(id), a.RequestToken).Err())
+	b := *a.InternalRequest
+	between(a)
+	n, err := flow.reclaimExpiredClaims(ctx)
+	require.True(t, n == 1 && err == nil, "reclaimed %d: %v", n, err)
+	flow.claimLeaseTTL = 10 * time.Minute
+	_, ok, err := flow.claimRequest(ctx, "q", &b, member, float64(testDeadline))
+	require.True(t, ok && err == nil && b.RedisClaimToken != "" && b.RedisClaimToken != a.RedisClaimToken, "second claim: %v", err)
+	require.NotNil(t, flow.loadClaimHandle(a.RedisClaimToken, "q", id, a.RequestToken))
+	return a, &b, member
+}
+
+func TestSameReplicaLeaseFence(t *testing.T) {
+	const id = "req"
+	for _, tc := range []struct{ name, clusterList, outage string }{
+		{"result-standalone", "", ""}, {"result-cluster-same-slot", "{q}:results", ""},
+		{"result-cluster-cross-slot", "results", ""}, {"result-paused-cross-slot", "results", ""},
+		{"retry-same-slot", "", ""}, {"retry-cross-slot", "results", ""}, {"release-claim", "", ""}, {"parked-shutdown", "", ""},
+		{"result-outage", "", "READONLY"}, {"retry-outage", "", "READONLY"}, {"release-outage", "", "READONLY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rdb, ctx, flow := newClaimTestFlow(t)
+			list := cmp.Or(tc.clusterList, "results")
+			flow.clusterKeys, flow.defaultResultQueueName = tc.clusterList != "", list
+			check := require.New(t)
+			hook := &holdOneScriptHook{armed: make(chan struct{}, 1), entered: make(chan struct{}), release: make(chan struct{})}
+			done := make(chan struct{})
+			stale := []api.ResultMessage{{ID: id, StatusCode: http.StatusBadRequest}}
+			a, b, member := claimTwiceSameReplica(t, ctx, flow, id, func(a pipeline.RetryMessage) {
+				stale[0].Routing = a.InternalRouting
+				switch tc.name {
+				case "parked-shutdown":
+					flow.flushRetryBatch(ctx, []pipeline.RetryMessage{a})
+				case "result-paused-cross-slot":
+					rdb.AddHook(hook)
+					hook.armed <- struct{}{}
+					go func() { defer close(done); flow.flushResultBatch(ctx, stale) }()
+					select {
+					case <-hook.entered:
+					case <-done:
+						t.Fatal("ack returned before reaching Redis")
+					}
+				}
+			})
+			keys, claimID := newClaimKeys("q", flow.clusterKeys), claimKey(id, b.RequestToken)
+			before := s.Dump() // Includes B's lease score, payload, markers and both generation sets.
+			s.SetError(tc.outage)
+			switch tc.name {
+			case "result-paused-cross-slot":
+				close(hook.release)
+				<-done
+			case "parked-shutdown":
+				flow.dropParkedClaims(ctx)
+			case "release-claim":
+				check.NoError(flow.releaseClaim(ctx, "q", id, a.RequestToken, member, testScore, a.RedisClaimToken))
+			case "release-outage":
+				flow.releaseClaimed("q", []claimedRequest{{ir: a.InternalRequest, member: member, token: a.RedisClaimToken}}, logr.Discard())
+			case "retry-same-slot", "retry-cross-slot", "retry-outage":
+				flow.claimLeaseTTL = 2 * time.Hour
+				flow.flushRetryBatch(ctx, []pipeline.RetryMessage{a})
+			default:
+				flow.flushResultBatch(ctx, stale)
+			}
+			s.SetError("")
+			check.Equal(before, s.Dump())
+			_, held := flow.claimTokens.Load(a.RedisClaimToken)
+			h := flow.loadClaimHandle(b.RedisClaimToken, "q", id, b.RequestToken)
+			check.True(!held && h != nil && h.retryMember == "", "only B should remain, unparked")
+			check.True(s.HGet(keys.owners, claimID) == b.RedisClaimToken && s.HGet(keys.claimed, claimID) == member)
+			check.Positive(rdb.ZScore(ctx, keys.idx, claimID).Val())
+			check.False(s.Exists("q") || s.Exists(list))
+			check.Equal(tc.name == "parked-shutdown", s.Exists(flow.retryQueue()))
+			flow.flushResultBatch(ctx, []api.ResultMessage{{ID: id, Routing: b.InternalRouting, StatusCode: http.StatusOK}})
+			var got api.InternalResult
+			check.Equal(int64(1), rdb.LLen(ctx, list).Val())
+			check.NoError(json.Unmarshal([]byte(rdb.LIndex(ctx, list, 0).Val()), &got))
+			check.Equal(http.StatusOK, got.StatusCode)
+			_, held = flow.claimTokens.Load(b.RedisClaimToken)
+			check.False(held)
+			check.Subset([]string{list, flow.retryQueue()}, s.Keys())
+		})
+	}
+}
+
+func TestClaimToken_FailClosedAndErrors(t *testing.T) {
+	_, rdb, ctx, flow := newClaimTestFlow(t)
+	flow.defaultResultQueueName = "results"
+	check := require.New(t)
+	a, _ := claimPointer(t, flow, "req-1")
+	b, member := claimPointer(t, flow, "req-2")
+	tok, gen := a.RedisClaimToken, a.RequestToken
+	h := flow.loadClaimHandle(tok, "q", "req-1", gen)
+	flow.claimTokens.Store("", &claimHandle{queue: "q", requestID: "req-1", requestToken: gen})
+	check.Nil(flow.loadClaimHandle("", "q", "req-1", gen))
+	check.NotNil(h)
+	h.claimID = "" // Check ID and generation independently of the cached claim ID.
+	check.Nil(flow.loadClaimHandle(tok, "q", "req-2", gen))
+	flow.claimTokens.Store("mismatch", h)
+	for _, bad := range []struct{ queue, gen, token string }{
+		{"q", gen, ""}, {"q", gen, "ghost"}, {"q", gen, "mismatch"}, {"q", gen, b.RedisClaimToken}, {"other-q", gen, tok}, {"q", "wrong-gen", tok},
+	} {
+		pushed, err := flow.ackResult(ctx, bad.queue, "results", "req-1", bad.gen, bad.token, "", "{}", 0)
+		check.True(!pushed && err == nil, "bad ack %+v: pushed=%t err=%v", bad, pushed, err)
+	}
+	a.RedisClaimToken = ""
+	flow.flushResultBatch(ctx, []api.ResultMessage{{ID: "req-1", Routing: a.InternalRouting}})
+	flow.flushRetryBatch(ctx, []pipeline.RetryMessage{a})
+	check.Zero(rdb.Exists(ctx, "results", flow.retryQueue()).Val())
+	check.Same(h, flow.loadClaimHandle(tok, "q", "req-1", gen))
+	sentinel := &claimHandle{token: tok, requestID: "req-1", requestToken: gen, queue: "q", claimID: "wrong"}
+	flow.claimTokens.Store(tok, sentinel)
+	check.Nil(flow.loadClaimHandle(tok, "q", "req-1", gen))
+	pushed, err := flow.ackClaimHandle(ctx, h, "q", "results", "", "{}", 0)
+	v, _ := flow.claimTokens.Load(tok)
+	check.True(pushed && err == nil && v == sentinel, "ack must preserve the replacement handle")
+
+	rdb.AddHook(&failScripts{n: 1})
+	check.NoError(flow.releaseClaim(ctx, "q", "req-2", b.RequestToken, member, testScore, ""))
+	check.Error(flow.releaseClaim(ctx, "q", "req-2", b.RequestToken, member, testScore, b.RedisClaimToken))
+	check.NotNil(flow.loadClaimHandle(b.RedisClaimToken, "q", "req-2", b.RequestToken))
+	check.NoError(flow.releaseClaim(ctx, "q", "req-2", b.RequestToken, member, testScore, b.RedisClaimToken))
+	_, held := flow.claimTokens.Load(b.RedisClaimToken)
+	_, ok, err := flow.claimRequest(ctx, "q", b.InternalRequest, member, float64(testDeadline))
+	check.True(!held && ok && err == nil, "release and reclaim: %v", err)
+	flow.flushRetryBatch(ctx, []pipeline.RetryMessage{b})
+	flow.dropParkedClaims(ctx)
+	_, held = flow.claimTokens.Load(b.RedisClaimToken)
+	check.False(held || rdb.HExists(ctx, newClaimKeys("q", false).claimed, claimKey("req-2", b.RequestToken)).Val())
+
+	rdb, flow = newClusterClaimTestFlow(t)
+	c, _ := claimPointer(t, flow, "req-3")
+	rdb.AddHook(&failScripts{n: 1})
+	for _, want := range []bool{false, true} {
+		pushed, err := flow.ackResult(ctx, "q", "results", "req-3", c.RequestToken, c.RedisClaimToken, "", "{}", 0)
+		_, held := flow.claimTokens.Load(c.RedisClaimToken)
+		check.True(pushed == want && (err == nil) == want && held != want, "pushed=%t err=%v held=%t", pushed, err, held)
 	}
 }

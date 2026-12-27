@@ -22,6 +22,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -3335,6 +3336,46 @@ func TestWorker_QueueGateAndPoolGateRace(t *testing.T) {
 	}
 	if atomic.LoadInt32(&poolReleaseCalled) != 1 {
 		t.Errorf("expected pool release to be called exactly once, got %d", poolReleaseCalled)
+	}
+}
+
+func TestWorker_PoolGateCustomDropMergesRouting(t *testing.T) {
+	base := asyncapi.InternalRouting{
+		RequestToken: "gen", RequestQueueName: "q", DeliveryToken: 42, RedisClaimToken: "attempt",
+		PayloadRef: "ref", DispatchAttempt: 3, EnqueueSeq: 9, TransportCorrelationID: "corr",
+		ResultQueueName: "ordinary", ResultTTLSeconds: 15, Labels: map[string]string{"tier": "async", "origin": "q"},
+	}
+	forged := asyncapi.InternalRouting{
+		RequestToken: "bad-gen", RequestQueueName: "bad-q", DeliveryToken: 999, RedisClaimToken: "bad-token",
+		PayloadRef: "bad-ref", DispatchAttempt: 99, EnqueueSeq: 99, TransportCorrelationID: "bad-corr",
+		ResultQueueName: "gate-out", ResultTTLSeconds: 77, ResultRoutingResolved: true, Labels: map[string]string{"gate": "drop"},
+	}
+	merged, ttlOnly := base, base
+	merged.ResultQueueName, merged.ResultTTLSeconds, merged.ResultRoutingResolved = "gate-out", 77, true
+	merged.Labels = map[string]string{"tier": "async", "origin": "q", "gate": "drop"}
+	ttlOnly.ResultTTLSeconds = 99
+	for name, tc := range map[string]struct{ override, want asyncapi.InternalRouting }{
+		"defaults":             {want: base},
+		"overrides-and-forged": {forged, merged},
+		"ttl-only":             {asyncapi.InternalRouting{ResultTTLSeconds: 99}, ttlOnly},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			client := NewHTTPInferenceClient(NewTestClient(func(*http.Request) (*http.Response, error) {
+				t.Error("pool drop reached inference")
+				return nil, fmt.Errorf("unexpected inference")
+			}))
+			requests, results := make(chan pipeline.EmbelishedRequestMessage, 1), make(chan asyncapi.ResultMessage, 1)
+			drop := asyncapi.ResultMessage{ID: "req", StatusCode: http.StatusTooManyRequests, Payload: "busy", Routing: tc.override}
+			gate := &mockDecisionPoolGate{verdict: pipeline.Drop(&drop)}
+			go WorkerWithGate(ctx, ctx, pipeline.Characteristics{}, client, requests, make(chan pipeline.RetryMessage, 1), results, defaultRequestTimeout, nil, gate)
+			requests <- newEmbR(base, asyncapi.RequestMessage{ID: drop.ID, Deadline: time.Now().Add(time.Minute).Unix(),
+				Payload: testPayload(map[string]any{"model": "test"})}, "http://localhost/v1/completions", nil)
+			require.Eventually(t, func() bool { return len(results) > 0 }, 2*time.Second, time.Millisecond)
+			require.Equal(t, asyncapi.ResultMessage{ID: "req", StatusCode: http.StatusTooManyRequests, Payload: "busy", Routing: tc.want}, <-results)
+			require.Empty(t, base.Labels["gate"])
+		})
 	}
 }
 

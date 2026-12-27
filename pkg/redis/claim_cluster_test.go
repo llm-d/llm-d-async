@@ -75,7 +75,7 @@ func TestClusterKeys_AckResultCrossSlot_PushesAndDropsClaim(t *testing.T) {
 		t.Fatalf("claim: ok=%v err=%v", ok, err)
 	}
 
-	pushed, err := flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, "", `{"id":"c1"}`, time.Hour)
+	pushed, err := flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, ir.RedisClaimToken, "", `{"id":"c1"}`, time.Hour)
 	if err != nil || !pushed {
 		t.Fatalf("ack: pushed=%v err=%v", pushed, err)
 	}
@@ -94,12 +94,12 @@ func TestClusterKeys_AckResultCrossSlot_PushesAndDropsClaim(t *testing.T) {
 	if _, err := rdb.ZScore(ctx, tagged.idx, "c1").Result(); err != redis.Nil {
 		t.Fatalf("lease index still holds the claim: %v", err)
 	}
-	if _, held := flow.claimTokens.Load(claimKey("c1", ir.RequestToken)); held {
+	if _, held := flow.claimTokens.Load(ir.RedisClaimToken); held {
 		t.Fatal("handle not dropped after ack")
 	}
 
 	// A second ack is fenced exactly like the atomic path: nothing pushed.
-	pushed, err = flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, "", `{"id":"c1"}`, 0)
+	pushed, err = flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, ir.RedisClaimToken, "", `{"id":"c1"}`, 0)
 	if err != nil || pushed {
 		t.Fatalf("second ack: pushed=%v err=%v, want false/nil", pushed, err)
 	}
@@ -122,7 +122,7 @@ func TestClusterKeys_AckResultCrossSlot_FencesStolenLease(t *testing.T) {
 	tagged := newClaimKeys("q", true)
 	rdb.HSet(ctx, tagged.owners, "c1", "other-owner")
 
-	pushed, err := flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, "", `{"id":"c1"}`, 0)
+	pushed, err := flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, ir.RedisClaimToken, "", `{"id":"c1"}`, 0)
 	if err != nil || pushed {
 		t.Fatalf("stale ack: pushed=%v err=%v, want false/nil", pushed, err)
 	}
@@ -135,7 +135,7 @@ func TestClusterKeys_AckResultCrossSlot_FencesStolenLease(t *testing.T) {
 	if exists, _ := rdb.HExists(ctx, tagged.claimed, "c1").Result(); !exists {
 		t.Fatal("stale owner dropped the new owner's payload")
 	}
-	if _, held := flow.claimTokens.Load(claimKey("c1", ir.RequestToken)); held {
+	if _, held := flow.claimTokens.Load(ir.RedisClaimToken); held {
 		t.Fatal("stale handle should be dropped once fenced")
 	}
 }
@@ -153,7 +153,7 @@ func TestClusterKeys_AckResultSameSlotStaysAtomic(t *testing.T) {
 	if _, ok, err := flow.claimRequest(ctx, "q", ir, member, float64(testDeadline)); !ok || err != nil {
 		t.Fatalf("claim: ok=%v err=%v", ok, err)
 	}
-	pushed, err := flow.ackResult(ctx, "q", resultList, "c1", ir.RequestToken, "", `{"id":"c1"}`, 0)
+	pushed, err := flow.ackResult(ctx, "q", resultList, "c1", ir.RequestToken, ir.RedisClaimToken, "", `{"id":"c1"}`, 0)
 	if err != nil || !pushed {
 		t.Fatalf("ack: pushed=%v err=%v", pushed, err)
 	}
@@ -198,7 +198,7 @@ func TestClusterKeys_AckResultDropsThePayloadKeyAfterThePush(t *testing.T) {
 				t.Fatalf("claim: ok=%v err=%v", ok, err)
 			}
 
-			pushed, err := flow.ackResult(ctx, "q", resultList, "c1", ir.RequestToken, ir.PayloadRef, `{"id":"c1"}`, 0)
+			pushed, err := flow.ackResult(ctx, "q", resultList, "c1", ir.RequestToken, ir.RedisClaimToken, ir.PayloadRef, `{"id":"c1"}`, 0)
 			if err != nil || !pushed {
 				t.Fatalf("ack: pushed=%v err=%v", pushed, err)
 			}
@@ -223,7 +223,7 @@ func TestClusterKeys_FencedAckKeepsThePayloadForTheNewOwner(t *testing.T) {
 	}
 	rdb.HSet(ctx, newClaimKeys("q", true).owners, claimKey("c1", ir.RequestToken), "other-owner")
 
-	pushed, err := flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, ir.PayloadRef, `{"id":"c1"}`, 0)
+	pushed, err := flow.ackResult(ctx, "q", "results", "c1", ir.RequestToken, ir.RedisClaimToken, ir.PayloadRef, `{"id":"c1"}`, 0)
 	if err != nil || pushed {
 		t.Fatalf("stale ack: pushed=%v err=%v, want false/nil", pushed, err)
 	}
