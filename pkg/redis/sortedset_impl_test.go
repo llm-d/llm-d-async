@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -2365,6 +2366,53 @@ func TestSortedSetFlow_QueueLabelsSetOnDequeue(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("Timeout waiting for message")
+	}
+}
+
+// Every pull sets the queue's request timeout, so a retried request, whose
+// routing is already resolved, follows the current config.
+func TestSortedSetFlow_RequestTimeoutSetOnEveryDequeue(t *testing.T) {
+	s, rdb, ctx, cancel := setupTest(t)
+	defer s.Close()
+	defer rdb.Close() // nolint:errcheck
+	defer cancel()
+
+	const queue = "background"
+	requests := make(chan *api.InternalRequest)
+	flow := &RedisSortedSetFlow{
+		rdb: rdb,
+		queues: map[string]*queueRuntime{
+			queue: {data: requestChannelData{channel: pipeline.RequestChannel{Channel: requests}, queueName: queue, queueID: queue}},
+		},
+		queueOrder:   []string{queue},
+		pollInterval: 50 * time.Millisecond,
+		batchSize:    10,
+		gate:         noopGate(),
+		configMap:    map[string]SortedSetQueueConfig{queue: {ID: queue, RequestTimeoutSeconds: 1200}},
+	}
+	retried, err := json.Marshal(api.NewInternalRequest(
+		api.InternalRouting{RetryCount: 1, ResultRoutingResolved: true, RequestTimeoutSeconds: 60},
+		&api.RequestMessage{ID: "retried", Created: time.Now().Unix(), Deadline: 9999999999}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(retried, []byte("timeout")) {
+		t.Fatalf("the timeout is persisted: %s", retried)
+	}
+	first := envelopeJSON(api.RequestMessage{ID: "first", Created: time.Now().Unix(), Deadline: 9999999999})
+	rdb.ZAdd(ctx, queue, redis.Z{Score: 1, Member: first}, redis.Z{Score: 2, Member: string(retried)})
+
+	go flow.requestWorker(ctx, flow.queues[queue])
+
+	for range 2 {
+		select {
+		case received := <-requests:
+			if received.RequestTimeoutSeconds != 1200 {
+				t.Errorf("request %q has a timeout of %d s, want 1200", received.PublicRequest.ReqID(), received.RequestTimeoutSeconds)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timeout waiting for a request")
+		}
 	}
 }
 

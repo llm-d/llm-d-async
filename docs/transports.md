@@ -76,7 +76,7 @@ Producers read results one of two ways. `GetResult`/`GetResults` delete the resu
 | `cancel_check_linger_ms` | sql | `5` | How long a partial batch of cancellation checks waits for more before querying. |
 | `max_connections` | sql | `32` | Most Postgres connections the processor opens; it keeps that many idle so bursts reuse them instead of starting a new backend per statement. Budget this times the processor count against the server's `max_connections`. |
 | `lease_ttl_seconds` | sql | `30` | How long a processor that stopped heartbeating keeps its partitions before peers take them over and redeliver its in-flight requests. |
-| `handoff_timeout_seconds` | sql | `900` | How long a processor handing partitions to a peer waits for its in-flight requests before the peer redelivers them. Set above the longest a worker can hold a request (gate wait plus `request-timeout`). |
+| `handoff_timeout_seconds` | sql | `900` | How long a processor handing partitions to a peer waits for its in-flight requests before the peer redelivers them. Set above the longest a worker can hold a request (gate wait plus the longest of `request-timeout` and the queues' `request_timeout_seconds`). |
 | `poll_interval_ms` | redis-sortedset, sql | `1000` | Poll interval in milliseconds. |
 | `batch_size` | redis-sortedset, sql, gcp-pubsub | `10` | Messages per poll (sortedset, sql) / inflight messages (Pub/Sub). |
 | `enable_tracing` | redis-* | `false` | Per-command Redis tracing spans via `redisotel`. High span volume — debugging only. |
@@ -129,6 +129,7 @@ Each entry in `queues`/`topics` describes one request source and where its reque
 | `id` | no | `queue_name` | Unique queue identifier; becomes the `queue_id` metric label. |
 | `result_queue_name` | no | top-level `result_queue_name` | Per-queue result destination override. |
 | `result_ttl_seconds` | no | `0` (no expiry) | When > 0, sets an expiry on the result destination each time results are pushed. Used for per-request result keys (frontend enqueue mode) so unfetched results are cleaned up. |
+| `request_timeout_seconds` | no | `request-timeout` | When > 0, the time limit of one dispatch attempt for this queue's requests. A queue of long background generations can set it to its completion window, so that only the request's deadline ends an attempt. |
 | `deadline_scaling` | no | — | **Experimental.** Publishes the replicas the queue's deployment needs to meet its deadlines, as a gauge for an autoscaler. See [Deadline Scaling](deadline-scaling.md). |
 
 **Additional fields (`gcp-pubsub` only):**

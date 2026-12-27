@@ -57,6 +57,11 @@ type InternalRouting struct {
 	// policy read and mutate this map in place. Producer-controlled
 	// per-message correlation data rides on body.Metadata, not Labels.
 	Labels map[string]string `json:"labels,omitempty"`
+	// RequestTimeoutSeconds, when > 0, limits one dispatch attempt instead of
+	// the processor's --request-timeout. The transport sets it from the queue's
+	// config at every pull, so it is not persisted, and a retry follows the
+	// config of that time.
+	RequestTimeoutSeconds int64 `json:"-"`
 }
 
 // SetClassification sets the quota classification inside the Labels map.

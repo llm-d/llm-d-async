@@ -630,6 +630,55 @@ func TestWorker_PoolGateWaitDoesNotConsumeInferenceTimeout(t *testing.T) {
 	}
 }
 
+// A queue's request_timeout_seconds replaces the worker's request timeout, and
+// the request's own deadline still ends an attempt that would run past it.
+func TestWorker_QueueRequestTimeout(t *testing.T) {
+	const workerTimeout = 5 * time.Minute
+	tests := []struct {
+		name         string
+		queueSeconds int64
+		deadline     time.Duration
+		want         time.Duration
+	}{
+		{name: "unset", deadline: time.Hour, want: workerTimeout},
+		{name: "longer", queueSeconds: 1200, deadline: time.Hour, want: 20 * time.Minute},
+		{name: "shorter", queueSeconds: 30, deadline: time.Hour, want: 30 * time.Second},
+		{name: "past_the_request_deadline", queueSeconds: 7200, deadline: time.Hour, want: time.Hour},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			attempt := make(chan time.Duration, 1)
+			inferenceClient := NewHTTPInferenceClient(NewTestClient(func(req *http.Request) (*http.Response, error) {
+				deadline, _ := req.Context().Deadline()
+				attempt <- time.Until(deadline)
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(nil)), Header: make(http.Header)}, nil
+			}))
+			requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+			resultChannel := make(chan asyncapi.ResultMessage, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			go Worker(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, make(chan pipeline.RetryMessage, 1), resultChannel, workerTimeout, nil)
+
+			requestChannel <- newEmbR(asyncapi.InternalRouting{RequestTimeoutSeconds: tc.queueSeconds}, asyncapi.RequestMessage{
+				ID:       "queue-timeout",
+				Created:  time.Now().Unix(),
+				Deadline: time.Now().Add(tc.deadline).Unix(),
+				Payload:  testPayload(map[string]any{"model": "test", "prompt": "hi"}),
+			}, "http://localhost:30800/v1/completions", nil)
+
+			select {
+			case got := <-attempt:
+				// Request deadlines are whole seconds.
+				if got > tc.want || got < tc.want-5*time.Second {
+					t.Fatalf("attempt ends in %v, want %v", got, tc.want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timeout waiting for the inference call")
+			}
+		})
+	}
+}
+
 func TestGateWaitBackoffIsBoundedAndJittered(t *testing.T) {
 	backoff := gateWaitInitialBackoff
 	for i := 0; i < 10; i++ {

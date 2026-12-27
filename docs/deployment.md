@@ -65,7 +65,7 @@ These two flags let metric gates query a Prometheus API that requires a bearer t
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `request-timeout` | `5m` | Timeout for individual inference requests. |
+| `request-timeout` | `5m` | Timeout for individual inference requests. A `redis-sortedset` or `sql` queue can set its own with [`request_timeout_seconds`](transports.md). |
 | `drain-timeout` | `2m` | Maximum time to wait for in-flight requests to complete after SIGTERM. |
 
 **Ports and endpoints:**

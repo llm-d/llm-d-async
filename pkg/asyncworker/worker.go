@@ -311,7 +311,11 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 						}
 					}
 
-					reqDeadline := time.Now().Add(requestTimeout)
+					attemptTimeout := requestTimeout
+					if msg.RequestTimeoutSeconds > 0 {
+						attemptTimeout = time.Duration(msg.RequestTimeoutSeconds) * time.Second
+					}
+					reqDeadline := time.Now().Add(attemptTimeout)
 					if dline := msg.PublicRequest.ReqDeadline(); dline > 0 {
 						if msgDeadline := time.Unix(dline, 0); msgDeadline.Before(reqDeadline) {
 							reqDeadline = msgDeadline
