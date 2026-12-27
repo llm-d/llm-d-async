@@ -301,6 +301,11 @@ func (p *RedisSortedSetProducer) SubmitRequest(ctx context.Context, req api.Requ
 	if deadline <= 0 {
 		return errors.New("deadline is required and must be a positive Unix timestamp")
 	}
+	// The queue score keeps the enqueue order of requests sharing a deadline
+	// only for deadlines below 2^32 seconds; a deadline in milliseconds is past it.
+	if deadline >= 1<<32 {
+		return fmt.Errorf("deadline %d is too large for Unix seconds; is it in milliseconds?", deadline)
+	}
 
 	// Apply producer-level defaults for queue routing if not set by caller
 	if ir.ResultQueueName == "" {
