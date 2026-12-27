@@ -1,6 +1,6 @@
 # Upgrade or roll back a single-replica Async Processor
 
-Use this procedure for a patch or an upgrade from the previous release (N−1 to N) of the `llm-d-async` Helm chart. One replica is the supported production topology. The [multi-replica validation matrix](guides/multi-replica.md#current-validation-matrix) tracks coverage by transport. Even with `replicas: 1`, the default Kubernetes rolling update can start the new Pod while the old one is still consuming work. With the same settings in both Pods, the overlap can double total worker concurrency and the effective `local-max-concurrency` limit across both Pods. See [concurrency and gates](guides/multi-replica.md#concurrency-and-gates).
+Use this procedure for a patch or an upgrade from the previous release (N−1 to N) of the `llm-d-async` Helm chart. This guide covers the default single-replica deployment (`ap.replicaCount: 1` on main). For multiple replicas, check the [support matrix](guides/multi-replica.md#support-matrix) for your transport. Even with `replicas: 1`, the default Kubernetes rolling update can start the new Pod while the old one is still consuming work. With the same settings in both Pods, the overlap can double total worker concurrency and the effective `local-max-concurrency` limit across both Pods. See [concurrency and gates](guides/multi-replica.md#concurrency-and-gates).
 
 ## Before changing the release
 
@@ -27,7 +27,7 @@ helm template "$release" "$chart" -n "$namespace" --version "$target" \
 
 Record the healthy `deployed` revision as `good_revision` for rollback. Compare the rendered image, flags, selector, Secret references and termination grace period with the running Deployment. Deprecated transport values are translated by the chart and reported in its NOTES.
 
-The chart fixes `terminationGracePeriodSeconds` at 130 seconds and makes `ap.drainTimeout` configurable, with a `2m` default. Keep the drain timeout at or below `2m` with that grace period. For a longer drain, use a Deployment overlay to give the Pods that will terminate a grace period longer than the drain timeout, with time for the rest of shutdown. Kubernetes can kill the process when the grace period expires, leaving Redis sorted-set claims to wait for lease expiry and reclamation. Chart settings for the grace period and rollout strategy are tracked in [#560](https://github.com/llm-d/llm-d-async/issues/560).
+Check the grace period on the **outgoing** Pod. On main, the chart sets `terminationGracePeriodSeconds` to `ap.drainTimeout` in whole seconds plus 10 seconds (130 seconds at the default `2m`). Charts through v1.1.0 fix the grace period at 130 seconds. With those charts, keep the drain timeout at or below `2m` or use a Deployment overlay to allow time for a longer drain and shutdown. Kubernetes can kill the process when the grace period expires, leaving Redis sorted-set claims to wait for lease expiry and reclamation.
 
 ## What happens to queued work
 
@@ -42,7 +42,7 @@ Redis sorted-set releases from v0.9.1 through v1.1.0 can enqueue a retry before 
 
 **Drained cutover.** Pause submissions and let the current processor and consumers finish. Reconcile submitted IDs with terminal results. Confirm that every request queue, delayed retry queue, in-flight claim and result route has drained, including unacknowledged results. Check broker state and the [processor metrics](observability.md). An empty pending queue can still have claimed or buffered work. For polled backlog, require `llm_d_async_async_broker_backlog_source_available == 1` before using its value. On releases without that gauge, inspect the broker directly. If the target uses a different key layout, do this on the source layout before changing it.
 
-Use a maintenance window to exclude overlapping readers. The chart currently exposes no strategy value. If you manage a Deployment overlay, use `spec.strategy.type: Recreate` without a `rollingUpdate` field. Alternatively, after draining, stop the old Pod before either a Helm upgrade or rollback. Verify the example selector matches the live Deployment. Pause reconcilers that could restore replicas early and wait for the old Pod to be deleted before running Helm.
+Use a maintenance window to exclude overlapping readers. On main, `ap.strategy` defaults to `RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1`. Set `ap.strategy.type` to `Recreate` to omit `rollingUpdate` and stop the old Pod before starting its replacement. Charts through v1.1.0 expose no strategy value. For those charts, a Deployment overlay can set `spec.strategy.type: Recreate` without a `rollingUpdate` field. Alternatively, after draining, stop the old Pod before either a Helm upgrade or rollback. Verify the example selector matches the live Deployment. Pause reconcilers that could restore replicas early and wait for the old Pod to be deleted before running Helm.
 
 ```sh
 kubectl scale deployment/"$deployment" -n "$namespace" --replicas=0
@@ -56,7 +56,9 @@ helm upgrade "$release" "$chart" -n "$namespace" --version "$target" \
   -f "$values" --wait --timeout 10m
 ```
 
-The chart declares `replicas: 1`, so Helm restores one replica after the manual scale-down. A ConfigMap-only change to startup settings such as the worker-pool file needs a Pod restart if the Pod template stayed the same and the previous Pod is still running. Apply the same handover policy to that restart. For a rolling update, use `kubectl rollout restart deployment/"$deployment" -n "$namespace"`.
+After a manual scale-down, Helm restores the replica count from the target chart. On main, `ap.replicaCount` defaults to `1`. Charts through v1.1.0 hardcode `replicas: 1`.
+
+On main, changing `ap.workerPools`, `ap.transformConfig` or `ap.requestMergePolicyConfig` changes the Pod template’s `checksum/config`, so even a ConfigMap-only upgrade triggers a rollout. On charts through v1.1.0, if only startup configuration changed and the old Pod is still running, restart it using the same handover policy. For a rolling update, use `kubectl rollout restart deployment/"$deployment" -n "$namespace"`.
 
 ```sh
 kubectl rollout status deployment/"$deployment" -n "$namespace" --timeout=10m
