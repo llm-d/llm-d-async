@@ -311,11 +311,25 @@ func histogramSampleCount(c prometheus.Collector) uint64 {
 	return total
 }
 
+// startPolling polls reporter until the test ends, and then waits for the
+// poller to return: a last poll would write into the next test's metrics.
+func startPolling(t *testing.T, reporter pipeline.BacklogReporter) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pollBacklog(ctx, reporter, 10*time.Millisecond, nil)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
 func TestPollBacklogObservesDeadlineViews(t *testing.T) {
 	metrics.DeadlineProximity.Reset()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	// Cumulative counts for buckets 0, 1s, ..., 24h (see
 	// metrics.DeadlineProximityBucketLabels). Every poll replaces the
 	// snapshot, so the final state is deterministic regardless of tick count.
@@ -332,7 +346,7 @@ func TestPollBacklogObservesDeadlineViews(t *testing.T) {
 		Depth:          2,
 		ExpiringCounts: counts,
 	}}}
-	go pollBacklog(ctx, reporter, 10*time.Millisecond, nil)
+	startPolling(t, reporter)
 	time.Sleep(50 * time.Millisecond)
 
 	if got := histogramSampleCount(metrics.DeadlineProximity); got != 9 {
@@ -352,15 +366,13 @@ func TestPollBacklogObservesDeadlineViews(t *testing.T) {
 func TestPollBacklogSkipsNilDeadlineViews(t *testing.T) {
 	metrics.DeadlineProximity.Reset()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	reporter := &fakeBacklogReporter{stats: []pipeline.QueueBacklogStat{{
 		QueueID:   "q1",
 		QueueName: "queue-1",
 		PoolName:  "pool-a",
 		Depth:     5,
 	}}}
-	go pollBacklog(ctx, reporter, 10*time.Millisecond, nil)
+	startPolling(t, reporter)
 	time.Sleep(50 * time.Millisecond)
 
 	if got := histogramSampleCount(metrics.DeadlineProximity); got != 0 {
@@ -377,9 +389,7 @@ func TestPollBacklogRemovesDeletedQueueSnapshots(t *testing.T) {
 		ExpiringCounts: make([]pipeline.ExpiringCount, len(metrics.DeadlineProximityBuckets()))}
 	reporter := &fakeBacklogReporter{stats: []pipeline.QueueBacklogStat{labels}}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go pollBacklog(ctx, reporter, 10*time.Millisecond, nil)
+	startPolling(t, reporter)
 	waitFor(t, "initial backlog snapshot", func() bool {
 		return testutil.CollectAndCount(metrics.BrokerBacklog) == 1
 	})
