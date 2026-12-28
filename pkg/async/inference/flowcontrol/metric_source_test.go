@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/api"
 	"github.com/stretchr/testify/require"
@@ -120,6 +121,22 @@ func TestPromQLMetricSource_ServerUnreachable(t *testing.T) {
 
 	_, err := source.Query(context.Background())
 	require.Error(t, err)
+}
+
+func TestPromQLMetricSource_SilentServer(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+	source, err := NewPromQLMetricSource(api.Config{Address: server.URL}, "my_metric")
+	require.NoError(t, err)
+	require.Equal(t, promQLQueryTimeout, source.timeout)
+	source.timeout = 50 * time.Millisecond
+
+	_, err = source.Query(context.Background())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestPromQLMetricSource_QueryPassthrough(t *testing.T) {
