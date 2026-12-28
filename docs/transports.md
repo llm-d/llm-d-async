@@ -106,7 +106,7 @@ Each entry in `queues`/`topics` describes one request source and where its reque
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
-| `queue_name` (Redis) / `subscriber_id` (Pub/Sub) | yes | — | The Redis channel/sorted-set name, or the GCP Pub/Sub subscriber ID. |
+| `queue_name` (Redis) / `subscriber_id` (Pub/Sub) | yes | — | The Redis channel/sorted-set name, or the GCP Pub/Sub subscriber ID. The full `projects/<project>/subscriptions/<name>` path also works, and is needed for a subscription in another project. |
 | `igw_base_url` | yes | — | Base URL of `llm-d-router`, an inference gateway, or target model server. |
 | `request_path_url` | no | `/v1/completions` | Request path (e.g. `/v1/chat/completions`). |
 | `inference_objective` | no | — | InferenceObjective for requests (set as the HTTP header `x-llm-d-inference-objective` if not empty). |
