@@ -560,6 +560,51 @@ func TestCancelRequests_CoversEveryGeneration(t *testing.T) {
 	}
 }
 
+func TestCancelRequests_CoversGenerationsBesideTheActiveToken(t *testing.T) {
+	layouts := map[string]func(*testing.T) (*RedisSortedSetProducer, *miniredis.Miniredis){
+		"standalone": func(t *testing.T) (*RedisSortedSetProducer, *miniredis.Miniredis) { return setupTestProducer(t) },
+		"cluster":    newClusterLayoutProducer,
+	}
+	for name, setup := range layouts {
+		t.Run(name, func(t *testing.T) {
+			producer, mr := setup(t)
+			ctx := context.Background()
+			submit := func(id string, deadline time.Duration) string {
+				t.Helper()
+				require.NoError(t, producer.SubmitRequest(ctx, &api.RequestMessage{
+					ID:       id,
+					Created:  time.Now().Unix(),
+					Deadline: time.Now().Add(deadline).Unix(),
+					Payload:  testPayload(map[string]any{"model": "test"}),
+				}))
+				token, err := mr.Get(api.RequestActiveTokenKey(id))
+				require.NoError(t, err)
+				return token
+			}
+			cancelled := func(id string) []string {
+				t.Helper()
+				require.NoError(t, producer.CancelRequests(ctx, []string{id}))
+				tokens, err := mr.SMembers(api.RequestCancelledGenerationsKey(id))
+				require.NoError(t, err)
+				return tokens
+			}
+
+			// The newest generation expired, an earlier one is still queued.
+			long, short := submit("expired", time.Hour), submit("expired", time.Minute)
+			mr.FastForward(2 * time.Minute)
+			require.False(t, mr.Exists(api.RequestActiveTokenKey("expired")))
+			assert.ElementsMatch(t, []string{long, short}, cancelled("expired"))
+
+			// An older producer wrote the first generation, so only the active
+			// token names it. The next cancel keeps it.
+			require.NoError(t, mr.Set(api.RequestActiveTokenKey("mixed"), "old"))
+			assert.Equal(t, []string{"old"}, cancelled("mixed"))
+			next := submit("mixed", time.Hour)
+			assert.ElementsMatch(t, []string{"old", next}, cancelled("mixed"))
+		})
+	}
+}
+
 func TestSubmitRequest_GenerationsKeepTheLatestDeadline(t *testing.T) {
 	layouts := map[string]func(*testing.T) (*RedisSortedSetProducer, *miniredis.Miniredis){
 		"standalone": func(t *testing.T) (*RedisSortedSetProducer, *miniredis.Miniredis) { return setupTestProducer(t) },
@@ -589,8 +634,9 @@ func TestSubmitRequest_GenerationsKeepTheLatestDeadline(t *testing.T) {
 
 // Write substrings that pick which reply dropReplyConn loses.
 const (
-	// dropEnqueueScript matches the EVAL of the enqueue script.
-	dropEnqueueScript = "\r\neval\r\n"
+	// dropEnqueueScript matches the EVAL of the enqueue script: no other
+	// script uses EXPIREAT.
+	dropEnqueueScript = "expireat"
 	// dropClusterPipeline matches the pipeline that enqueueCluster sends
 	// before the enqueue script: only it names the active-token key.
 	dropClusterPipeline = "request-active:"

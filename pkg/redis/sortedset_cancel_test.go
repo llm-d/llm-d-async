@@ -145,3 +145,18 @@ func TestSortedSetFlow_CleanupDropsFinishedGeneration(t *testing.T) {
 		}
 	}
 }
+
+// A failed read of the marker does not hide a cancel that the set confirms.
+func TestCancellationChecker_SetIsEnoughWhenTheMarkerFails(t *testing.T) {
+	_, rdb, ctx, _ := newClaimTestFlow(t)
+	rdb.SAdd(ctx, api.RequestCancelledGenerationsKey("job"), "gen-1")
+	rdb.LPush(ctx, api.RequestCancellationKey("job"), "GET fails on a list")
+	checker := &redisCancellationChecker{rdb: rdb}
+
+	if cancelled, err := checker.IsCancelled(ctx, "job", "gen-1"); !cancelled || err != nil {
+		t.Errorf("covered generation: cancelled=%t err=%v, want true/nil", cancelled, err)
+	}
+	if cancelled, err := checker.IsCancelled(ctx, "job", "gen-2"); cancelled || err == nil {
+		t.Errorf("other generation: cancelled=%t err=%v, want the read error", cancelled, err)
+	}
+}

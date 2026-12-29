@@ -166,14 +166,16 @@ func (c *redisCancellationChecker) IsCancelled(ctx context.Context, requestID, r
 	marker := pipe.Get(ctx, api.RequestCancellationKey(requestID))
 	covered := pipe.SIsMember(ctx, api.RequestCancelledGenerationsKey(requestID), requestToken)
 	_, _ = pipe.Exec(ctx)
+	inSet, setErr := covered.Result()
 	token, err := marker.Result()
+	if inSet || (err == nil && token == requestToken) {
+		// Either one is enough, even if the other read failed.
+		return true, nil
+	}
 	if err != nil && err != redis.Nil {
 		return false, err
 	}
-	if token == requestToken {
-		return true, nil
-	}
-	return covered.Result()
+	return false, setErr
 }
 
 // NewRedisSortedSetFlow builds a Redis sorted-set flow from a parsed
