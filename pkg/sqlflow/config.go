@@ -102,7 +102,7 @@ func (c *Config) ApplyDefaults() {
 
 func (c *Config) Validate() error {
 	if c.URL == "" {
-		return fmt.Errorf("url is required (set url in the transport config or SQL_URL)")
+		return fmt.Errorf("url is required (set url in the transport config, pass --transport-url-file, or set SQL_URL)")
 	}
 	if c.PollIntervalMs < 0 {
 		return fmt.Errorf("poll_interval_ms must be non-negative")

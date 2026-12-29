@@ -183,7 +183,7 @@ helm install llm-d-async ${ASYNC_REPO}/charts/llm-d-async/ \
 ```
 
 The values file (`docs/guides/e2e-deploy/llm-d-async-values.yaml`) configures:
-- Image: `ghcr.io/llm-d/llm-d-async:938cd44`
+- Image: `ghcr.io/llm-d/llm-d-async:main`
 - Queue: `redis-sortedset` transport, configured via `transport` / `transportConfig`.
   Connection: `transportConfig.urlSecret.url` — the chart creates a Secret from the URL and
   mounts it as a file (kept out of the pod args). This dev Redis is unauthenticated;

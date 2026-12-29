@@ -395,7 +395,7 @@ tests:
             name: REDIS_URL
           any: true
 
-  - it: should use the configured key in --transport-url-file
+  - it: should mount the configured Secret key at a fixed path
     set:
       ap.redis.secretName: ""
       ap.transportConfig.urlSecret.name: my-redis
@@ -403,7 +403,7 @@ tests:
     asserts:
       - contains:
           path: spec.template.spec.containers[0].args
-          content: --transport-url-file=/etc/llm-d-async/secrets/conn
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
       - contains:
           path: spec.template.spec.volumes
           content:
@@ -413,11 +413,31 @@ tests:
               defaultMode: 292
               items:
                 - key: conn
-                  path: conn
+                  path: url
       # urlSecret is a chart directive; it must not leak into --transport-config
       - notMatchRegex:
           path: spec.template.spec.containers[0].args[2]
           pattern: urlSecret
+
+  - it: should mount a Secret key starting with dots at a safe path
+    set:
+      ap.redis.secretName: ""
+      ap.transportConfig.urlSecret.name: my-redis
+      ap.transportConfig.urlSecret.key: ..url
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: transport-url
+            secret:
+              secretName: my-redis
+              defaultMode: 292
+              items:
+                - key: ..url
+                  path: url
 
   - it: should default urlSecret key to url when omitted
     set:
@@ -461,6 +481,129 @@ tests:
           path: spec.template.spec.containers[0].args[2]
           pattern: inline-secret
 
+  - it: should annotate the pod with the URL Secret checksum
+    set:
+      ap.redis.secretName: ""
+      ap.transportConfig.urlSecret.url: "redis://from-values:6379"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+          value: 7b13af0dde3c943d0c135cd3546f255bf8d2b844964d1d5c0ba7d36295eb926e
+
+  - it: should change the URL Secret checksum when the URL changes
+    set:
+      ap.redis.secretName: ""
+      ap.transportConfig.urlSecret.url: "redis://changed:6379"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+          value: a63605e4339a933583d146e8aab204c1215688170f17b00d6f713adb1905b05d
+
+  - it: should checksum a chart-created Secret from the deprecated ap.redis.url
+    set:
+      ap.transport: ""
+      ap.redis.enabled: true
+      ap.redis.secretName: ""
+      ap.redis.url: "redis://legacy:6379"
+      ap.igwBaseURL: "http://igw:80"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+          value: 991ba8b20acf030eb5d16da67039b70836f1c7074aab48c0004fd405e5f268ae
+
+  - it: should checksum the deprecated Redis URL when transportConfig.url is ignored on the legacy surface
+    set:
+      ap.transport: ""
+      ap.redis.enabled: true
+      ap.redis.secretName: ""
+      ap.redis.url: "redis://legacy:6379"
+      ap.igwBaseURL: "http://igw:80"
+      ap.transportConfig.url: "redis://ignored:6379"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+          value: 991ba8b20acf030eb5d16da67039b70836f1c7074aab48c0004fd405e5f268ae
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[2]
+          pattern: redis://ignored:6379
+
+  - it: should not checksum a referenced URL Secret
+    set:
+      ap.redis.secretName: ""
+      ap.transportConfig:
+        urlSecret:
+          name: my-secret
+        queues:
+          - queue_name: request-queue
+            igw_base_url: "http://igw:80"
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+
+  - it: should not checksum the deprecated Redis URL when urlSecret.name is set
+    set:
+      ap.redis.secretName: ""
+      ap.redis.url: "redis://legacy:6379"
+      ap.transportConfig.urlSecret.name: my-secret
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: transport-url
+            secret:
+              secretName: my-secret
+              defaultMode: 292
+              items:
+                - key: url
+                  path: url
+
+  - it: should not checksum an ignored URL Secret for gcp-pubsub
+    set:
+      ap.redis.secretName: ""
+      ap.transport: gcp-pubsub
+      ap.transportConfig:
+        project_id: my-project
+        result_topic_id: results
+        urlSecret:
+          url: "redis://unused:6379"
+        topics:
+          - subscriber_id: sub-1
+            igw_base_url: "http://igw:80"
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+
+  - it: should not checksum the URL Secret when an inline url is used
+    set:
+      ap.redis.secretName: ""
+      ap.transportConfig:
+        url: "redis://inline:6379"
+        urlSecret:
+          url: "redis://from-values:6379"
+        queues:
+          - queue_name: request-queue
+            igw_base_url: "http://igw:80"
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+
+  - it: should checksum the URL Secret when the inline url is whitespace
+    set:
+      ap.redis.secretName: ""
+      ap.transportConfig:
+        url: "   "
+        urlSecret:
+          url: "redis://from-values:6379"
+        queues:
+          - queue_name: request-queue
+            igw_base_url: "http://igw:80"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+          value: 7b13af0dde3c943d0c135cd3546f255bf8d2b844964d1d5c0ba7d36295eb926e
+
   - it: should not mount a URL Secret for a gcp-pubsub transport
     set:
       ap.redis.secretName: ""
@@ -475,6 +618,37 @@ tests:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --transport-url-file=/etc/llm-d-async/secrets/url
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: transport-url
+          any: true
+
+  - it: should ignore transportConfig.urlSecret for a gcp-pubsub transport
+    set:
+      ap.redis.secretName: ""
+      ap.transport: gcp-pubsub
+      ap.transportConfig:
+        urlSecret:
+          name: my-redis
+          key: conn
+        project_id: my-project
+        result_topic_id: results
+        topics:
+          - subscriber_id: sub-1
+            igw_base_url: "http://igw:80"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --transport=gcp-pubsub
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: transport-url
+          any: true
       - notContains:
           path: spec.template.spec.volumes
           content:
@@ -737,7 +911,7 @@ tests:
           content: --transport=sql
       - contains:
           path: spec.template.spec.containers[0].args
-          content: --transport-url-file=/etc/llm-d-async/secrets/postgresql-url
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
       - contains:
           path: spec.template.spec.volumes
           content:
@@ -747,7 +921,7 @@ tests:
               defaultMode: 292
               items:
                 - key: postgresql-url
-                  path: postgresql-url
+                  path: url
       - notContains:
           path: spec.template.spec.containers[0].env
           content:

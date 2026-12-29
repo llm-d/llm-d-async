@@ -9,7 +9,14 @@ set:
         igw_base_url: http://igw:80
   ap.redis.secretName: redis-creds
 tests:
-  - it: should render a NetworkPolicy by default
+  - it: should not render a NetworkPolicy by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: should render a NetworkPolicy when enabled
+    set:
+      ap.networkPolicy.enabled: true
     asserts:
       - isKind:
           of: NetworkPolicy
@@ -33,8 +40,9 @@ tests:
             protocol: TCP
             port: 9090
 
-  - it: should use the configured health and metrics ports
+  - it: should use the configured health and metrics ports when enabled
     set:
+      ap.networkPolicy.enabled: true
       ap.health.port: 8082
       ap.metrics.port: 9091
     asserts:

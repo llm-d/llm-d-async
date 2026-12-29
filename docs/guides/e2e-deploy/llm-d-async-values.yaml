@@ -1,7 +1,7 @@
 ap:
   image:
     repository: ghcr.io/llm-d/llm-d-async
-    tag: "938cd44"
+    tag: "main"
   imagePullPolicy: Always
   concurrency: 4
   prometheusURL: "http://llmd-kube-prometheus-stack-prometheus.llm-d-monitoring.svc.cluster.local:9090"

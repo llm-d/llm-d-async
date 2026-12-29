@@ -45,8 +45,9 @@ ap:
     capabilities:
       drop:
         - ALL
+  # Optional NetworkPolicy allowing ingress to the health and metrics ports.
   networkPolicy:
-    enabled: true
+    enabled: false
   resources:
     requests:
       cpu: 100m
@@ -221,9 +222,16 @@ ap:
   #   processor. Two forms:
   #     urlSecret: {name: <secret>, key: url}  # reference an existing Secret
   #     urlSecret: {url: "redis://..."}        # chart creates the Secret for you
-  # The chart mounts only the selected key from the resolved Secret as a file
-  # and passes its path to the processor with --transport-url-file, so the URL
-  # is never exposed as a Kubernetes environment variable.
+  # The chart mounts only the selected key from the resolved Secret at
+  # /etc/llm-d-async/secrets/url and passes that path to the processor with
+  # --transport-url-file, so the URL is never exposed as a Kubernetes
+  # environment variable. The processor image must support this flag.
+  # When the processor reads the mounted URL, changing a chart-created URL
+  # (urlSecret.url or the deprecated ap.redis.url) updates the Secret and rolls
+  # the Deployment. On the unified ap.transport surface, a non-empty inline
+  # transportConfig.url takes precedence, so the URL Secret is ignored and no
+  # checksum is added. If you update a referenced Secret yourself, restart the
+  # Deployment because the processor reads the URL only at startup.
   # Example (redis-sortedset):
   #   transport: redis-sortedset
   #   transportConfig:
