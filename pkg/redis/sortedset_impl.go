@@ -1345,27 +1345,34 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 
 	logger := log.FromContext(ctx)
 	type retryEntry struct {
-		queue           string
-		value           redis.Z
-		originQueue     string // where the claim bookkeeping lives
-		requestID       string
-		requestToken    string
-		requestDeadline float64
+		claimID string
+		h       *claimHandle
+		keys    claimKeys
+		value   redis.Z
 	}
 
-	entries := make([]retryEntry, 0, len(batch))
+	// Only the claim's owner parks a retry. Without a handle, or when the owner
+	// check in Redis fails, another worker or the reclaimer has the request, and
+	// a parked retry would dispatch it again.
+	var sameSlot, crossSlot []retryEntry
 	for _, msg := range batch {
-		if msg.InternalRequest == nil {
-			logger.V(logutil.DEFAULT).Error(nil, "Retry message missing InternalRequest")
+		if msg.InternalRequest == nil || msg.PublicRequest == nil {
+			logger.V(logutil.DEFAULT).Error(nil, "Retry message missing its request")
 			continue
 		}
-		queueName := msg.RequestQueueName
-		if queueName == "" {
-			queueName = r.fallbackRequestQueue()
+		requestID := msg.PublicRequest.ReqID()
+		claimID := claimKey(requestID, msg.RequestToken)
+		v, _ := r.claimTokens.Load(claimID)
+		h, _ := v.(*claimHandle)
+		if h == nil || h.token == "" {
+			logger.V(logutil.DEFAULT).Info("Retry dropped: no claim held for the request", "id", requestID)
+			continue
 		}
 		// Preserve the origin queue in the envelope so the retry mover can
 		// re-enter the message into the right queue once it is due.
-		msg.RequestQueueName = queueName
+		if msg.RequestQueueName == "" {
+			msg.RequestQueueName = r.fallbackRequestQueue()
+		}
 		bytes, err := encodeRequest(msg.InternalRequest)
 		if err != nil {
 			logger.V(logutil.DEFAULT).Error(err, "Failed to marshal retry")
@@ -1380,88 +1387,81 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 		// since now+backoff sorts below any realistic deadline).
 		retryScore := float64(time.Now().Unix()) + msg.BackoffDurationSeconds
 		entry := retryEntry{
-			queue:       r.retryQueue(),
-			value:       redis.Z{Score: retryScore, Member: string(bytes)},
-			originQueue: queueName,
+			claimID: claimID,
+			h:       h,
+			keys:    newClaimKeys(h.queue, r.clusterKeys),
+			value:   redis.Z{Score: retryScore, Member: string(bytes)},
 		}
-		if msg.PublicRequest != nil {
-			entry.requestID = msg.PublicRequest.ReqID()
-			entry.requestToken = msg.RequestToken
-			entry.requestDeadline = float64(msg.PublicRequest.ReqDeadline())
-			// Marked before the retry copy exists, so a later claim of that copy
-			// starts unmarked; a failed push below deletes the handle.
-			if v, ok := r.claimTokens.Load(claimKey(entry.requestID, entry.requestToken)); ok {
-				if h, ok := v.(*claimHandle); ok {
-					h.retryMember = string(bytes)
+		// Marked before the retry copy exists, so a later claim of that copy
+		// starts unmarked; a retry that is not parked deletes the handle.
+		h.retryMember = string(bytes)
+		if !r.clusterKeys || sameHashSlot(entry.keys.owners, r.retryQueue()) {
+			sameSlot = append(sameSlot, entry)
+		} else {
+			crossSlot = append(crossSlot, entry)
+		}
+	}
+
+	numParked := 0
+	settle := func(entry retryEntry, res int, err error) {
+		switch {
+		case err != nil:
+			// Without its handle the lease lapses and the reclaimer redelivers
+			// the request instead of it being orphaned forever.
+			logger.V(logutil.DEFAULT).Error(err, "Failed to park retry, claim released for redelivery", "id", entry.h.requestID)
+		case res != 1:
+			logger.V(logutil.DEFAULT).Info("Retry dropped: claim is owned by another worker (-1) or gone (0)", "id", entry.h.requestID, "result", res)
+		default:
+			numParked++
+			return
+		}
+		r.claimTokens.CompareAndDelete(entry.claimID, entry.h)
+	}
+
+	if len(sameSlot) > 0 {
+		cmds := make([]*redis.Cmd, len(sameSlot))
+		_ = retryRedisOp(ctx, func(ctx context.Context) error {
+			pipe := r.rdb.Pipeline()
+			for i, entry := range sameSlot {
+				// EVAL, not EVALSHA: a pipelined script cannot fall back on NOSCRIPT.
+				cmds[i] = parkRetryScript.Eval(ctx, pipe, []string{
+					entry.keys.claimed, entry.keys.owners, entry.keys.idx, r.retryQueue(),
+				}, entry.claimID, entry.h.token, r.claimExpiry(entry.h.deadline), entry.value.Score, entry.value.Member)
+			}
+			if _, err := pipe.Exec(ctx); err != nil {
+				return fmt.Errorf("park %d retries: %w", len(sameSlot), err)
+			}
+			return nil
+		})
+		for i, entry := range sameSlot {
+			res, err := cmds[i].Int()
+			settle(entry, res, err)
+		}
+	}
+
+	// No script may touch keys of two slots, so here each claim is renewed right
+	// before its retry is parked, and again before every new attempt.
+	next := 0
+	err := retryRedisOp(ctx, func(ctx context.Context) error {
+		for ; next < len(crossSlot); next++ {
+			entry := crossSlot[next]
+			res, err := r.renewClaim(ctx, entry.h.queue, entry.h.requestID, entry.h.requestToken, entry.h.deadline, entry.h.token)
+			if err != nil {
+				return err
+			}
+			if res == 1 {
+				if err := r.rdb.ZAdd(ctx, r.retryQueue(), entry.value).Err(); err != nil {
+					return fmt.Errorf("park retry of %q: %w", entry.h.requestID, err)
 				}
 			}
+			settle(entry, res, nil)
 		}
-		entries = append(entries, entry)
+		return nil
+	})
+	for _, entry := range crossSlot[next:] {
+		settle(entry, 0, err)
 	}
-
-	// Only the claim's owner parks a retry, as Store.Retry checks the owner
-	// on the sql transport. The claim is renewed first, under the owner's
-	// token, so the lease is live when the retry is parked and the reclaimer
-	// cannot redeliver the request while it waits. Without a handle, or when
-	// the renewal does not return 1, this worker no longer owns the claim:
-	// another worker or the reclaimer has the request, and a parked retry
-	// would dispatch it again.
-	owned := make([]retryEntry, 0, len(entries))
-	for _, entry := range entries {
-		if entry.requestID == "" {
-			owned = append(owned, entry)
-			continue
-		}
-		key := claimKey(entry.requestID, entry.requestToken)
-		v, _ := r.claimTokens.Load(key)
-		h, _ := v.(*claimHandle)
-		if h == nil || h.token == "" {
-			logger.V(logutil.DEFAULT).Info("Retry dropped: no claim held for the request", "id", entry.requestID)
-			continue
-		}
-		var res int
-		if err := retryRedisOp(ctx, func(ctx context.Context) error {
-			var err error
-			res, err = r.renewClaim(ctx, entry.originQueue, entry.requestID, entry.requestToken, entry.requestDeadline, h.token)
-			return err
-		}); err != nil {
-			// As for a failed push below: without its handle the lease lapses
-			// and the reclaimer redelivers the request.
-			r.claimTokens.CompareAndDelete(key, h)
-			logger.V(logutil.DEFAULT).Error(err, "Failed to renew claim for retry, claim released for redelivery", "id", entry.requestID)
-			continue
-		}
-		if res != 1 {
-			r.claimTokens.CompareAndDelete(key, h)
-			logger.V(logutil.DEFAULT).Info("Retry dropped: claim is owned by another worker or gone", "id", entry.requestID)
-			continue
-		}
-		owned = append(owned, entry)
-	}
-	if len(owned) == 0 {
-		return
-	}
-
-	if err := retryRedisOp(ctx, func(ctx context.Context) error {
-		pipe := r.rdb.Pipeline()
-		for _, entry := range owned {
-			pipe.ZAdd(ctx, entry.queue, entry.value)
-		}
-		_, err := pipe.Exec(ctx)
-		return err
-	}); err != nil {
-		// Persistence failed after retries — stop heartbeating so the
-		// lease can expire and the request is redelivered via reclaim
-		// instead of being orphaned forever.
-		for _, entry := range owned {
-			if entry.requestID != "" {
-				r.claimTokens.Delete(claimKey(entry.requestID, entry.requestToken))
-			}
-		}
-		logger.V(logutil.DEFAULT).Error(err, "Failed to push retry batch, claim released for redelivery", "batchSize", len(batch))
-		return
-	}
-	logger.V(logutil.DEBUG).Info("Pushed retry batch", "batchSize", len(batch))
+	logger.V(logutil.DEBUG).Info("Pushed retry batch", "batchSize", len(batch), "parked", numParked)
 }
 
 // Pushes results to Redis list (FIFO)
