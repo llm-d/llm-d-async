@@ -867,8 +867,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 	}
 
 	var ready []claimedRequest
-	handled := 0
-	defer func() { r.releaseClaimed(queueName, ready[handled:], logger) }()
+	defer func() { r.releaseClaimed(queueName, ready, logger) }()
 
 	pg := r.preClaimPoolGate(poolName)
 	var refusedPoolKeys map[string]struct{}
@@ -983,6 +982,14 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			continue
 		}
 
+		// A blocking gate without room waits until an admitted request finishes,
+		// so the requests held in ready must reach the workers first.
+		if len(ready) > 0 && gate.Budget(ctx) <= 0 {
+			if ready = r.dispatchReady(ctx, msgChannel, queueName, ready, logger); len(ready) > 0 {
+				return
+			}
+		}
+
 		// Apply queue gate plus any opt-in pre-claim pool gate before claiming.
 		var releases []pipeline.GateReleaseFunc
 		var verdict pipeline.Verdict
@@ -1072,13 +1079,19 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 		}
 	}
 
+	ready = r.dispatchReady(ctx, msgChannel, queueName, ready, logger)
+}
+
+// dispatchReady loads the payloads of claimed requests and hands the requests
+// downstream. It returns those it did not get to, which are still claimed.
+func (r *RedisSortedSetFlow) dispatchReady(ctx context.Context, msgChannel chan *api.InternalRequest, queueName string, ready []claimedRequest, logger logr.Logger) []claimedRequest {
 	if len(ready) == 0 {
-		return
+		return nil
 	}
 	payloadErrs, err := r.fetchPayloads(ctx, ready)
 	if err != nil {
 		logger.V(logutil.DEFAULT).Error(err, "Failed to load request payloads", "queue", queueName)
-		return
+		return ready
 	}
 
 	for i, c := range ready {
@@ -1087,17 +1100,16 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			select {
 			case r.resultChannel <- api.NewErrorResult(ir.PublicRequest, ir.InternalRouting, api.ErrCodePayloadUnavailable, payloadErrs[i]):
 			case <-ctx.Done():
-				return
+				return ready[i:]
 			}
 			pipeline.ReleaseGateReleases(c.releases)
-			handled++
 			continue
 		}
 		if !r.dispatch(ctx, msgChannel, ir, c.releases) {
-			return
+			return ready[i:]
 		}
-		handled++
 	}
+	return nil
 }
 
 // RegisterPreClaimPoolGate registers a worker-pool gate to run together with
