@@ -121,7 +121,7 @@ func TestInitInferenceClientDefaultsToHTTP2(t *testing.T) {
 	server.StartTLS()
 	defer server.Close()
 
-	client, err := initInferenceClient(TLSConfig{InsecureSkipVerify: true}, 1, WorkerConfig{})
+	client, err := initInferenceClient(TLSConfig{InsecureSkipVerify: true}, 1, WorkerConfig{}, logr.Discard())
 	if err != nil {
 		t.Fatalf("initInferenceClient() error = %v", err)
 	}

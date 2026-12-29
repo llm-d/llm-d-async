@@ -2,11 +2,8 @@ package server
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"net/http"
-	"os"
 	"sync"
 	"time"
 
@@ -132,7 +129,7 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 		return err
 	}
 
-	inferenceClient, err := initInferenceClient(opts.TLS, totalConcurrency, opts.Worker)
+	inferenceClient, err := initInferenceClient(opts.TLS, totalConcurrency, opts.Worker, setupLog)
 	if err != nil {
 		return err
 	}
@@ -419,20 +416,16 @@ func metricsServerOptions(serverCfg ServerConfig) metricsserver.Options {
 	return opts
 }
 
-func initInferenceClient(tlsCfg TLSConfig, totalConcurrency int, worker WorkerConfig) (*asyncworker.HTTPInferenceClient, error) {
-	tlsConfig, err := buildTLSConfig(tlsCfg)
+func initInferenceClient(tlsCfg TLSConfig, totalConcurrency int, worker WorkerConfig, logger logr.Logger) (*asyncworker.HTTPInferenceClient, error) {
+	transport, err := newReloadingTLSRoundTripper(tlsCfg, totalConcurrency, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build TLS configuration: %w", err)
 	}
+	return newHTTPInferenceClient(transport, worker), nil
+}
 
-	inferenceTransport := &http.Transport{
-		MaxIdleConns:        totalConcurrency,
-		MaxIdleConnsPerHost: totalConcurrency,
-		IdleConnTimeout:     90 * time.Second,
-		TLSClientConfig:     tlsConfig,
-		ForceAttemptHTTP2:   true,
-	}
-	inferenceHTTPClient := &http.Client{Transport: otelhttp.NewTransport(inferenceTransport,
+func newHTTPInferenceClient(transport http.RoundTripper, worker WorkerConfig) *asyncworker.HTTPInferenceClient {
+	inferenceHTTPClient := &http.Client{Transport: otelhttp.NewTransport(transport,
 		otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
 			return "http-request"
 		}),
@@ -440,7 +433,7 @@ func initInferenceClient(tlsCfg TLSConfig, totalConcurrency int, worker WorkerCo
 	return asyncworker.NewHTTPInferenceClient(inferenceHTTPClient,
 		asyncworker.WithResultHeaderPrefixes(worker.ResultHeaderPrefixes...),
 		asyncworker.WithMaxResponseBytes(worker.MaxResponseBytes),
-	), nil
+	)
 }
 
 func loadTransforms(ctx context.Context, configFile string, setupLog logr.Logger) (*transform.Chain, error) {
@@ -480,52 +473,6 @@ func newGateFactory(cfg PrometheusConfig, logger logr.Logger) (*flowcontrol.Gate
 	return flowcontrol.NewGateFactoryWithCacheTTL(cfg.URL, cfg.CacheTTL).
 		WithPrometheusTransport(transport).
 		WithLogger(logger), nil
-}
-
-func buildTLSConfig(cfg TLSConfig) (*tls.Config, error) {
-	minVersion, err := parseTLSMinVersion(cfg.MinVersion)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.CACert == "" && cfg.Cert == "" && cfg.Key == "" && !cfg.InsecureSkipVerify && minVersion == tls.VersionTLS12 {
-		return nil, nil
-	}
-
-	if (cfg.Cert != "") != (cfg.Key != "") {
-		return nil, fmt.Errorf("both --tls-cert and --tls-key must be provided together")
-	}
-
-	tlsConfig := &tls.Config{MinVersion: minVersion} //nolint:gosec
-
-	if cfg.InsecureSkipVerify {
-		// #nosec G402 -- explicitly requested by the server TLS setting
-		tlsConfig.InsecureSkipVerify = true //nolint:gosec
-	}
-
-	if cfg.CACert != "" {
-		caCert, err := os.ReadFile(cfg.CACert) // #nosec G304 -- path from trusted CLI flag
-		if err != nil {
-			return nil, fmt.Errorf("failed to read CA certificate file %s: %w", cfg.CACert, err)
-		}
-		caCertPool, err := x509.SystemCertPool()
-		if err != nil {
-			caCertPool = x509.NewCertPool()
-		}
-		if !caCertPool.AppendCertsFromPEM(caCert) {
-			return nil, fmt.Errorf("no valid certificates found in %s", cfg.CACert)
-		}
-		tlsConfig.RootCAs = caCertPool
-	}
-
-	if cfg.Cert != "" && cfg.Key != "" {
-		cert, err := tls.LoadX509KeyPair(cfg.Cert, cfg.Key)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load client certificate key pair: %w", err)
-		}
-		tlsConfig.Certificates = []tls.Certificate{cert}
-	}
-
-	return tlsConfig, nil
 }
 
 // preClaimPoolGateConsumer is a flow that can evaluate a worker-pool gate
