@@ -30,5 +30,5 @@ Follow [RELEASING.md](https://github.com/llm-d/llm-d-async/blob/main/RELEASING.m
 
 ## Follow up
 
-- [ ] If released from a release branch, sync `Chart.yaml` and final `RELEASE-NOTES.md` back to `main` through a PR.
+- [ ] If released from a release branch, sync final `RELEASE-NOTES.md` and applicable changes back to `main` through a PR; keep the `main` chart at `v0`/`main`.
 - [ ] Update downstream chart version pins and guides where needed.

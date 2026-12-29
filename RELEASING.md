@@ -1,11 +1,14 @@
 # Releasing llm-d-async
 
-The checked-in `charts/llm-d-async/Chart.yaml` is the version used by installs
-from a Git checkout or tag. Keep its `version` and `appVersion` equal to the
-release tag so the default image tag resolves to a published image. The release
-workflow stamps the OCI chart separately; a tagged build checks the committed
-metadata before publishing. Builds from `main` intentionally publish the rolling
-`v0` chart with the `main` image tag.
+The checked-in `charts/llm-d-async/Chart.yaml` controls installs from a Git
+checkout. On `main`, its `version: v0` and `appVersion: main` match the rolling
+chart and image published by the `main` release workflow. The chart defaults
+to the `main` image, which must support the flags rendered by the `main` chart.
+On a release branch, set both fields to that release's tag before tagging; the
+tagged workflow checks the committed metadata before publishing. A Git checkout
+should use the image built for its branch or tag. For another development branch,
+set `ap.image.tag` explicitly if its chart needs behavior not yet in the `main`
+image.
 
 ## Prerequisites
 
@@ -86,8 +89,10 @@ image/chart workflow, so verify that run as well.
 
 ## Follow up
 
-If the release was cut from a release branch, merge the committed chart version
-and final `RELEASE-NOTES.md` into `main` through a PR. Check downstream guides
-and examples for chart version pins that should point to the new release. Keep
-the [release issue checklist](.github/ISSUE_TEMPLATE/new-release.md) updated
-with any repository process changes.
+If the release was cut from a release branch, bring final `RELEASE-NOTES.md` and
+applicable changes back to `main` through a PR. Keep the checked-in `main` chart
+at `version: v0` and `appVersion: main`; release-tag chart metadata belongs on
+the release branch. Check downstream guides and examples for chart version pins
+that should point to the new release. Keep the
+[release issue checklist](.github/ISSUE_TEMPLATE/new-release.md) updated with
+any repository process changes.
