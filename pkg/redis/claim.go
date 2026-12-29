@@ -196,6 +196,25 @@ redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), ARGV[1])
 return 1
 `)
 
+// PARKRETRY extends a claim's lease and parks its retry in one step.
+// Token-guarded like RENEWCLAIM: only the claim's owner may park a retry.
+// Requires the retry set to share a slot with the claim keys.
+//
+// KEYS: claimed, owners, idx, retry
+// ARGV: id, token, lease expiry, retry score, member
+// Returns 1 when parked, -1 on token mismatch, 0 if no claim exists.
+var parkRetryScript = redis.NewScript(`
+if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then
+  if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
+    return -1
+  end
+  return 0
+end
+redis.call('ZADD', KEYS[3], tonumber(ARGV[3]), ARGV[1])
+redis.call('ZADD', KEYS[4], tonumber(ARGV[4]), ARGV[5])
+return 1
+`)
+
 // newClaimToken generates the per-claim ownership token that lets ack/release
 // distinguish "my claim" from "a claim redelivered to another instance".
 func newClaimToken() (string, error) {
