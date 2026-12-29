@@ -133,6 +133,33 @@ func TestRefusalIsLabelledByTheGatesReason(t *testing.T) {
 	}
 }
 
+// A queue gate that asks to wait has no room for the request, so the request
+// must go back to the queue like a refused one instead of being dispatched.
+func TestWaitVerdictGivesTheRequestBack(t *testing.T) {
+	gate := flowcontrol.NewWaitOnRefuseGate(refusingGate{reason: metrics.ReasonQuotaExhausted})
+	q := &queueRuntime{
+		config:  QueueConfig{ID: "wait", QueueName: "wait", WorkerPoolID: "default"},
+		channel: pipeline.RequestChannel{Channel: make(chan *api.InternalRequest, 1)},
+	}
+	row := sqlqueue.Request{ID: "r1", Token: "t1", Queue: "wait", Attempt: 1}
+	ir := api.NewInternalRequest(api.InternalRouting{RequestToken: "t1", DispatchAttempt: 1}, &api.RequestMessage{ID: "r1"})
+	var out gateOutcome
+	out.verdict, out.err = gate.Apply(context.Background(), ir, &out.releases)
+	gated := make(chan gateOutcome, 1)
+	gated <- out
+	refused := func() float64 {
+		return testutil.ToFloat64(metrics.GateDecisions.WithLabelValues("wait", "wait", "default", metrics.ReasonQuotaExhausted))
+	}
+	before := refused()
+
+	var back pollReturns
+	require.True(t, (&Flow{}).dispatchPolled(context.Background(), q, polled{row: row, ir: ir, gated: gated}, &back, testr.New(t)))
+
+	assert.Empty(t, q.channel.Channel, "the request must not reach the workers")
+	assert.Equal(t, []sqlqueue.Stamp{row.Stamp()}, back.later, "the request is pending again and held back like a refused one")
+	assert.EqualValues(t, 1, refused()-before)
+}
+
 func quotaGatedFlow(t *testing.T, rows, limit int) (*Flow, *queueRuntime, *sqlqueue.Store) {
 	t.Helper()
 	store := cancelTestStore(t)

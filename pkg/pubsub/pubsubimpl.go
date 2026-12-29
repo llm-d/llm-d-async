@@ -717,7 +717,7 @@ func (r *PubSubMQFlow) processMessages(ctx context.Context, receive receiveFunc,
 			return
 		}
 
-		if verdict.Action == pipeline.ActionRefuse {
+		if verdict.Action == pipeline.ActionRefuse || verdict.Action == pipeline.ActionWait {
 			reason := verdict.Reason
 			if reason == "" {
 				reason = metrics.ReasonGateClosed

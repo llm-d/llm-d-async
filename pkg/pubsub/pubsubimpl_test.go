@@ -20,6 +20,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/llm-d/llm-d-async/api"
 	"github.com/llm-d/llm-d-async/pipeline"
+	"github.com/llm-d/llm-d-async/pkg/async/inference/flowcontrol"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -558,5 +559,36 @@ func TestQueueBacklogFindsTheSubscriptionInEitherForm(t *testing.T) {
 				t.Errorf("queue labels = %q, %q, want the configured %q", stats[0].QueueID, stats[0].QueueName, tc.subscriberID)
 			}
 		})
+	}
+}
+
+// A queue gate that asks to wait has no room for the request, so the delivery
+// must go back to the broker like a refused one instead of being dispatched.
+func TestProcessMessages_WaitVerdictIsNotDispatched(t *testing.T) {
+	gate := flowcontrol.NewWaitOnRefuseGate(&mockAttributeGate{allowed: false})
+	flow := &PubSubMQFlow{}
+	ch := make(chan *api.InternalRequest, 1)
+	data, err := json.Marshal(api.RequestMessage{ID: "over-quota"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receive := func(ctx context.Context, f func(context.Context, *pubsub.Message)) error {
+		f(ctx, &pubsub.Message{ID: "msg-1", Data: data})
+		return nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = flow.processMessages(context.Background(), receive, "test-sub", "test-pool", ch, gate, nil, "")
+	}()
+
+	select {
+	case ir := <-ch:
+		flow.deliveries.signal(logr.Discard(), ir.DeliveryToken, true)
+		t.Fatalf("request %q was dispatched although its gate asked to wait", ir.PublicRequest.ReqID())
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the delivery neither returned to the broker nor reached the workers")
 	}
 }
