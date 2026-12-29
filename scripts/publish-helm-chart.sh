@@ -9,7 +9,7 @@
 #
 # Chart is always pushed to oci://ghcr.io/llm-d/charts (not configurable).
 #
-# Requires: helm, yq (mikefarah). Run after make package-release so release/ exists.
+# Requires: helm, yq (mikefarah), and an existing release/ directory.
 
 ## Copied from https://github.com/llm-d/llm-d-batch-gateway
 

@@ -116,28 +116,10 @@ package integration_test
 
 ## Releasing
 
-This repository is a multi-module Go repo. The lightweight sub-modules (`api`, `pipeline`, `producer`, `producer-sql`) each have their own `go.mod` so that external consumers can depend on them without pulling in the heavyweight root module.
-
-### Preparing a release
-
-1. Update cross-module version references:
-
-```bash
-make set-version VERSION=v0.8.0
-```
-
-This rewrites all `require` directives across `go.mod` files and runs `go mod tidy`. Sub-modules are detected automatically from subdirectories containing a `go.mod`.
-
-2. Commit the result and push a tag on the root module:
-
-```bash
-git tag v0.8.0
-git push origin v0.8.0
-```
-
-3. The `CI - Tag Go Submodules` workflow automatically creates the prefixed tags required by Go modules (e.g. `api/v0.8.0`, `pipeline/v0.8.0`, `producer/v0.8.0`, `producer-sql/v0.8.0`).
-
-Go requires sub-module tags to carry the directory prefix — see [Managing module source](https://go.dev/doc/modules/managing-source) for details.
+Follow the ordered [release procedure](RELEASING.md) for release branches, RCs,
+version preparation, release notes, tags, published artifacts, and follow-up.
+This is a multi-module Go repository; its `api`, `pipeline`, `producer`, and
+`producer-sql` modules receive directory-prefixed tags from CI.
 
 ## Release notes
 
@@ -163,8 +145,8 @@ keeps this conflict-free.
 3. `make release-notes-lint` validates fragment format (also enforced in CI via
    pre-commit).
 
-At release time — as part of [Preparing a release](#preparing-a-release) — a
-maintainer runs `make release-notes VERSION=vX.Y.Z`, which moves the unreleased
+For the final release, a maintainer runs `make release-notes VERSION=vX.Y.Z` as
+described in [the release procedure](RELEASING.md). It moves the unreleased
 fragments into a new `RELEASE vX.Y.Z <date>` section at the top of
 `RELEASE-NOTES.md` and deletes them. Commit the result with the release.
 

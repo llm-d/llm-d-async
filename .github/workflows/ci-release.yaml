@@ -51,6 +51,12 @@ jobs:
           fi
         shell: bash
 
+      - name: Check chart metadata against release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          VERSION: ${{ steps.tag.outputs.tag }}
+        run: ./scripts/chart-version.sh check "$VERSION"
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
 

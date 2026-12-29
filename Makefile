@@ -388,7 +388,7 @@ endef
 # SUBMODULES discovers Go sub-modules by finding subdirectories with their own go.mod.
 SUBMODULES := $(patsubst %/go.mod,%,$(wildcard */go.mod))
 
-## set-version: Update cross-module require versions in all go.mod files (e.g. make set-version VERSION=v0.8.0)
+## set-version: Update cross-module requires and chart metadata (e.g. make set-version VERSION=v1.2.0)
 .PHONY: set-version
 set-version:
 	@if [ -z "$(VERSION)" ]; then \
@@ -397,6 +397,7 @@ set-version:
 	@if [ -z "$(SUBMODULES)" ]; then \
 	  echo "No submodules detected (no */go.mod found). Nothing to update."; exit 1; \
 	fi
+	@./scripts/chart-version.sh set "$(VERSION)"
 	@echo "Setting cross-module versions to $(VERSION)..."
 	@echo "Detected submodules: $(SUBMODULES)"
 	@for f in go.mod $(foreach m,$(SUBMODULES),$(m)/go.mod); do \
