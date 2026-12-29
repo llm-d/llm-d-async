@@ -1,6 +1,14 @@
 package api
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+// FlowQueueDurationHeader is the response header llm-d-router's flow control
+// stamps on dispatched responses with the admission queue wait in integer
+// milliseconds.
+const FlowQueueDurationHeader = "x-llm-d-flow-queue-duration-ms"
 
 // InferenceResponse holds the HTTP response from an upstream inference request.
 // StatusCode is non-zero whenever an HTTP response was received (including 4xx/5xx).
@@ -12,6 +20,12 @@ type InferenceResponse struct {
 	ContentType string
 	// Headers are the forwarded response headers, keyed by lowercase name.
 	Headers map[string]string
+	// FlowQueueDuration is the flow-control queue wait parsed from
+	// FlowQueueDurationHeader (0 when absent, zero, or unparseable). Parsed
+	// regardless of --result-header-prefixes; the raw header is copied into
+	// Headers (and ResultMessage.Headers) only when matched by a configured
+	// prefix.
+	FlowQueueDuration time.Duration
 }
 
 // InferenceClient defines the interface for sending inference requests.

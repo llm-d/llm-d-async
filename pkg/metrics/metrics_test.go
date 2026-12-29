@@ -37,6 +37,8 @@ func TestGetAsyncProcessorCollectors_includesGauges(t *testing.T) {
 			"DrainLimitRPS":                DrainLimitRPS,
 			"DrainLimitLeaseValid":         DrainLimitLeaseValid,
 			"DrainLimitValidUntil":         DrainLimitValidUntil,
+			"FeedbackWindow":               FeedbackWindow,
+			"FeedbackPaused":               FeedbackPaused,
 		} {
 			if !containsCollector(collectors, gauge) {
 				t.Errorf("expected %s gauge to be present (supportsMessageLatency=%v)", name, withLatency)

@@ -4,6 +4,106 @@ suite: transport validation
 templates:
   - templates/ap-deployments.yaml
 tests:
+  - it: should reject replica counts below one
+    set:
+      ap.replicaCount: 0
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.replicaCount must be at least 1."
+
+  - it: should reject multi-replica deprecated Redis PubSub
+    set:
+      ap.replicaCount: 2
+      ap.transport: redis-pubsub
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "redis-pubsub is unsupported with more than one Async Processor replica; use redis-sortedset or set ap.replicaCount=1."
+
+  - it: should reject topology maxSkew below one
+    set:
+      ap.replicaCount: 2
+      ap.topologySpread.maxSkew: 0
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.topologySpread.maxSkew must be at least 1 when topology spreading is enabled."
+
+  - it: should reject a non-numeric topology maxSkew
+    set:
+      ap.replicaCount: 2
+      ap.topologySpread.maxSkew: invalid
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.topologySpread.maxSkew must be at least 1 when topology spreading is enabled."
+
+  - it: should reject an empty topology key
+    set:
+      ap.replicaCount: 2
+      ap.topologySpread.topologyKey: ""
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.topologySpread.topologyKey must be non-empty when topology spreading is enabled."
+
+  - it: should reject an empty topology scheduling policy
+    set:
+      ap.replicaCount: 2
+      ap.topologySpread.whenUnsatisfiable: ""
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.topologySpread.whenUnsatisfiable must be ScheduleAnyway or DoNotSchedule."
+
+  - it: should reject an invalid topology scheduling policy
+    set:
+      ap.replicaCount: 2
+      ap.topologySpread.whenUnsatisfiable: NeverSchedule
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.topologySpread.whenUnsatisfiable must be ScheduleAnyway or DoNotSchedule."
+
+  - it: should reject a PDB for one replica
+    set:
+      ap.replicaCount: 1
+      ap.podDisruptionBudget.enabled: true
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.podDisruptionBudget.enabled requires ap.replicaCount of at least 2."
+
+  - it: should reject an enabled PDB with minAvailable below one
+    set:
+      ap.replicaCount: 2
+      ap.podDisruptionBudget.enabled: true
+      ap.podDisruptionBudget.minAvailable: 0
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.podDisruptionBudget.minAvailable must be at least 1 when enabled."
+
+  - it: should reject a PDB that blocks every voluntary disruption
+    set:
+      ap.replicaCount: 2
+      ap.podDisruptionBudget.enabled: true
+      ap.podDisruptionBudget.minAvailable: 2
+      ap.transport: redis-sortedset
+      ap.transportConfig.url: redis://redis:6379
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.podDisruptionBudget.minAvailable must be less than ap.replicaCount so voluntary disruptions can proceed."
+
   - it: should fail when no transport is configured at all
     asserts:
       - failedTemplate:
@@ -25,7 +125,7 @@ tests:
             igw_base_url: "http://igw:80"
     asserts:
       - failedTemplate:
-          errorMessage: "redis transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or an inline url in ap.transportConfig (dev only). The deprecated ap.redis.url / ap.redis.secretName still work. The resolved Secret is injected as REDIS_URL."
+          errorMessage: "redis transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or a non-empty inline url in ap.transportConfig (dev only). The deprecated ap.redis.url / ap.redis.secretName still work. The resolved Secret is mounted as a file and passed with --transport-url-file."
 
   - it: should fail when the sql transport has no connection
     set:
@@ -36,7 +136,92 @@ tests:
             igw_base_url: "http://igw:80"
     asserts:
       - failedTemplate:
-          errorMessage: "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or an inline url in ap.transportConfig (dev only). The resolved Secret is injected as SQL_URL."
+          errorMessage: "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or a non-empty inline url in ap.transportConfig (dev only). The resolved Secret is mounted as a file and passed with --transport-url-file."
+
+  - it: should fail when a redis transport has an empty inline url
+    set:
+      ap.transport: redis-sortedset
+      ap.transportConfig:
+        url: ""
+        queues:
+          - queue_name: request-sortedset
+            igw_base_url: "http://igw:80"
+    asserts:
+      - failedTemplate:
+          errorMessage: "redis transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or a non-empty inline url in ap.transportConfig (dev only). The deprecated ap.redis.url / ap.redis.secretName still work. The resolved Secret is mounted as a file and passed with --transport-url-file."
+
+  - it: should fail when a sql transport has a null inline url
+    set:
+      ap.transport: sql
+      ap.transportConfig:
+        url: null
+        queues:
+          - queue_name: request-sql
+            igw_base_url: "http://igw:80"
+    asserts:
+      - failedTemplate:
+          errorMessage: "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or a non-empty inline url in ap.transportConfig (dev only). The resolved Secret is mounted as a file and passed with --transport-url-file."
+
+  - it: should fail when a redis transport has a whitespace inline url
+    set:
+      ap.transport: redis-sortedset
+      ap.transportConfig:
+        url: "   "
+        queues:
+          - queue_name: request-sortedset
+            igw_base_url: "http://igw:80"
+    asserts:
+      - failedTemplate:
+          errorMessage: "redis transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or a non-empty inline url in ap.transportConfig (dev only). The deprecated ap.redis.url / ap.redis.secretName still work. The resolved Secret is mounted as a file and passed with --transport-url-file."
+
+  - it: should fail when a sql transport has a whitespace inline url
+    set:
+      ap.transport: sql
+      ap.transportConfig:
+        url: "   "
+        queues:
+          - queue_name: request-sql
+            igw_base_url: "http://igw:80"
+    asserts:
+      - failedTemplate:
+          errorMessage: "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or a non-empty inline url in ap.transportConfig (dev only). The resolved Secret is mounted as a file and passed with --transport-url-file."
+
+  - it: should fail when a redis transport has a whitespace urlSecret.url
+    set:
+      ap.transport: redis-sortedset
+      ap.transportConfig:
+        urlSecret:
+          url: "   "
+        queues:
+          - queue_name: request-sortedset
+            igw_base_url: "http://igw:80"
+    asserts:
+      - failedTemplate:
+          errorMessage: "redis transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or a non-empty inline url in ap.transportConfig (dev only). The deprecated ap.redis.url / ap.redis.secretName still work. The resolved Secret is mounted as a file and passed with --transport-url-file."
+
+  - it: should fail when a sql transport has a whitespace urlSecret.url
+    set:
+      ap.transport: sql
+      ap.transportConfig:
+        urlSecret:
+          url: "   "
+        queues:
+          - queue_name: request-sql
+            igw_base_url: "http://igw:80"
+    asserts:
+      - failedTemplate:
+          errorMessage: "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or a non-empty inline url in ap.transportConfig (dev only). The resolved Secret is mounted as a file and passed with --transport-url-file."
+
+  - it: should fail when the deprecated Redis URL is whitespace
+    set:
+      ap.transport: ""
+      ap.redis.enabled: true
+      ap.redis.url: "   "
+      ap.redis.secretName: ""
+      ap.igwBaseURL: "http://igw:80"
+    asserts:
+      - failedTemplate:
+          errorMessage: "ap.redis is enabled but no connection is configured: set ap.redis.url, or set ap.redis.secretName/ap.redis.secretKey to reference an existing Secret."
 
   - it: should not use a deprecated Redis secret as the SQL connection
     set:
@@ -48,4 +233,4 @@ tests:
       ap.redis.secretName: stale-redis-credentials
     asserts:
       - failedTemplate:
-          errorMessage: "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or an inline url in ap.transportConfig (dev only). The resolved Secret is injected as SQL_URL."
+          errorMessage: "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or a non-empty inline url in ap.transportConfig (dev only). The resolved Secret is mounted as a file and passed with --transport-url-file."

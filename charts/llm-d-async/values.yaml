@@ -1,4 +1,26 @@
 ap:
+  # Number of Async Processor replicas. Multi-replica deployments multiply
+  # process-local worker and gate limits; see docs/guides/multi-replica.md.
+  replicaCount: 1
+  # Explicit Deployment rollout policy. maxUnavailable=0 preserves capacity
+  # during upgrades; maxSurge=1 bounds temporary extra capacity.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  # Optional protection from voluntary disruption. Enable only with two or
+  # more replicas and set minAvailable from 1 through replicaCount - 1.
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: 1
+  # Softly spread multi-replica deployments across nodes by default. Set
+  # enabled=false to disable, or use ap.affinity for stricter placement.
+  topologySpread:
+    enabled: true
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
   # Inference gateway base URL (REQUIRED for single-queue / single-topic mode).
   # Results are dispatched here; an empty or wrong value silently consumes
   # requests without producing results, so it is validated at install time.
@@ -23,6 +45,9 @@ ap:
     capabilities:
       drop:
         - ALL
+  # Optional NetworkPolicy allowing ingress to the health and metrics ports.
+  networkPolicy:
+    enabled: false
   resources:
     requests:
       cpu: 100m
@@ -52,6 +77,8 @@ ap:
   # re-enqueueing it. Independent of the downstream request timeout; 0 waits
   # until the request's own deadline.
   gateWaitTimeout: "5m"
+  # How long the processor keeps draining in-flight requests after SIGTERM, as
+  # a Go duration. The pod's terminationGracePeriodSeconds is this plus 10s.
   drainTimeout: "2m"
   # Inference response header name prefixes (case-insensitive) copied into each
   # result's headers, e.g. ["x-vllm-omni-", "x-audio-"] for vllm-omni speech usage.
@@ -151,6 +178,10 @@ ap:
     # Enable per-command Redis/Valkey tracing spans. Can produce high span volume —
     # leave disabled unless actively debugging Redis/Valkey.
     redisTracing: false
+    # Write logs to stdout as OpenTelemetry JSON records, the format llm-d-router
+    # writes, instead of zap's format on stderr (--otel-json-logs). Does not need
+    # an endpoint; without tracing the records have no trace_id or span_id.
+    jsonLogs: false
   health:
     port: 8081
     livenessProbe:
@@ -186,12 +217,21 @@ ap:
   #   Redis/Valkey or SQL connection: DO NOT put a credentialed "url" directly in
   #   transportConfig -- inline values are rendered into the pod args (visible via
   #   `kubectl get pod` / `helm get values`). Use transportConfig.urlSecret instead;
-  #   the chart injects it as the REDIS_URL (redis-*) or SQL_URL (sql) env var and
-  #   keeps it out of the args.
+  #   the chart mounts it as a file and keeps it out of the args.
   #   urlSecret is a chart-only directive, stripped before the config reaches the
   #   processor. Two forms:
   #     urlSecret: {name: <secret>, key: url}  # reference an existing Secret
   #     urlSecret: {url: "redis://..."}        # chart creates the Secret for you
+  # The chart mounts only the selected key from the resolved Secret at
+  # /etc/llm-d-async/secrets/url and passes that path to the processor with
+  # --transport-url-file, so the URL is never exposed as a Kubernetes
+  # environment variable. The processor image must support this flag.
+  # When the processor reads the mounted URL, changing a chart-created URL
+  # (urlSecret.url or the deprecated ap.redis.url) updates the Secret and rolls
+  # the Deployment. On the unified ap.transport surface, a non-empty inline
+  # transportConfig.url takes precedence, so the URL Secret is ignored and no
+  # checksum is added. If you update a referenced Secret yourself, restart the
+  # Deployment because the processor reads the URL only at startup.
   # Example (redis-sortedset):
   #   transport: redis-sortedset
   #   transportConfig:
@@ -257,6 +297,15 @@ ap:
   tls:
     secretName: ""
     insecureSkipVerify: false
+    # Minimum TLS version for the inference gateway, Redis/Valkey, and
+    # PostgreSQL. This does not enable
+    # TLS: use https:// for the inference gateway, rediss:// for Redis/Valkey,
+    # and PostgreSQL sslmode=require, verify-ca, or verify-full. PostgreSQL
+    # sslmode=prefer and sslmode=allow are rejected because they can use
+    # plaintext. Use sslmode=disable for no TLS.
+    # Set to "1.2" when an endpoint, such as an older Redis server, supports
+    # only TLS 1.2.
+    minVersion: "1.3"
     caCertKey: ""
     certKey: ""
     keyKey: ""

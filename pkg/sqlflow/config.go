@@ -27,7 +27,9 @@ type QueueConfig struct {
 }
 
 type Config struct {
-	URL                   string        `json:"url,omitempty"`
+	URL string `json:"url,omitempty"`
+	// TLSMinVersion is supplied by the process-wide TLS policy, not transport JSON.
+	TLSMinVersion         uint16        `json:"-"`
 	ResultQueueName       string        `json:"result_queue_name,omitempty"`
 	PollIntervalMs        int           `json:"poll_interval_ms,omitempty"`
 	BatchSize             int           `json:"batch_size,omitempty"`
@@ -100,7 +102,7 @@ func (c *Config) ApplyDefaults() {
 
 func (c *Config) Validate() error {
 	if c.URL == "" {
-		return fmt.Errorf("url is required (set url in the transport config or SQL_URL)")
+		return fmt.Errorf("url is required (set url in the transport config, pass --transport-url-file, or set SQL_URL)")
 	}
 	if c.PollIntervalMs < 0 {
 		return fmt.Errorf("poll_interval_ms must be non-negative")

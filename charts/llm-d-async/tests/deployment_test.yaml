@@ -2,7 +2,7 @@ suite: deployment
 templates:
   - templates/ap-deployments.yaml
 # Suite-level defaults use the recommended transport surface (ap.transport +
-# ap.transportConfig) and a Redis connection Secret so REDIS_URL is injected.
+# ap.transportConfig) and a Redis connection Secret mounted as a URL file.
 # Individual tests override these to exercise other backends and the guards.
 set:
   ap.transport: redis-pubsub
@@ -16,6 +16,67 @@ tests:
     asserts:
       - isKind:
           of: Deployment
+
+  - it: should render one replica and an explicit rolling strategy by default
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy
+          value:
+            type: RollingUpdate
+            rollingUpdate:
+              maxUnavailable: 0
+              maxSurge: 1
+      - isNull:
+          path: spec.template.spec.topologySpreadConstraints
+
+  - it: should omit rollingUpdate when the strategy is Recreate
+    set:
+      ap.strategy.type: Recreate
+    asserts:
+      - equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+
+  - it: should omit the strategy when it is null
+    set:
+      ap.strategy: null
+    asserts:
+      - isNull:
+          path: spec.strategy
+
+  - it: should render replica count and soft topology spreading
+    set:
+      ap.replicaCount: 3
+      ap.transport: redis-sortedset
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 3
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].maxSkew
+          value: 1
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].topologyKey
+          value: kubernetes.io/hostname
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].whenUnsatisfiable
+          value: ScheduleAnyway
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].labelSelector.matchLabels["app.kubernetes.io/name"]
+          value: llm-d-async
+
+  - it: should allow topology spreading to be disabled
+    set:
+      ap.replicaCount: 2
+      ap.transport: redis-sortedset
+      ap.topologySpread.enabled: false
+    asserts:
+      - isNull:
+          path: spec.template.spec.topologySpreadConstraints
 
   - it: should set pod-level security context
     asserts:
@@ -186,6 +247,62 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --max-response-bytes=26214400
 
+  - it: should keep a 130s grace period for the default 2m drain timeout
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --drain-timeout=2m
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 130
+
+  - it: should give a longer drain timeout a grace period 10s above it
+    set:
+      ap.drainTimeout: "5m"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --drain-timeout=5m
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 310
+
+  - it: should parse a drain timeout with several units
+    set:
+      ap.drainTimeout: "1m30s"
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 100
+
+  - it: should fail when the drain timeout is negative
+    set:
+      ap.drainTimeout: "-1m"
+    asserts:
+      - failedTemplate:
+          errorMessage: 'ap.drainTimeout must not be negative, got "-1m".'
+
+  - it: should fail when the drain timeout has no unit
+    set:
+      ap.drainTimeout: "300"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'missing unit in duration "300"'
+
+  - it: should default the TLS minimum version to 1.3
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=1.3
+
+  - it: should allow TLS 1.2 as an explicit override
+    set:
+      ap.tls.minVersion: "1.2"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=1.2
+
   # --- Transport surface (ap.transport + ap.transportConfig) ---------------
   - it: should select the configured transport
     asserts:
@@ -248,40 +365,79 @@ tests:
           path: spec.template.spec.containers[0].args[2]
           pattern: '"project_id":"my-project"'
 
-  - it: should inject REDIS_URL from the created Secret when redis.url is set
+  - it: should pass the chart-created Redis URL Secret through --transport-url-file
     set:
       ap.redis.secretName: ""
       ap.redis.url: "redis://redis-master.redis.svc:6379"
     asserts:
       - contains:
+          path: spec.template.spec.containers[0].args
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: transport-url
+            mountPath: /etc/llm-d-async/secrets
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: transport-url
+            secret:
+              secretName: RELEASE-NAME-llm-d-async-redis
+              defaultMode: 292
+              items:
+                - key: url
+                  path: url
+      - notContains:
           path: spec.template.spec.containers[0].env
           content:
             name: REDIS_URL
-            valueFrom:
-              secretKeyRef:
-                name: RELEASE-NAME-llm-d-async-redis
-                key: url
           any: true
 
-  - it: should inject REDIS_URL from transportConfig.urlSecret and strip it from the config
+  - it: should mount the configured Secret key at a fixed path
     set:
       ap.redis.secretName: ""
       ap.transportConfig.urlSecret.name: my-redis
       ap.transportConfig.urlSecret.key: conn
     asserts:
       - contains:
-          path: spec.template.spec.containers[0].env
+          path: spec.template.spec.containers[0].args
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
+      - contains:
+          path: spec.template.spec.volumes
           content:
-            name: REDIS_URL
-            valueFrom:
-              secretKeyRef:
-                name: my-redis
-                key: conn
-          any: true
+            name: transport-url
+            secret:
+              secretName: my-redis
+              defaultMode: 292
+              items:
+                - key: conn
+                  path: url
       # urlSecret is a chart directive; it must not leak into --transport-config
       - notMatchRegex:
           path: spec.template.spec.containers[0].args[2]
           pattern: urlSecret
+
+  - it: should mount a Secret key starting with dots at a safe path
+    set:
+      ap.redis.secretName: ""
+      ap.transportConfig.urlSecret.name: my-redis
+      ap.transportConfig.urlSecret.key: ..url
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: transport-url
+            secret:
+              secretName: my-redis
+              defaultMode: 292
+              items:
+                - key: ..url
+                  path: url
 
   - it: should default urlSecret key to url when omitted
     set:
@@ -289,14 +445,8 @@ tests:
       ap.transportConfig.urlSecret.name: my-redis
     asserts:
       - contains:
-          path: spec.template.spec.containers[0].env
-          content:
-            name: REDIS_URL
-            valueFrom:
-              secretKeyRef:
-                name: my-redis
-                key: url
-          any: true
+          path: spec.template.spec.containers[0].args
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
 
   - it: should default urlSecret key to url when explicitly empty
     set:
@@ -305,35 +455,156 @@ tests:
       ap.transportConfig.urlSecret.key: ""
     asserts:
       - contains:
-          path: spec.template.spec.containers[0].env
-          content:
-            name: REDIS_URL
-            valueFrom:
-              secretKeyRef:
-                name: my-redis
-                key: url
-          any: true
+          path: spec.template.spec.containers[0].args
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
 
-  - it: should inject REDIS_URL from the chart-created Secret when urlSecret.url is set
+  - it: should create and mount the URL Secret when urlSecret.url is set
     set:
       ap.redis.secretName: ""
       ap.transportConfig.urlSecret.url: "redis://inline-secret:6379"
     asserts:
       - contains:
-          path: spec.template.spec.containers[0].env
+          path: spec.template.spec.containers[0].args
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
+      - contains:
+          path: spec.template.spec.volumes
           content:
-            name: REDIS_URL
-            valueFrom:
-              secretKeyRef:
-                name: RELEASE-NAME-llm-d-async-redis
-                key: url
-          any: true
+            name: transport-url
+            secret:
+              secretName: RELEASE-NAME-llm-d-async-redis
+              defaultMode: 292
+              items:
+                - key: url
+                  path: url
       # the literal URL must not leak into --transport-config args
       - notMatchRegex:
           path: spec.template.spec.containers[0].args[2]
           pattern: inline-secret
 
-  - it: should not inject REDIS_URL for a gcp-pubsub transport
+  - it: should annotate the pod with the URL Secret checksum
+    set:
+      ap.redis.secretName: ""
+      ap.transportConfig.urlSecret.url: "redis://from-values:6379"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+          value: 7b13af0dde3c943d0c135cd3546f255bf8d2b844964d1d5c0ba7d36295eb926e
+
+  - it: should change the URL Secret checksum when the URL changes
+    set:
+      ap.redis.secretName: ""
+      ap.transportConfig.urlSecret.url: "redis://changed:6379"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+          value: a63605e4339a933583d146e8aab204c1215688170f17b00d6f713adb1905b05d
+
+  - it: should checksum a chart-created Secret from the deprecated ap.redis.url
+    set:
+      ap.transport: ""
+      ap.redis.enabled: true
+      ap.redis.secretName: ""
+      ap.redis.url: "redis://legacy:6379"
+      ap.igwBaseURL: "http://igw:80"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+          value: 991ba8b20acf030eb5d16da67039b70836f1c7074aab48c0004fd405e5f268ae
+
+  - it: should checksum the deprecated Redis URL when transportConfig.url is ignored on the legacy surface
+    set:
+      ap.transport: ""
+      ap.redis.enabled: true
+      ap.redis.secretName: ""
+      ap.redis.url: "redis://legacy:6379"
+      ap.igwBaseURL: "http://igw:80"
+      ap.transportConfig.url: "redis://ignored:6379"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+          value: 991ba8b20acf030eb5d16da67039b70836f1c7074aab48c0004fd405e5f268ae
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[2]
+          pattern: redis://ignored:6379
+
+  - it: should not checksum a referenced URL Secret
+    set:
+      ap.redis.secretName: ""
+      ap.transportConfig:
+        urlSecret:
+          name: my-secret
+        queues:
+          - queue_name: request-queue
+            igw_base_url: "http://igw:80"
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+
+  - it: should not checksum the deprecated Redis URL when urlSecret.name is set
+    set:
+      ap.redis.secretName: ""
+      ap.redis.url: "redis://legacy:6379"
+      ap.transportConfig.urlSecret.name: my-secret
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: transport-url
+            secret:
+              secretName: my-secret
+              defaultMode: 292
+              items:
+                - key: url
+                  path: url
+
+  - it: should not checksum an ignored URL Secret for gcp-pubsub
+    set:
+      ap.redis.secretName: ""
+      ap.transport: gcp-pubsub
+      ap.transportConfig:
+        project_id: my-project
+        result_topic_id: results
+        urlSecret:
+          url: "redis://unused:6379"
+        topics:
+          - subscriber_id: sub-1
+            igw_base_url: "http://igw:80"
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+
+  - it: should not checksum the URL Secret when an inline url is used
+    set:
+      ap.redis.secretName: ""
+      ap.transportConfig:
+        url: "redis://inline:6379"
+        urlSecret:
+          url: "redis://from-values:6379"
+        queues:
+          - queue_name: request-queue
+            igw_base_url: "http://igw:80"
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+
+  - it: should checksum the URL Secret when the inline url is whitespace
+    set:
+      ap.redis.secretName: ""
+      ap.transportConfig:
+        url: "   "
+        urlSecret:
+          url: "redis://from-values:6379"
+        queues:
+          - queue_name: request-queue
+            igw_base_url: "http://igw:80"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/transport-url"]
+          value: 7b13af0dde3c943d0c135cd3546f255bf8d2b844964d1d5c0ba7d36295eb926e
+
+  - it: should not mount a URL Secret for a gcp-pubsub transport
     set:
       ap.redis.secretName: ""
       ap.transport: gcp-pubsub
@@ -345,9 +616,43 @@ tests:
             igw_base_url: "http://igw:80"
     asserts:
       - notContains:
-          path: spec.template.spec.containers[0].env
+          path: spec.template.spec.containers[0].args
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
+      - notContains:
+          path: spec.template.spec.volumes
           content:
-            name: REDIS_URL
+            name: transport-url
+          any: true
+
+  - it: should ignore transportConfig.urlSecret for a gcp-pubsub transport
+    set:
+      ap.redis.secretName: ""
+      ap.transport: gcp-pubsub
+      ap.transportConfig:
+        urlSecret:
+          name: my-redis
+          key: conn
+        project_id: my-project
+        result_topic_id: results
+        topics:
+          - subscriber_id: sub-1
+            igw_base_url: "http://igw:80"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --transport=gcp-pubsub
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: transport-url
+          any: true
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: transport-url
           any: true
 
   - it: should default the image to the published repo with the appVersion tag
@@ -402,6 +707,25 @@ tests:
             name: OTEL_EXPORTER_OTLP_ENDPOINT
           any: true
 
+  - it: should not pass the OpenTelemetry JSON log flag by default
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: ^--otel-json-logs
+
+  - it: should pass the OpenTelemetry JSON log flag without an OTLP endpoint
+    set:
+      ap.otel.jsonLogs: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --otel-json-logs=true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OTEL_EXPORTER_OTLP_ENDPOINT
+          any: true
+
   - it: should mount TLS volume when secretName is set
     set:
       ap.tls.secretName: my-tls-secret
@@ -419,12 +743,34 @@ tests:
             secret:
               secretName: my-tls-secret
 
-  - it: should not mount any volume by default
+  - it: should mount only the URL Secret volume by default
     asserts:
-      - isNull:
+      - contains:
           path: spec.template.spec.containers[0].volumeMounts
-      - isNull:
+          content:
+            name: transport-url
+            mountPath: /etc/llm-d-async/secrets
+            readOnly: true
+      - contains:
           path: spec.template.spec.volumes
+          content:
+            name: transport-url
+            secret:
+              secretName: redis-creds
+              defaultMode: 292
+              items:
+                - key: url
+                  path: url
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: ap-config
+          any: true
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: tls-certs
+          any: true
 
   - it: should mount config volume and pass pool-config-file when workerPools are set
     set:
@@ -472,6 +818,30 @@ tests:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --transform-config-file=/etc/llm-d-async/config/transform-config.json
+
+  - it: should not annotate the pod with a config checksum when no ConfigMap renders
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations
+
+  - it: should annotate the pod with the ConfigMap checksum when workerPools are set
+    set:
+      ap.workerPools:
+        - id: default
+          workers: 8
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: ^[0-9a-f]{64}$
+
+  - it: should annotate the pod with the ConfigMap checksum when only requestMergePolicyConfig is set
+    set:
+      ap.requestMergePolicyConfig:
+        type: random-robin
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: ^[0-9a-f]{64}$
 
   - it: should not render affinity by default
     asserts:
@@ -529,7 +899,7 @@ tests:
             name: PUBSUB_EMULATOR_HOST
             value: "pubsub-emulator:8085"
 
-  - it: should inject SQL_URL from transportConfig.urlSecret for the sql transport
+  - it: should pass an existing SQL URL Secret through --transport-url-file
     set:
       ap.redis.secretName: ""
       ap.transport: sql
@@ -540,38 +910,46 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --transport=sql
       - contains:
-          path: spec.template.spec.containers[0].env
+          path: spec.template.spec.containers[0].args
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
+      - contains:
+          path: spec.template.spec.volumes
           content:
-            name: SQL_URL
-            valueFrom:
-              secretKeyRef:
-                name: batch-gateway-secrets
-                key: postgresql-url
-          any: true
+            name: transport-url
+            secret:
+              secretName: batch-gateway-secrets
+              defaultMode: 292
+              items:
+                - key: postgresql-url
+                  path: url
       - notContains:
           path: spec.template.spec.containers[0].env
           content:
-            name: REDIS_URL
+            name: SQL_URL
           any: true
       - notMatchRegex:
           path: spec.template.spec.containers[0].args[2]
           pattern: urlSecret
 
-  - it: should create the URL Secret and inject SQL_URL from it for the sql transport
+  - it: should create and mount the SQL URL Secret when urlSecret.url is set
     set:
       ap.redis.secretName: ""
       ap.transport: sql
       ap.transportConfig.urlSecret.url: postgres://u:p@db:5432/async
     asserts:
       - contains:
-          path: spec.template.spec.containers[0].env
+          path: spec.template.spec.containers[0].args
+          content: --transport-url-file=/etc/llm-d-async/secrets/url
+      - contains:
+          path: spec.template.spec.volumes
           content:
-            name: SQL_URL
-            valueFrom:
-              secretKeyRef:
-                name: RELEASE-NAME-llm-d-async-sql
-                key: url
-          any: true
+            name: transport-url
+            secret:
+              secretName: RELEASE-NAME-llm-d-async-sql
+              defaultMode: 292
+              items:
+                - key: url
+                  path: url
 
   - it: should pass the Prometheus bearer token and CA files when set
     set:

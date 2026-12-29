@@ -34,6 +34,9 @@ const (
 
 	// claimTokenBytes is the entropy of the per-claim ownership token.
 	claimTokenBytes = 8
+
+	// parkedClaimDropTimeout is half the ~10s a full 2m drain leaves of a 130s grace period.
+	parkedClaimDropTimeout = 5 * time.Second
 )
 
 // claimKeys bundles the Redis keys implementing claims for one queue. The
@@ -135,6 +138,27 @@ redis.call('ZREM', KEYS[3], ARGV[1])
 return 1
 `)
 
+// DROPPARKEDCLAIM drops the claim of a request parked for retry, owner-fenced
+// like DROPCLAIM, but only while the parked member is still in the retry set
+// or back in its request queue. Otherwise the claim is kept, so it lapses and
+// the reclaimer redelivers the request.
+//
+// KEYS: claimed, owners, idx, pending, [retry]
+// ARGV: id, token, member
+// Returns 1 when dropped, 0 when not the owner, -1 when kept.
+var dropParkedClaimScript = redis.NewScript(`
+if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then
+  return 0
+end
+if not (KEYS[5] and redis.call('ZSCORE', KEYS[5], ARGV[3])) and not redis.call('ZSCORE', KEYS[4], ARGV[3]) then
+  return -1
+end
+redis.call('HDEL', KEYS[1], ARGV[1])
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('ZREM', KEYS[3], ARGV[1])
+return 1
+`)
+
 // RECLAIMIFEXPIRED redelivers an expired claim back to pending at its queue
 // score; renewed claims and ghosts are left alone.
 var reclaimExpiredScript = redis.NewScript(`
@@ -172,6 +196,25 @@ redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), ARGV[1])
 return 1
 `)
 
+// PARKRETRY extends a claim's lease and parks its retry in one step.
+// Token-guarded like RENEWCLAIM: only the claim's owner may park a retry.
+// Requires the retry set to share a slot with the claim keys.
+//
+// KEYS: claimed, owners, idx, retry
+// ARGV: id, token, lease expiry, retry score, member
+// Returns 1 when parked, -1 on token mismatch, 0 if no claim exists.
+var parkRetryScript = redis.NewScript(`
+if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then
+  if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
+    return -1
+  end
+  return 0
+end
+redis.call('ZADD', KEYS[3], tonumber(ARGV[3]), ARGV[1])
+redis.call('ZADD', KEYS[4], tonumber(ARGV[4]), ARGV[5])
+return 1
+`)
+
 // newClaimToken generates the per-claim ownership token that lets ack/release
 // distinguish "my claim" from "a claim redelivered to another instance".
 func newClaimToken() (string, error) {
@@ -201,6 +244,10 @@ type claimHandle struct {
 	deadline     float64
 	requestID    string
 	requestToken string
+	// retryMember is the retry set member the retry worker parked this request
+	// as, empty if it is not parked. Only that worker sets it; Shutdown reads it
+	// after the worker has exited.
+	retryMember string
 }
 
 // claimExpiry computes the lease deadline for a request claimed now: the
@@ -447,7 +494,9 @@ func (r *RedisSortedSetFlow) heartbeatInterval() time.Duration {
 // heartbeatClaims renews every held claim so slow-but-alive work is not
 // treated as dead. Acked/released ids leave the map and are skipped.
 // Any result other than 1 (0 = missing, -1 = stolen) means the handle is
-// stale and is deleted to prevent leaks and wasted renewals.
+// stale and is deleted to prevent leaks and wasted renewals. Only the renewed
+// handle is deleted: if this instance claimed the request again while the
+// renewal was in flight, the map holds the new handle, which must survive.
 func (r *RedisSortedSetFlow) heartbeatClaims(ctx context.Context) {
 	logger := log.FromContext(ctx)
 	r.claimTokens.Range(func(key, value any) bool {
@@ -466,7 +515,7 @@ func (r *RedisSortedSetFlow) heartbeatClaims(ctx context.Context) {
 			return true
 		}
 		if res != 1 {
-			r.claimTokens.Delete(id)
+			r.claimTokens.CompareAndDelete(id, h)
 		}
 		return true
 	})
@@ -485,5 +534,64 @@ func (r *RedisSortedSetFlow) startHeartbeat(ctx context.Context) {
 		case <-ticker.C:
 			r.heartbeatClaims(ctx)
 		}
+	}
+}
+
+// dropParkedClaims drops the claims of requests parked for retry: while the
+// retry is queued, a claim left to lapse would redeliver a duplicate. A claim
+// whose retry is in neither sorted set is kept and lapses (dropParkedClaimScript).
+func (r *RedisSortedSetFlow) dropParkedClaims(ctx context.Context) {
+	type parkedClaim struct {
+		id   string
+		h    *claimHandle
+		keys []string
+	}
+	var parked []parkedClaim
+	r.claimTokens.Range(func(key, value any) bool {
+		id, _ := key.(string)
+		h, ok := value.(*claimHandle)
+		if !ok || h == nil || h.retryMember == "" {
+			return true
+		}
+		keys := newClaimKeys(h.queue, r.clusterKeys)
+		scriptKeys := []string{keys.claimed, keys.owners, keys.idx, keys.pending}
+		// In cluster mode the script cannot read a retry set in another slot,
+		// so there only a retry back in its queue lets the claim go.
+		if !r.clusterKeys || sameHashSlot(keys.owners, r.retryQueue()) {
+			scriptKeys = append(scriptKeys, r.retryQueue())
+		}
+		parked = append(parked, parkedClaim{id: id, h: h, keys: scriptKeys})
+		return true
+	})
+	if len(parked) == 0 {
+		return
+	}
+
+	logger := log.FromContext(ctx)
+	ctx, cancel := context.WithTimeout(ctx, parkedClaimDropTimeout)
+	defer cancel()
+	res := make([]*redis.Cmd, len(parked))
+	// Every attempt runs on the bounded ctx, not on the uncancelled context
+	// retryRedisOp falls back to: past the bound the claims are left to lapse.
+	err := retryRedisOp(ctx, func(context.Context) error {
+		pipe := r.rdb.Pipeline()
+		for i, p := range parked {
+			// EVAL, not EVALSHA: a pipelined script cannot fall back on NOSCRIPT.
+			res[i] = dropParkedClaimScript.Eval(ctx, pipe, p.keys, p.id, p.h.token, p.h.retryMember)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return fmt.Errorf("drop %d parked claims: %w", len(parked), err)
+		}
+		return nil
+	})
+	if err != nil {
+		logger.V(logutil.DEFAULT).Error(err, "Failed to drop the claims of parked retries; they lapse and are redelivered")
+		return
+	}
+	for i, p := range parked {
+		if n, _ := res[i].Int(); n == -1 {
+			logger.V(logutil.DEFAULT).Info("Kept the claim of a parked retry that is in neither sorted set; it lapses and is redelivered", "id", p.h.requestID)
+		}
+		r.claimTokens.Delete(p.id)
 	}
 }

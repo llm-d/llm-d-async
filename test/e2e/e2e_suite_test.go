@@ -33,6 +33,12 @@ const (
 	kindClusterName = "e2e-integration-tests"
 	nsName          = "e2e-integration"
 
+	// defaultRouterRelease is the llm-d-router release whose EPP image and CRDs
+	// the suite uses unless EPP_IMAGE or ROUTER_VERSION is set. v1.1.0 is the
+	// first release with EndpointPickerConfig at llm-d.ai/v1. Keep the image
+	// and the CRDs on the same release.
+	defaultRouterRelease = "v1.1.0"
+
 	// Manifests
 	redisManifest      = "./yaml/redis.yaml"
 	pubsubManifest     = "./yaml/pubsub.yaml"
@@ -46,8 +52,9 @@ const (
 	jaegerManifest     = "./yaml/jaeger.yaml"
 
 	// Helm chart and per-instance values for llm-d-async deployments.
-	chartPath     = "../../charts/llm-d-async"
-	helmValuesDir = "./helm"
+	chartPath      = "../../charts/llm-d-async"
+	publishedChart = "oci://ghcr.io/llm-d/charts/llm-d-async"
+	helmValuesDir  = "./helm"
 )
 
 var (
@@ -62,8 +69,8 @@ var (
 	containerRuntime = detectContainerRuntime()
 	apImage          = getEnvString("AP_IMAGE", "ghcr.io/llm-d/llm-d-async:e2e-test")
 	oldAPImage       = getEnvString("OLD_AP_IMAGE", "ghcr.io/llm-d/llm-d-async:v0.10.0")
-	// TODO: switch EPP_IMAGE and ROUTER_VERSION to a release tag than "main"
-	eppImage = getEnvString("EPP_IMAGE", "ghcr.io/llm-d/llm-d-router-endpoint-picker:main")
+	oldAPChart       = getEnvString("OLD_AP_CHART", publishedChart)
+	eppImage         = getEnvString("EPP_IMAGE", "ghcr.io/llm-d/llm-d-router-endpoint-picker:"+defaultRouterRelease)
 	// gaieVersion selects the gateway-api-inference-extension release whose
 	// CRDs are fetched; decoupled from the EPP image tag because the image now
 	// comes from llm-d-router, which pins its own gaie version in go.mod.
@@ -73,11 +80,11 @@ var (
 	pubsubImage      = getEnvString("PUBSUB_IMAGE", "gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators")
 	kindNodeImage    = getEnvString("KIND_NODE_IMAGE", "kindest/node:v1.32.2@sha256:f226345927d7e348497136874b6d207e0b32cc52154ad8323129352923a3142f")
 	multiReplicaOnly = getEnvString("E2E_MULTI_REPLICA_ONLY", "false") == "true"
+	pubsubOnly       = getEnvString("E2E_PUBSUB_ONLY", "false") == "true"
 	gaieRoot         = os.Getenv("GAIE_ROOT")
 	routerRoot       = os.Getenv("ROUTER_ROOT")
-	// Router main is required for EndpointPickerConfig at llm-d.ai/v1.
-	routerVersion = getEnvString("ROUTER_VERSION", "main")
-	simRoot       = os.Getenv("SIM_ROOT")
+	routerVersion    = getEnvString("ROUTER_VERSION", defaultRouterRelease)
+	simRoot          = os.Getenv("SIM_ROOT")
 
 	// kindKubeconfig is an isolated kubeconfig file for the Kind cluster,
 	// so we never modify the user's default ~/.kube/config or current context.
@@ -218,7 +225,7 @@ func setupK8sCluster() {
 		gomega.Eventually(session).WithTimeout(600 * time.Second).Should(gexec.Exit(0))
 		kindLoadImageOnAllNodes(apImage)
 		loadEPPImage()
-		if !multiReplicaOnly {
+		if !multiReplicaOnly && !pubsubOnly {
 			pullIfMissing(oldAPImage)
 			kindLoadImage(oldAPImage)
 		}
@@ -275,7 +282,7 @@ func setupK8sCluster() {
 	kindLoadImageOnAllNodes(apImage)
 	kindLoadImage(simImage)
 
-	if !multiReplicaOnly {
+	if !multiReplicaOnly && !pubsubOnly {
 		pullIfMissing(oldAPImage)
 		kindLoadImage(oldAPImage)
 	}
@@ -540,6 +547,10 @@ func applyManifests() {
 			{"mt-merge", helmValuesDir + "/mt-merge.yaml"},
 			{"saturation", helmValuesDir + "/saturation.yaml"},
 		}
+	} else if pubsubOnly {
+		releases = []struct{ name, values string }{
+			{"pubsub", helmValuesDir + "/pubsub.yaml"},
+		}
 	}
 	for _, r := range releases {
 		helmInstall(r.name, r.values, map[string]string{
@@ -547,9 +558,9 @@ func applyManifests() {
 			"ap.image.tag":        imageTag,
 		})
 	}
-	if !multiReplicaOnly {
+	if !multiReplicaOnly && !pubsubOnly {
 		oldRepo, oldTag := splitImage(oldAPImage)
-		helmInstall("old-dispatcher", helmValuesDir+"/old-dispatcher.yaml", map[string]string{
+		helmInstallChart("old-dispatcher", oldAPChart, oldTag, helmValuesDir+"/old-dispatcher.yaml", map[string]string{
 			"ap.image.repository": oldRepo,
 			"ap.image.tag":        oldTag,
 		})
@@ -607,8 +618,17 @@ func splitImage(image string) (string, string) {
 }
 
 func helmInstall(releaseName, valuesFile string, sets map[string]string) {
-	args := []string{"upgrade", "--install", releaseName, chartPath,
-		"-f", valuesFile, "-n", nsName, "--wait", "--timeout=120s"}
+	helmInstallChart(releaseName, chartPath, "", valuesFile, sets)
+}
+
+func helmInstallChart(releaseName, chart, version, valuesFile string, sets map[string]string) {
+	args := []string{"upgrade", "--install", releaseName, chart}
+	if version != "" {
+		// Helm requires --version for the v-prefixed release chart tags (e.g. v0.10.0)
+		// and ignores it when chart points to a local directory.
+		args = append(args, "--version", version)
+	}
+	args = append(args, "-f", valuesFile, "-n", nsName, "--wait", "--timeout=120s")
 	for k, v := range sets {
 		args = append(args, "--set", k+"="+v)
 	}
@@ -781,6 +801,8 @@ func doRedeployEPPWithFlowControl() {
 			"mt-merge-llm-d-async",
 			"saturation-llm-d-async",
 		}
+	} else if pubsubOnly {
+		processorDeployments = []string{"pubsub-llm-d-async"}
 	}
 	for _, deploy := range processorDeployments {
 		cmd := exec.Command("kubectl", "--kubeconfig", kindKubeconfig,

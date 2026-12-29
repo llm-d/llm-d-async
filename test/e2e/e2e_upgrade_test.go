@@ -25,9 +25,8 @@ const (
 	upgradeResultQueue  = "upgrade-result-list"
 	// Each vX.Y.Z tag of releaseRepo publishes the chart to publishedChart
 	// and the image to releaseImage, both under the tag's name.
-	releaseRepo    = "https://github.com/llm-d/llm-d-async"
-	publishedChart = "oci://ghcr.io/llm-d/charts/llm-d-async"
-	releaseImage   = "ghcr.io/llm-d/llm-d-async"
+	releaseRepo  = "https://github.com/llm-d/llm-d-async"
+	releaseImage = "ghcr.io/llm-d/llm-d-async"
 )
 
 // The single-replica processor goes from the previous release to the build

@@ -2,15 +2,14 @@ package server
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"net/http"
-	"os"
 	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/llm-d/llm-d-async/api"
+	"github.com/llm-d/llm-d-async/internal/feedback"
 	"github.com/llm-d/llm-d-async/internal/health"
 	"github.com/llm-d/llm-d-async/internal/logging"
 	uotel "github.com/llm-d/llm-d-async/internal/otel"
@@ -45,6 +44,9 @@ func NewRunner(opts *Options) *Runner {
 func (r *Runner) Run(ctx context.Context) (err error) {
 	opts := r.opts
 
+	if opts.Observability.OTelJSONLogs {
+		logging.UseOTelJSON(opts.LoggingOptions(), uotel.ServiceName())
+	}
 	logging.InitLogging(opts.LoggingOptions(), opts.Observability.Verbosity)
 	defer logging.Sync() //nolint:errcheck
 
@@ -127,7 +129,7 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 		return err
 	}
 
-	inferenceClient, err := initInferenceClient(opts.TLS, totalConcurrency, opts.Worker)
+	inferenceClient, err := initInferenceClient(opts.TLS, totalConcurrency, opts.Worker, setupLog)
 	if err != nil {
 		return err
 	}
@@ -146,6 +148,11 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 	dispatch := policy.MergeRequestChannels(flow.RequestChannels(), poolsMap)
 
 	poolGates := make(map[string]pipeline.Gate)
+	defer func() {
+		for _, gate := range poolGates {
+			metrics.RetireGateMetrics(gate)
+		}
+	}()
 	for poolID, pool := range poolsMap {
 		if pool.GateType != "" {
 			gate, err := gateFactory.CreateGate(pipeline.GateConfig{
@@ -153,7 +160,8 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 				GateParams: pool.GateParams,
 				// A pool gate covers every queue merged into the pool, so it has
 				// no single queue to name; pool_name alone identifies it.
-				Owner: pipeline.GateOwner{WorkerPoolID: poolID},
+				Owner:       pipeline.GateOwner{WorkerPoolID: poolID},
+				PoolWorkers: pool.Workers,
 			})
 			if err != nil {
 				return fmt.Errorf("failed to create pool gate for pool %q (type %q): %w", poolID, pool.GateType, err)
@@ -163,12 +171,22 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 			setupLog.Info("Created pool gate", "poolID", poolID, "gateType", pool.GateType, "gateParams", pool.GateParams)
 		}
 	}
+	workerPoolGates := make(map[string]pipeline.Gate, len(poolGates))
+	preClaimConsumer, _ := flow.(preClaimPoolGateConsumer)
+	for poolID, gate := range poolGates {
+		if rf, ok := gate.(*flowcontrol.ResponseFeedbackGate); ok && preClaimConsumer != nil && preClaimConsumer.RegisterPreClaimPoolGate(poolID, rf) {
+			workerPoolGates[poolID] = observeOnlyGate{obs: rf, isPaused: rf.IsPaused}
+			setupLog.Info("Registered pre-claim pool gate with transport", "poolID", poolID)
+		} else {
+			workerPoolGates[poolID] = gate
+		}
+	}
 
 	var wg sync.WaitGroup
 	for poolID, mergedChan := range dispatch.Channels {
 		pool := poolsMap[poolID]
 		workersCount := pool.Workers
-		poolGate := poolGates[poolID]
+		poolGate := workerPoolGates[poolID]
 
 		setupLog.Info("Spawning workers for pool", "poolID", poolID, "workers", workersCount, "hasGate", poolGate != nil)
 		for w := 1; w <= workersCount; w++ {
@@ -185,13 +203,14 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 
 	var queuesReloadDone <-chan struct{}
 	if watchEnabled {
-		queuesReloadDone = startQueuesConfigReload(ctx, opts.Transport.ConfigFile,
+		queuesReloadDone = startQueuesConfigReload(ctx, opts.Transport,
 			opts.Transport.ConfigWatchInterval, sortedSetConfig,
 			reconfigurer, dynamicPolicy, poolsMap, setupLog)
 	}
 
+	poolScaling := poolDeadlineScaling(opts, flow, poolsMap, setupLog)
 	if reporter, ok := flow.(pipeline.BacklogReporter); ok && opts.Transport.BacklogPollInterval > 0 {
-		go pollBacklog(ctx, reporter, opts.Transport.BacklogPollInterval)
+		go pollBacklog(ctx, reporter, opts.Transport.BacklogPollInterval, poolScaling)
 	} else if !ok {
 		setupLog.Info("Selected flow does not support broker backlog metrics", "transport", opts.effectiveTransportType())
 	}
@@ -247,6 +266,11 @@ func loadWorkerPools(workerConfig WorkerConfig, setupLog logr.Logger) (poolsMap 
 
 	poolsMap = make(map[string]pipeline.WorkerPoolConfig)
 	for _, p := range pools {
+		if p.DeadlineScaling != nil {
+			if err := deadlinescaling.Config(*p.DeadlineScaling).Validate(); err != nil {
+				return nil, -1, fmt.Errorf("pool %q: %w", p.ID, err)
+			}
+		}
 		if p.Workers <= 0 {
 			p.Workers = workerConfig.Concurrency
 		}
@@ -300,6 +324,10 @@ func loadFlow(ctx context.Context, opts *Options, gateFactory *flowcontrol.GateF
 	if err != nil {
 		return nil, nil, err
 	}
+	tlsMinVersion, err := parseTLSMinVersion(opts.TLS.MinVersion)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	switch transportType {
 	case "redis-pubsub":
@@ -307,6 +335,7 @@ func loadFlow(ctx context.Context, opts *Options, gateFactory *flowcontrol.GateF
 		if err != nil {
 			return nil, nil, err
 		}
+		cfg.TLSMinVersion = tlsMinVersion
 		flow, err := redis.NewRedisMQFlow(*cfg, workerPools)
 		return flow, nil, err
 	case "redis-sortedset":
@@ -314,6 +343,7 @@ func loadFlow(ctx context.Context, opts *Options, gateFactory *flowcontrol.GateF
 		if err != nil {
 			return nil, nil, err
 		}
+		cfg.TLSMinVersion = tlsMinVersion
 		flow, err := redis.NewRedisSortedSetFlow(*cfg, workerPools, gateFactory)
 		return flow, cfg, err
 	case "sql":
@@ -321,6 +351,7 @@ func loadFlow(ctx context.Context, opts *Options, gateFactory *flowcontrol.GateF
 		if err != nil {
 			return nil, nil, err
 		}
+		cfg.TLSMinVersion = tlsMinVersion
 		flow, err := sqlflow.New(ctx, *cfg, workerPools, gateFactory)
 		return flow, nil, err
 	case "gcp-pubsub":
@@ -385,19 +416,16 @@ func metricsServerOptions(serverCfg ServerConfig) metricsserver.Options {
 	return opts
 }
 
-func initInferenceClient(tlsCfg TLSConfig, totalConcurrency int, worker WorkerConfig) (*asyncworker.HTTPInferenceClient, error) {
-	tlsConfig, err := buildTLSConfig(tlsCfg)
+func initInferenceClient(tlsCfg TLSConfig, totalConcurrency int, worker WorkerConfig, logger logr.Logger) (*asyncworker.HTTPInferenceClient, error) {
+	transport, err := newReloadingTLSRoundTripper(tlsCfg, totalConcurrency, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build TLS configuration: %w", err)
 	}
+	return newHTTPInferenceClient(transport, worker), nil
+}
 
-	inferenceTransport := &http.Transport{
-		MaxIdleConns:        totalConcurrency,
-		MaxIdleConnsPerHost: totalConcurrency,
-		IdleConnTimeout:     90 * time.Second,
-		TLSClientConfig:     tlsConfig,
-	}
-	inferenceHTTPClient := &http.Client{Transport: otelhttp.NewTransport(inferenceTransport,
+func newHTTPInferenceClient(transport http.RoundTripper, worker WorkerConfig) *asyncworker.HTTPInferenceClient {
+	inferenceHTTPClient := &http.Client{Transport: otelhttp.NewTransport(transport,
 		otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
 			return "http-request"
 		}),
@@ -405,7 +433,7 @@ func initInferenceClient(tlsCfg TLSConfig, totalConcurrency int, worker WorkerCo
 	return asyncworker.NewHTTPInferenceClient(inferenceHTTPClient,
 		asyncworker.WithResultHeaderPrefixes(worker.ResultHeaderPrefixes...),
 		asyncworker.WithMaxResponseBytes(worker.MaxResponseBytes),
-	), nil
+	)
 }
 
 func loadTransforms(ctx context.Context, configFile string, setupLog logr.Logger) (*transform.Chain, error) {
@@ -447,50 +475,42 @@ func newGateFactory(cfg PrometheusConfig, logger logr.Logger) (*flowcontrol.Gate
 		WithLogger(logger), nil
 }
 
-func buildTLSConfig(cfg TLSConfig) (*tls.Config, error) {
-	if cfg.CACert == "" && cfg.Cert == "" && cfg.Key == "" && !cfg.InsecureSkipVerify {
-		return nil, nil
-	}
-
-	if (cfg.Cert != "") != (cfg.Key != "") {
-		return nil, fmt.Errorf("both --tls-cert and --tls-key must be provided together")
-	}
-
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12} //nolint:gosec
-
-	if cfg.InsecureSkipVerify {
-		// #nosec G402 -- explicitly requested by the server TLS setting
-		tlsConfig.InsecureSkipVerify = true //nolint:gosec
-	}
-
-	if cfg.CACert != "" {
-		caCert, err := os.ReadFile(cfg.CACert) // #nosec G304 -- path from trusted CLI flag
-		if err != nil {
-			return nil, fmt.Errorf("failed to read CA certificate file %s: %w", cfg.CACert, err)
-		}
-		caCertPool, err := x509.SystemCertPool()
-		if err != nil {
-			caCertPool = x509.NewCertPool()
-		}
-		if !caCertPool.AppendCertsFromPEM(caCert) {
-			return nil, fmt.Errorf("no valid certificates found in %s", cfg.CACert)
-		}
-		tlsConfig.RootCAs = caCertPool
-	}
-
-	if cfg.Cert != "" && cfg.Key != "" {
-		cert, err := tls.LoadX509KeyPair(cfg.Cert, cfg.Key)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load client certificate key pair: %w", err)
-		}
-		tlsConfig.Certificates = []tls.Certificate{cert}
-	}
-
-	return tlsConfig, nil
+// preClaimPoolGateConsumer is a flow that can evaluate a worker-pool gate
+// before claiming messages from the broker, avoiding lease/requeue churn.
+type preClaimPoolGateConsumer interface {
+	RegisterPreClaimPoolGate(poolID string, gate pipeline.Gate) bool
 }
 
-// deadlineScalingSource is a flow whose queues can carry deadline_scaling
-// settings.
+var _ preClaimPoolGateConsumer = (*redis.RedisSortedSetFlow)(nil)
+
+// observeOnlyGate forwards worker-side dispatch outcomes to a pool gate whose
+// admission runs pre-claim in the transport, and refuses already-buffered
+// messages while their band is actively paused.
+type observeOnlyGate struct {
+	obs      feedback.Observer
+	isPaused func(*api.InternalRequest) bool
+}
+
+var (
+	_ pipeline.Gate     = observeOnlyGate{}
+	_ feedback.Observer = observeOnlyGate{}
+)
+
+func (observeOnlyGate) Budget(context.Context) float64 { return 1.0 }
+
+func (g observeOnlyGate) Apply(_ context.Context, msg *api.InternalRequest, _ *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	if g.isPaused != nil && g.isPaused(msg) {
+		return pipeline.Refuse().WithReason(metrics.ReasonGateClosed), nil
+	}
+	return pipeline.Continue(), nil
+}
+
+func (g observeOnlyGate) ObserveOutcome(msg *api.InternalRequest, sentAt time.Time, out feedback.DispatchOutcome) {
+	g.obs.ObserveOutcome(msg, sentAt, out)
+}
+
+// deadlineScalingSource is a flow that reports per-item deadlines, and whose
+// queues can carry deadline_scaling settings.
 type deadlineScalingSource interface {
 	DeadlineScaling(queueID string) (deadlinescaling.Config, bool)
 }
@@ -500,7 +520,32 @@ var (
 	_ deadlineScalingSource = (*sqlflow.Flow)(nil)
 )
 
-func pollBacklog(ctx context.Context, reporter pipeline.BacklogReporter, interval time.Duration) {
+// poolDeadlineScaling returns the deadline_scaling settings of the pools that
+// the poller can publish the pool gauge for. That is none when flow doesn't
+// report per-item deadlines, where a pool without queues would read 0, or when
+// polling is off; it then warns about each pool that has settings.
+func poolDeadlineScaling(opts *Options, flow pipeline.Flow, pools map[string]pipeline.WorkerPoolConfig, logger logr.Logger) map[string]deadlinescaling.Config {
+	_, supported := flow.(deadlineScalingSource)
+	scaling := make(map[string]deadlinescaling.Config)
+	for id, p := range pools {
+		switch {
+		case p.DeadlineScaling == nil:
+		case !supported:
+			logger.Info("Pool deadline_scaling ignored because the transport can't report per-item deadlines. Use redis-sortedset or sql.",
+				"poolID", id, "transport", opts.effectiveTransportType())
+		case opts.Transport.BacklogPollInterval <= 0:
+			logger.Info("Pool deadline_scaling ignored because backlog polling is off",
+				"poolID", id, "flag", "--metrics-backlog-poll-interval")
+		default:
+			scaling[id] = deadlinescaling.Config(*p.DeadlineScaling)
+		}
+	}
+	return scaling
+}
+
+// pollBacklog publishes each queue's broker backlog every interval and, for
+// each pool in pools, the replicas the pool needs for all its queues' deadlines.
+func pollBacklog(ctx context.Context, reporter pipeline.BacklogReporter, interval time.Duration, pools map[string]deadlinescaling.Config) {
 	logger := ctrl.Log.WithName("backlog-poller")
 	scaling, _ := reporter.(deadlineScalingSource)
 	buckets := metrics.DeadlineProximityBuckets()
@@ -517,10 +562,20 @@ func pollBacklog(ctx context.Context, reporter pipeline.BacklogReporter, interva
 			logger.V(logging.DEFAULT).Error(err, "Failed to poll broker backlog")
 		}
 		current := make(map[queueLabels]struct{}, len(stats))
+		// A pool's work is summed across its queues before the division, so
+		// queues that share its deployment aren't each counted in full. A pool
+		// with a queue that has no deadline counts this poll is left out: a
+		// partial sum would undercount.
+		poolWork := make(map[string][]float64, len(pools))
+		poolPartial := make(map[string]bool)
 		for _, s := range stats {
 			current[queueLabels{id: s.QueueID, name: s.QueueName, pool: s.PoolName}] = struct{}{}
 			metrics.SetBrokerBacklog(s.QueueID, s.QueueName, s.PoolName, float64(s.Depth))
 			metrics.SetBrokerBacklogSourceAvailable(s.QueueID, s.QueueName, s.PoolName, s.SourceAvailable)
+			pool, pooled := pools[s.PoolName]
+			if pooled && (s.ExpiringCounts == nil || s.ExpiringCountsFailed) {
+				poolPartial[s.PoolName] = true
+			}
 			// Nil counts mean the broker cannot report per-item deadlines
 			// (e.g. Cloud Pub/Sub); emit nothing for it. When present they are
 			// exact cumulative bucket counts, zeroed on a failed read so the
@@ -531,9 +586,14 @@ func pollBacklog(ctx context.Context, reporter pipeline.BacklogReporter, interva
 					counts = append(counts, ec.Count)
 				}
 				metrics.SetDeadlineProximity(s.QueueID, s.QueueName, s.PoolName, counts)
+				var queueCfg deadlinescaling.Config
+				queueScaled := false
 				if scaling != nil {
-					if cfg, ok := scaling.DeadlineScaling(s.QueueID); ok && !s.ExpiringCountsFailed {
-						metrics.SetDeadlineRequiredReplicas(s.QueueID, s.QueueName, cfg.RequiredReplicas(buckets, counts))
+					queueCfg, queueScaled = scaling.DeadlineScaling(s.QueueID)
+					if queueScaled && !s.ExpiringCountsFailed {
+						work := make([]float64, len(buckets))
+						deadlinescaling.AddWork(work, buckets, counts, queueCfg.ThroughputRPS)
+						metrics.SetDeadlineRequiredReplicas(s.QueueID, s.QueueName, queueCfg.RequiredReplicas(buckets, work))
 					} else {
 						// The queue has none, a reload removed them, or the read
 						// failed: no series, so the autoscaler's fallback applies
@@ -541,6 +601,29 @@ func pollBacklog(ctx context.Context, reporter pipeline.BacklogReporter, interva
 						metrics.RemoveDeadlineRequiredReplicas(s.QueueID, s.QueueName)
 					}
 				}
+				if pooled && !s.ExpiringCountsFailed {
+					rps := pool.ThroughputRPS
+					if queueScaled {
+						rps = queueCfg.ThroughputRPS
+					}
+					if poolWork[s.PoolName] == nil {
+						poolWork[s.PoolName] = make([]float64, len(buckets))
+					}
+					deadlinescaling.AddWork(poolWork[s.PoolName], buckets, counts, rps)
+				}
+			}
+		}
+		for name, cfg := range pools {
+			work, ok := poolWork[name]
+			switch {
+			case ok && !poolPartial[name]:
+				metrics.SetPoolDeadlineRequiredReplicas(name, cfg.RequiredReplicas(buckets, work))
+			case !ok && !poolPartial[name] && err == nil:
+				// The read succeeded and the pool has no queues, e.g. after a
+				// reload removed the last one: nothing is due.
+				metrics.SetPoolDeadlineRequiredReplicas(name, 0)
+			default:
+				metrics.RemovePoolDeadlineRequiredReplicas(name)
 			}
 		}
 		if err == nil {

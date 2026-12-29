@@ -125,6 +125,10 @@ type GateConfig struct {
 
 	// Owner is set by the caller of CreateGate, not deserialized from config.
 	Owner GateOwner `json:"-"`
+
+	// PoolWorkers is the owning worker pool's configured concurrency, populated
+	// for pool-level gates so gates can default their window ceiling to pool size.
+	PoolWorkers int `json:"-"`
 }
 
 // GateFactory defines the interface for creating Gate instances.

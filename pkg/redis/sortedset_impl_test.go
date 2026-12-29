@@ -3,8 +3,10 @@ package redis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -540,6 +542,7 @@ func TestSortedSetFlow_RetryBackoff(t *testing.T) {
 		batchSize:    10,
 		gate:         noopGate(),
 	}
+	registerTestClaim(ctx, flow, queue, "retry-1", "")
 
 	go flow.retryWorker(ctx)
 
@@ -613,6 +616,7 @@ func TestSortedSetFlow_RetryReleasesReservation(t *testing.T) {
 	defer cancel()
 
 	const reqID = "retry-release-1"
+	const deliveryToken uint64 = 7
 	queue := "retry-release-queue"
 
 	flow := &RedisSortedSetFlow{
@@ -623,10 +627,10 @@ func TestSortedSetFlow_RetryReleasesReservation(t *testing.T) {
 		gate:         noopGate(),
 	}
 
-	// Simulate a dispatched request holding a gate reservation (as the dequeue
-	// loop stores after gate.Apply).
+	// Simulate a dispatched request holding a gate reservation (as dispatch
+	// stores it under the request's DeliveryToken).
 	releasedCh := make(chan struct{}, 1)
-	flow.activeReleases.Store(reqID, []pipeline.GateReleaseFunc{
+	flow.activeReleases.Store(deliveryToken, []pipeline.GateReleaseFunc{
 		func() { releasedCh <- struct{}{} },
 	})
 
@@ -635,7 +639,7 @@ func TestSortedSetFlow_RetryReleasesReservation(t *testing.T) {
 	flow.retryChannel <- pipeline.RetryMessage{
 		EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{
 			InternalRequest: api.NewInternalRequest(
-				api.InternalRouting{RetryCount: 1, RequestQueueName: queue},
+				api.InternalRouting{RetryCount: 1, RequestQueueName: queue, DeliveryToken: deliveryToken},
 				&api.RequestMessage{ID: reqID, Created: time.Now().Unix(), Deadline: 9999999999},
 			),
 		},
@@ -649,7 +653,7 @@ func TestSortedSetFlow_RetryReleasesReservation(t *testing.T) {
 		t.Fatal("retry did not release the queue-gate reservation (#311 leak)")
 	}
 
-	if _, held := flow.activeReleases.Load(reqID); held {
+	if _, held := flow.activeReleases.Load(deliveryToken); held {
 		t.Error("reservation still present in activeReleases after retry")
 	}
 }
@@ -1347,6 +1351,10 @@ func TestSortedSetFlow_RetryWorkerDrainsOnShutdown(t *testing.T) {
 		gate:         noopGate(),
 	}
 
+	for i := 0; i < totalMessages; i++ {
+		registerTestClaim(ctx, flow, queue, "drain-"+strconv.Itoa(i), "")
+	}
+
 	workerCtx, workerCancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -1403,7 +1411,9 @@ func TestSortedSetFlow_RetryBatchAfterFailure(t *testing.T) {
 		gate:         noopGate(),
 	}
 
-	// Inject an error so the first pipeline flush fails.
+	registerTestClaim(ctx, flow, queue, "retry-batch-msg", "")
+
+	// Inject an error so the first attempt to park the retry fails.
 	s.SetError("READONLY simulated failure")
 	go flow.retryWorker(ctx)
 
@@ -1590,6 +1600,211 @@ func TestSortedSetFlow_RetrySustainedOutage_DropsClaimHandle(t *testing.T) {
 	claimedExists, _ := rdb.HExists(ctx, keys.claimed, retryClaimID).Result()
 	if claimedExists {
 		t.Fatal("expected claimed hash entry to be removed after reclaim")
+	}
+}
+
+// TestSortedSetFlow_RetryParkedOnlyByTheClaimOwner is a regression test for
+// #625: a worker whose lease lapsed must not park a retry, or the request is
+// dispatched once more after the reclaimer redelivered it. Worker A dispatches
+// the request through the dequeue loop. In the lapse cases its lease expires
+// and the reclaimer returns the request to the queue, where worker B may take
+// it. A's copy then ends with a retryable error, the retry mover runs, and A
+// polls the queue again.
+func TestSortedSetFlow_RetryParkedOnlyByTheClaimOwner(t *testing.T) {
+	cases := []struct {
+		name           string
+		lapse          bool // A's lease expires and the reclaimer runs
+		takenOver      bool // B claims and dispatches the redelivered request
+		heartbeatFirst bool // A's heartbeater runs before the retry
+		wantParked     int64
+	}{
+		{name: "owner keeps the claim", wantParked: 1},
+		{name: "claim taken over by another worker", lapse: true, takenOver: true},
+		{name: "claim taken over and heartbeat ran first", lapse: true, takenOver: true, heartbeatFirst: true},
+		{name: "claim reclaimed and redelivery still queued", lapse: true},
+	}
+	for i, tc := range slices.Concat(cases, cases) {
+		// In cluster mode the retry set is in another slot than the claim.
+		clusterKeys := i >= len(cases)
+		t.Run(fmt.Sprintf("%s/cluster=%t", tc.name, clusterKeys), func(t *testing.T) {
+			_, rdb, ctx, a := newClaimTestFlow(t)
+			a.claimLeaseTTL, a.clusterKeys = time.Hour, clusterKeys
+			b := &RedisSortedSetFlow{rdb: rdb, batchSize: 10, claimLeaseTTL: time.Hour, clusterKeys: clusterKeys, queues: a.queues, queueOrder: a.queueOrder}
+			claimID := claimKey("r1", "gen-1")
+
+			ir := api.NewInternalRequest(api.InternalRouting{RequestQueueName: "q", RequestToken: "gen-1"}, &api.RequestMessage{
+				ID:       "r1",
+				Created:  time.Now().Unix(),
+				Deadline: testDeadline,
+				Payload:  testPayload(map[string]any{"model": "m", "prompt": "p"}),
+			})
+			raw, err := json.Marshal(ir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rdb.ZAdd(ctx, "q", redis.Z{Score: testScore, Member: string(raw)}).Err(); err != nil {
+				t.Fatal(err)
+			}
+			toA := make(chan *api.InternalRequest, 4)
+			toB := make(chan *api.InternalRequest, 4)
+
+			a.processMessages(ctx, toA, "q", "q", noopGate(), logr.Discard())
+			if len(toA) != 1 {
+				t.Fatalf("A dispatched %d requests, want 1", len(toA))
+			}
+			sent := <-toA
+
+			if tc.lapse {
+				if err := rdb.ZAdd(ctx, newClaimKeys("q", clusterKeys).idx, redis.Z{Score: 1, Member: claimID}).Err(); err != nil {
+					t.Fatal(err)
+				}
+				if released, err := b.reclaimExpiredClaims(ctx); released != 1 || err != nil {
+					t.Fatalf("reclaim: released=%d err=%v, want 1", released, err)
+				}
+			}
+			if tc.takenOver {
+				b.processMessages(ctx, toB, "q", "q", noopGate(), logr.Discard())
+				if len(toB) != 1 {
+					t.Fatalf("B dispatched %d requests, want 1", len(toB))
+				}
+			}
+			if tc.heartbeatFirst {
+				a.heartbeatClaims(ctx)
+				if _, held := a.claimTokens.Load(claimID); held {
+					t.Fatal("A's heartbeat kept the handle of a claim B owns")
+				}
+			}
+
+			// A's copy ends with a retryable error.
+			a.flushRetryBatch(ctx, []pipeline.RetryMessage{{EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{InternalRequest: sent}}})
+			if parked, _ := rdb.ZCard(ctx, a.retryQueue()).Result(); parked != tc.wantParked {
+				t.Errorf("parked retries = %d, want %d", parked, tc.wantParked)
+			}
+			if _, held := a.claimTokens.Load(claimID); held != (tc.wantParked == 1) {
+				t.Errorf("handle held = %t, want it only with a parked retry", held)
+			}
+
+			// The mover re-enters a due retry, then A polls the queue again.
+			moverCtx, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+			a.retryMover(moverCtx)
+			stop()
+			a.processMessages(ctx, toA, "q", "q", noopGate(), logr.Discard())
+
+			if dispatches := 1 + len(toB) + len(toA); dispatches != 2 {
+				t.Fatalf("request dispatched %d times, want 2", dispatches)
+			}
+		})
+	}
+}
+
+// retryFor claims a request on "q" and returns the message of its failed send.
+func retryFor(t *testing.T, flow *RedisSortedSetFlow, id string) pipeline.RetryMessage {
+	t.Helper()
+	ir, member := claimEnvelope(t, id, testDeadline)
+	flow.rdb.ZAdd(t.Context(), "q", redis.Z{Score: testScore, Member: member})
+	if _, ok, err := flow.claimRequest(t.Context(), "q", ir, member, float64(testDeadline)); !ok || err != nil {
+		t.Fatalf("claim %q: ok=%v err=%v", id, ok, err)
+	}
+	return pipeline.RetryMessage{EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{InternalRequest: ir}}
+}
+
+// takeOver makes another worker the owner of the request's claim.
+func takeOver(t *testing.T, flow *RedisSortedSetFlow, rdb *redis.Client, msg pipeline.RetryMessage) {
+	t.Helper()
+	id := claimKey(msg.PublicRequest.ReqID(), msg.RequestToken)
+	if err := rdb.HSet(context.Background(), newClaimKeys("q", flow.clusterKeys).owners, id, "other-owner").Err(); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestSortedSetFlow_RetryBatchParksOnlyOwnedRequests(t *testing.T) {
+	for _, clusterKeys := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster=%t", clusterKeys), func(t *testing.T) {
+			_, rdb, ctx, flow := newClaimTestFlow(t)
+			flow.clusterKeys = clusterKeys
+			owned, lost, last := retryFor(t, flow, "owned"), retryFor(t, flow, "lost"), retryFor(t, flow, "last")
+			takeOver(t, flow, rdb, lost)
+
+			flow.flushRetryBatch(ctx, []pipeline.RetryMessage{owned, lost, last})
+			if parked, _ := rdb.ZCard(ctx, flow.retryQueue()).Result(); parked != 2 {
+				t.Errorf("parked retries = %d, want 2", parked)
+			}
+			for _, msg := range []pipeline.RetryMessage{owned, lost, last} {
+				id := msg.PublicRequest.ReqID()
+				if _, held := flow.claimTokens.Load(claimKey(id, msg.RequestToken)); held != (id != "lost") {
+					t.Errorf("handle of %q held = %t", id, held)
+				}
+			}
+		})
+	}
+}
+
+// failOneZAddHook runs onFail and fails the first ZADD command.
+type failOneZAddHook struct {
+	holdOneScriptHook
+	onFail func()
+	failed bool
+}
+
+func (h *failOneZAddHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "zadd" && !h.failed {
+			h.failed = true
+			h.onFail()
+			return errors.New("simulated failure")
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// The retry set is in another slot, so the claim is renewed before the retry is
+// parked. If parking fails, the next attempt has to check the owner again.
+func TestClusterKeys_RetryChecksTheOwnerOnEveryAttempt(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lost=%t", lost), func(t *testing.T) {
+			s, _, ctx, flow := newClaimTestFlow(t)
+			flow.clusterKeys = true
+			msg := retryFor(t, flow, "c1")
+			other := redis.NewClient(&redis.Options{Addr: s.Addr()})
+			defer other.Close() // nolint:errcheck
+			flow.rdb.AddHook(&failOneZAddHook{onFail: func() {
+				if lost {
+					takeOver(t, flow, other, msg)
+				}
+			}})
+
+			flow.flushRetryBatch(ctx, []pipeline.RetryMessage{msg})
+			if parked, _ := other.ZCard(ctx, flow.retryQueue()).Result(); (parked == 1) == lost {
+				t.Errorf("parked retries = %d with the claim lost = %t", parked, lost)
+			}
+		})
+	}
+}
+
+// This instance claims the request again while the retry of its earlier claim
+// is on its way to Redis. The retry is refused and the new claim keeps its handle.
+func TestClusterKeys_RefusedRetryKeepsTheHandleOfANewClaim(t *testing.T) {
+	_, rdb, ctx, flow := newClaimTestFlow(t)
+	flow.clusterKeys = true
+	msg := retryFor(t, flow, "c1")
+	hook := &holdOneScriptHook{armed: make(chan struct{}, 1), entered: make(chan struct{}), release: make(chan struct{})}
+	rdb.AddHook(hook)
+	hook.armed <- struct{}{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		flow.flushRetryBatch(ctx, []pipeline.RetryMessage{msg})
+	}()
+	<-hook.entered
+	retryFor(t, flow, "c1")
+	close(hook.release)
+	<-done
+
+	if parked, _ := rdb.ZCard(ctx, flow.retryQueue()).Result(); parked != 0 {
+		t.Errorf("parked retries = %d, want 0", parked)
+	}
+	if _, held := flow.claimTokens.Load(claimKey("c1", msg.RequestToken)); !held {
+		t.Error("the refused retry deleted the handle of the new claim")
 	}
 }
 
@@ -2071,6 +2286,7 @@ func TestNewRedisSortedSetFlow_RetryFallsBackToFirstQueue(t *testing.T) {
 		},
 		BackoffDurationSeconds: 0,
 	}
+	registerTestClaim(context.Background(), flow, primaryQueue, "retry-no-queue", "")
 
 	flow.flushRetryBatch(context.Background(), []pipeline.RetryMessage{retryMsg})
 
@@ -2400,5 +2616,339 @@ func TestRedisSortedSetFlowShutdownClosesClient(t *testing.T) {
 	flow.Shutdown()
 	if err := flow.rdb.Ping(context.Background()).Err(); err == nil {
 		t.Fatal("Redis client remained usable after flow shutdown")
+	}
+}
+
+type stubPreClaimPoolGate struct {
+	mu       sync.Mutex
+	inFlight int
+	limit    int
+}
+
+var _ pipeline.Gate = (*stubPreClaimPoolGate)(nil)
+
+func (g *stubPreClaimPoolGate) Budget(context.Context) float64 { return 1.0 }
+func (g *stubPreClaimPoolGate) Apply(_ context.Context, _ *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inFlight >= g.limit {
+		return pipeline.Refuse().WithReason(metrics.ReasonGateClosed), nil
+	}
+	g.inFlight++
+	if releases != nil {
+		*releases = append(*releases, func() {
+			g.mu.Lock()
+			if g.inFlight > 0 {
+				g.inFlight--
+			}
+			g.mu.Unlock()
+		})
+	}
+	return pipeline.Continue(), nil
+}
+
+type stubCountingQueueGate struct {
+	mu         sync.Mutex
+	acquired   int
+	released   int
+	releasedCh chan struct{}
+}
+
+var _ pipeline.Gate = (*stubCountingQueueGate)(nil)
+
+func (g *stubCountingQueueGate) Budget(context.Context) float64 { return 1.0 }
+func (g *stubCountingQueueGate) Apply(_ context.Context, _ *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	g.mu.Lock()
+	g.acquired++
+	g.mu.Unlock()
+	if releases != nil {
+		*releases = append(*releases, func() {
+			g.mu.Lock()
+			g.released++
+			g.mu.Unlock()
+			if g.releasedCh != nil {
+				select {
+				case g.releasedCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+	}
+	return pipeline.Continue(), nil
+}
+
+func TestSortedSetFlow_PreClaimPoolGateRollsBackQueueGateAndWakes(t *testing.T) {
+	server, rdb, ctx, cancel := setupTest(t)
+	defer server.Close()
+	defer rdb.Close() // nolint:errcheck
+	defer cancel()
+
+	cfg := SortedSetConfig{
+		URL:            "redis://" + server.Addr(),
+		PollIntervalMs: 1500, // Long enough to distinguish wake-on-release from periodic polling.
+		BatchSize:      4,
+		Queues: []SortedSetQueueConfig{{
+			ID:           "q1",
+			QueueName:    "preclaim-req",
+			WorkerPoolID: "pool-a",
+			IGWBaseURL:   "http://gateway",
+		}},
+	}
+	cfg.ApplyDefaults()
+
+	flow, err := NewRedisSortedSetFlow(cfg, []pipeline.WorkerPoolConfig{{ID: "pool-a", Workers: 4}}, nil)
+	if err != nil {
+		t.Fatalf("create flow: %v", err)
+	}
+	t.Cleanup(func() {
+		flow.StopConsuming()
+		flow.Shutdown()
+	})
+
+	qGate := &stubCountingQueueGate{releasedCh: make(chan struct{}, 4)}
+	flow.queues["q1"].data.gate = qGate
+
+	poolGate := &stubPreClaimPoolGate{limit: 1}
+	if flow.RegisterPreClaimPoolGate("", poolGate) || flow.RegisterPreClaimPoolGate("pool-a", nil) {
+		t.Fatal("expected empty poolID or nil gate to be rejected")
+	}
+	if !flow.RegisterPreClaimPoolGate("pool-a", poolGate) {
+		t.Fatal("expected valid pool gate registration to succeed")
+	}
+
+	for _, id := range []string{"m1", "m2", "m3"} {
+		msg := api.RequestMessage{
+			ID:       id,
+			Created:  time.Now().Unix(),
+			Deadline: time.Now().Add(time.Minute).Unix(),
+			Payload:  testPayload(map[string]any{"model": "test"}),
+		}
+		if err := rdb.ZAdd(ctx, "preclaim-req", redis.Z{Score: float64(msg.Deadline), Member: envelopeJSON(msg)}).Err(); err != nil {
+			t.Fatalf("zadd %s: %v", id, err)
+		}
+	}
+
+	flow.Start(ctx)
+	reqCh := flow.RequestChannels()[0].Channel
+
+	var first *api.InternalRequest
+	select {
+	case first = <-reqCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for first message")
+	}
+
+	// Remaining messages in the batch (m2, m3) are refused pre-claim after first dispatches,
+	// immediately rolling back the queue gate without claiming from Redis.
+	for range 2 {
+		select {
+		case <-qGate.releasedCh:
+		case <-time.After(1 * time.Second):
+			t.Fatal("timeout waiting for pre-claim queue gate rollback")
+		}
+	}
+	qGate.mu.Lock()
+	acquired, released := qGate.acquired, qGate.released
+	qGate.mu.Unlock()
+	if acquired != 3 || released != 2 {
+		t.Fatalf("queue gate rollback mismatch: acquired=%d released=%d, want 3/2", acquired, released)
+	}
+	if depth, _ := rdb.ZCard(ctx, "preclaim-req").Result(); depth != 2 {
+		t.Fatalf("expected 2 unclaimed messages remaining in Redis, got %d", depth)
+	}
+
+	// Completing first message releases the pre-claim slot and wakes the queue well before 1500ms pollInterval.
+	flow.ResultChannel() <- api.NewHTTPResult(first.PublicRequest, first.InternalRouting, 200, []byte(`{}`))
+
+	var second *api.InternalRequest
+	select {
+	case second = <-reqCh:
+		if second.PublicRequest.ReqID() == first.PublicRequest.ReqID() {
+			t.Fatalf("expected distinct second message, got %s", second.PublicRequest.ReqID())
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timeout waiting for wake-on-result dispatch of second message")
+	}
+
+	// Retrying second message with future backoff also releases the slot and wakes the queue for m3.
+	flow.RetryChannel() <- pipeline.RetryMessage{
+		EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{InternalRequest: second},
+		BackoffDurationSeconds:   30,
+	}
+
+	select {
+	case third := <-reqCh:
+		if third.PublicRequest.ReqID() == first.PublicRequest.ReqID() || third.PublicRequest.ReqID() == second.PublicRequest.ReqID() {
+			t.Fatalf("expected distinct third message on wake-on-retry, got %s", third.PublicRequest.ReqID())
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timeout waiting for wake-on-retry dispatch of third message")
+	}
+}
+
+type stubScopedClassifyingGate struct {
+	limit   int
+	used    map[string]int
+	applied int
+}
+
+var (
+	_ pipeline.Gate            = (*stubScopedClassifyingGate)(nil)
+	_ classificationScopedGate = (*stubScopedClassifyingGate)(nil)
+)
+
+func (*stubScopedClassifyingGate) Budget(context.Context) float64 { return 1.0 }
+func (*stubScopedClassifyingGate) ClassificationScope(msg *api.InternalRequest) string {
+	val, ok := msg.PublicRequest.ReqMetadata()["team"]
+	if !ok {
+		return "0"
+	}
+	return "1:" + val
+}
+func (g *stubScopedClassifyingGate) Apply(_ context.Context, msg *api.InternalRequest, _ *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	g.applied++
+	team := msg.PublicRequest.ReqMetadata()["team"]
+	if g.used == nil {
+		g.used = make(map[string]int)
+	}
+	if g.used[team] >= g.limit {
+		msg.SetClassification(api.ClassificationOverflow)
+	} else {
+		g.used[team]++
+		msg.SetClassification(api.ClassificationReserved)
+	}
+	return pipeline.Continue(), nil
+}
+
+type stubBandPoolGate struct {
+	allow func(band string) bool
+}
+
+var (
+	_ pipeline.Gate = (*stubBandPoolGate)(nil)
+	_ bandKeyedGate = (*stubBandPoolGate)(nil)
+)
+
+func (*stubBandPoolGate) Budget(context.Context) float64 { return 1.0 }
+func (*stubBandPoolGate) BandKey(msg *api.InternalRequest) string {
+	cls := string(msg.GetClassification())
+	if cls == "" {
+		cls = "default"
+	}
+	tier := msg.Labels["tier"]
+	if tier == "" {
+		tier = "default"
+	}
+	return cls + ":" + tier
+}
+func (g *stubBandPoolGate) Apply(_ context.Context, msg *api.InternalRequest, _ *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	if !g.allow(g.BandKey(msg)) {
+		return pipeline.Refuse().WithReason(metrics.ReasonGateClosed), nil
+	}
+	return pipeline.Continue(), nil
+}
+
+type countingCancellationChecker struct {
+	calls int
+}
+
+var _ api.CancellationChecker = (*countingCancellationChecker)(nil)
+
+func (c *countingCancellationChecker) IsCancelled(context.Context, string, string) (bool, error) {
+	c.calls++
+	return false, nil
+}
+
+func TestSortedSetFlow_PreClaimPoolGateSkipsRefusedScopeInPass(t *testing.T) {
+	server, rdb, ctx, cancel := setupTest(t)
+	defer server.Close()
+	defer rdb.Close() // nolint:errcheck
+	defer cancel()
+
+	checker := &countingCancellationChecker{}
+	qCfg := SortedSetQueueConfig{
+		ID:           "q-dedup",
+		QueueName:    "dedup-req",
+		WorkerPoolID: "pool-dedup",
+		IGWBaseURL:   "http://gateway",
+		Labels:       map[string]string{"tier": "batch"},
+	}
+	cfg := SortedSetConfig{
+		URL:       "redis://" + server.Addr(),
+		BatchSize: 10,
+		Queues:    []SortedSetQueueConfig{qCfg},
+	}
+	cfg.ApplyDefaults()
+	flow, err := NewRedisSortedSetFlow(cfg, []pipeline.WorkerPoolConfig{{ID: "pool-dedup", Workers: 4}}, nil)
+	if err != nil {
+		t.Fatalf("create flow: %v", err)
+	}
+	t.Cleanup(func() { _ = flow.rdb.Close() })
+	flow.cancellationChecker = checker
+	flow.RegisterPreClaimPoolGate("pool-dedup", &stubBandPoolGate{
+		allow: func(band string) bool { return band == "reserved:batch" },
+	})
+
+	baseDeadline := time.Now().Add(time.Minute).Unix()
+	for i, item := range []struct{ id, team string }{
+		{"a1", "a"}, {"a2", "a"}, {"a3", "a"}, {"b1", "b"},
+	} {
+		msg := api.RequestMessage{
+			ID:       item.id,
+			Created:  time.Now().Unix(),
+			Deadline: baseDeadline + int64(i),
+			Metadata: map[string]string{"team": item.team},
+			Payload:  testPayload(map[string]any{"model": "test"}),
+		}
+		if err := rdb.ZAdd(ctx, "dedup-req", redis.Z{Score: float64(msg.Deadline), Member: envelopeJSON(msg)}).Err(); err != nil {
+			t.Fatalf("zadd %s: %v", item.id, err)
+		}
+	}
+
+	qGate := &stubScopedClassifyingGate{limit: 1}
+	msgCh := make(chan *api.InternalRequest, 4)
+	beforeClosed := testutil.ToFloat64(metrics.GateDecisions.WithLabelValues("q-dedup", "dedup-req", "pool-dedup", metrics.ReasonGateClosed))
+	flow.processMessagesWithConfig(ctx, msgCh, "dedup-req", "q-dedup", qGate, logr.Discard(), qCfg)
+
+	if len(msgCh) != 2 {
+		t.Fatalf("dispatched = %d, want 2 (a1, b1)", len(msgCh))
+	}
+	if checker.calls != 3 || qGate.applied != 3 {
+		t.Fatalf("cancelChecks=%d qGate.applied=%d, want 3/3 (a3 skipped)", checker.calls, qGate.applied)
+	}
+	afterClosed := testutil.ToFloat64(metrics.GateDecisions.WithLabelValues("q-dedup", "dedup-req", "pool-dedup", metrics.ReasonGateClosed))
+	if afterClosed-beforeClosed != 1 {
+		t.Fatalf("gate_closed delta = %v, want 1", afterClosed-beforeClosed)
+	}
+
+	// Non-classifying DispatchGateFunc (ConstOpenGate) also skips subsequent entries of a refused band.
+	checker.calls = 0
+	admitted := 0
+	flow.RegisterPreClaimPoolGate("pool-dedup", &stubBandPoolGate{
+		allow: func(string) bool {
+			admitted++
+			return admitted == 1
+		},
+	})
+	for i, id := range []string{"u1", "u2", "u3"} {
+		msg := api.RequestMessage{
+			ID:       id,
+			Created:  time.Now().Unix(),
+			Deadline: baseDeadline + 10 + int64(i),
+			Payload:  testPayload(map[string]any{"model": "test"}),
+		}
+		if err := rdb.ZAdd(ctx, "dedup-open", redis.Z{Score: float64(msg.Deadline), Member: envelopeJSON(msg)}).Err(); err != nil {
+			t.Fatalf("zadd %s: %v", id, err)
+		}
+	}
+	openCh := make(chan *api.InternalRequest, 4)
+	beforeOpen := testutil.ToFloat64(metrics.GateDecisions.WithLabelValues("q-dedup-open", "dedup-open", "pool-dedup", metrics.ReasonGateClosed))
+	flow.processMessagesWithConfig(ctx, openCh, "dedup-open", "q-dedup-open", pipeline.ConstOpenGate(), logr.Discard(), qCfg)
+	if len(openCh) != 1 || checker.calls != 2 {
+		t.Fatalf("open queue: dispatched=%d cancelChecks=%d, want 1/2 (u3 skipped)", len(openCh), checker.calls)
+	}
+	afterOpen := testutil.ToFloat64(metrics.GateDecisions.WithLabelValues("q-dedup-open", "dedup-open", "pool-dedup", metrics.ReasonGateClosed))
+	if afterOpen-beforeOpen != 1 {
+		t.Fatalf("open queue gate_closed delta = %v, want 1", afterOpen-beforeOpen)
 	}
 }

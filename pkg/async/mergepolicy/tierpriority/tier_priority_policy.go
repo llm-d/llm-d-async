@@ -448,7 +448,7 @@ func (p *TierPriorityPolicy) MergeRequestChannels(channels []pipeline.RequestCha
 				// lane_objectives, the lane objective stamped below
 				// overrides it.
 				if chMeta.InferenceObjective != "" {
-					headers["x-gateway-inference-objective"] = chMeta.InferenceObjective
+					headers[api.ObjectiveHeader] = chMeta.InferenceObjective
 				}
 				// Caller headers override the defaults above in any casing.
 				for k, v := range ir.PublicRequest.ReqHeaders() {

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"strings"
@@ -26,7 +27,10 @@ type TLSConfig struct {
 	Cert               string
 	Key                string
 	InsecureSkipVerify bool
+	MinVersion         string
 }
+
+const defaultTLSMinVersion = "1.3"
 
 type WorkerConfig struct {
 	Concurrency     int
@@ -41,9 +45,12 @@ type WorkerConfig struct {
 
 // TransportOptions groups the transport selection and configuration flags.
 type TransportOptions struct {
-	Type                  string
-	Config                string
-	ConfigFile            string
+	Type       string
+	Config     string
+	ConfigFile string
+	// URLFile supplies the Redis or SQL URL when the transport config's url
+	// is absent, empty, or null.
+	URLFile               string
 	ConfigWatchInterval   time.Duration
 	MergePolicyConfigFile string
 	BacklogPollInterval   time.Duration
@@ -52,6 +59,7 @@ type TransportOptions struct {
 type ObservabilityConfig struct {
 	Verbosity    int
 	RedisTracing bool
+	OTelJSONLogs bool
 }
 
 type PrometheusConfig struct {
@@ -122,6 +130,7 @@ func NewOptions() *Options {
 			Prometheus: PrometheusConfig{
 				CacheTTL: flowcontrol.DefaultCacheTTL,
 			},
+			TLS:              TLSConfig{MinVersion: defaultTLSMinVersion},
 			MessageQueueImpl: "redis-pubsub",
 		},
 		Redis:           *redis.NewPubSubFlowOptions(),
@@ -136,6 +145,7 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 	o.flagSet = fs
 
 	fs.IntVarP(&o.Observability.Verbosity, "v", "v", o.Observability.Verbosity, "number for the log level verbosity")
+	fs.BoolVar(&o.Observability.OTelJSONLogs, "otel-json-logs", o.Observability.OTelJSONLogs, "write logs to stdout as the OpenTelemetry JSON records llm-d-router writes, instead of the --zap-encoder format")
 
 	fs.IntVar(&o.Server.HealthPort, "health-port", o.Server.HealthPort, "The health probe port")
 	fs.IntVar(&o.Server.MetricsPort, "metrics-port", o.Server.MetricsPort, "The metrics port")
@@ -152,6 +162,7 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.Transport.Type, "transport", o.Transport.Type, "The transport implementation to use. Supported: redis-pubsub, redis-sortedset, gcp-pubsub, sql")
 	fs.StringVar(&o.Transport.Config, "transport-config", o.Transport.Config, "Inline JSON transport configuration. Mutually exclusive with --transport-config-file.")
 	fs.StringVar(&o.Transport.ConfigFile, "transport-config-file", o.Transport.ConfigFile, "Path to transport configuration JSON file. Mutually exclusive with --transport-config.")
+	fs.StringVar(&o.Transport.URLFile, "transport-url-file", o.Transport.URLFile, "Path to a file containing the Redis or SQL URL; used only when the transport config does not set a non-empty url (empty and null are treated as unset).")
 	fs.DurationVar(&o.Transport.ConfigWatchInterval, "transport-config-watch-interval", o.Transport.ConfigWatchInterval, "If positive, periodically reload the queues field of --transport-config-file; 0 disables hot reload (default)")
 	fs.StringVar(&o.Transport.MergePolicyConfigFile, "request-merge-policy-config-file", o.Transport.MergePolicyConfigFile, "Path to the request merge policy configuration JSON file (empty defaults to random-robin)")
 	// Deprecated: use --request-merge-policy-config-file. Retained for backwards compatibility.
@@ -162,10 +173,11 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.MessageQueueImpl, "message-queue-impl", o.MessageQueueImpl, "Deprecated: use --transport. The message queue implementation to use. Supported implementations: redis-pubsub, redis-sortedset, gcp-pubsub, gcp-pubsub-gated")
 	fs.BoolVar(&o.Observability.RedisTracing, "redis-tracing", o.Observability.RedisTracing, "Deprecated: set enable_tracing in --transport-config. Enable per-command Redis tracing spans (high volume, use for debugging only)")
 
-	fs.StringVar(&o.TLS.CACert, "tls-ca-cert", o.TLS.CACert, "Path to CA certificate file (PEM) for verifying the inference gateway")
-	fs.StringVar(&o.TLS.Cert, "tls-cert", o.TLS.Cert, "Path to client certificate file (PEM) for mTLS")
-	fs.StringVar(&o.TLS.Key, "tls-key", o.TLS.Key, "Path to client key file (PEM) for mTLS")
+	fs.StringVar(&o.TLS.CACert, "tls-ca-cert", o.TLS.CACert, "Path to CA certificate file (PEM) for verifying the inference gateway; reloaded when it changes")
+	fs.StringVar(&o.TLS.Cert, "tls-cert", o.TLS.Cert, "Path to client certificate file (PEM) for mTLS; reloaded when it changes")
+	fs.StringVar(&o.TLS.Key, "tls-key", o.TLS.Key, "Path to client key file (PEM) for mTLS; reloaded when it changes")
 	fs.BoolVar(&o.TLS.InsecureSkipVerify, "tls-insecure-skip-verify", o.TLS.InsecureSkipVerify, "Skip TLS certificate verification (dev/test only)")
+	fs.StringVar(&o.TLS.MinVersion, "tls-min-version", o.TLS.MinVersion, "Minimum TLS version for the inference gateway, Redis/Valkey, and PostgreSQL (1.2 or 1.3)")
 
 	fs.StringVar(&o.TransformConfigFile, "transform-config-file", o.TransformConfigFile, "Path to the body-transform plugins configuration JSON file (object with a requestTransforms array; empty disables transforms)")
 
@@ -197,15 +209,16 @@ func (o *Options) IsQueueConfigSet() bool {
 }
 
 // usingNewTransport reports whether the caller opted into the new transport
-// flags (--transport / --transport-config / --transport-config-file). When true,
-// the deprecated per-backend flags are ignored.
+// flags (--transport / --transport-config / --transport-config-file /
+// --transport-url-file). When true, the deprecated per-backend flags are ignored.
 func (o *Options) usingNewTransport() bool {
 	if o.flagSet == nil {
 		return false
 	}
 	return o.flagSet.Changed("transport") ||
 		o.flagSet.Changed("transport-config") ||
-		o.flagSet.Changed("transport-config-file")
+		o.flagSet.Changed("transport-config-file") ||
+		o.flagSet.Changed("transport-url-file")
 }
 
 // mergePolicyConfigFile returns the effective merge-policy config file path,
@@ -264,10 +277,24 @@ func (o *Options) Validate() error {
 	if (o.TLS.Cert != "") != (o.TLS.Key != "") {
 		return fmt.Errorf("both --tls-cert and --tls-key must be provided together")
 	}
+	if _, err := parseTLSMinVersion(o.TLS.MinVersion); err != nil {
+		return err
+	}
 	if o.Worker.GateWaitTimeout < 0 {
 		return fmt.Errorf("--gate-wait-timeout must be non-negative")
 	}
 	return nil
+}
+
+func parseTLSMinVersion(value string) (uint16, error) {
+	switch value {
+	case "", defaultTLSMinVersion:
+		return tls.VersionTLS13, nil
+	case "1.2":
+		return tls.VersionTLS12, nil
+	default:
+		return 0, fmt.Errorf("--tls-min-version must be 1.2 or 1.3")
+	}
 }
 
 func (o *Options) validateNewTransport() error {
@@ -281,6 +308,12 @@ func (o *Options) validateNewTransport() error {
 	}
 	if !hasInline && !hasFile {
 		return fmt.Errorf("--transport-config or --transport-config-file is required")
+	}
+	if o.Transport.URLFile != "" &&
+		o.Transport.Type != "redis-pubsub" &&
+		o.Transport.Type != "redis-sortedset" &&
+		o.Transport.Type != "sql" {
+		return fmt.Errorf("--transport-url-file requires --transport redis-pubsub, redis-sortedset, or sql")
 	}
 	return nil
 }

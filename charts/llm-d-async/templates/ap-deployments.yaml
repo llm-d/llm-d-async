@@ -1,24 +1,58 @@
 {{- /* ---- Fail-fast configuration validation ----
        Turn common misconfigurations into clear install-time errors instead of
        runtime crash-loops or silently dropped requests. */ -}}
-{{- if not (include "llm-d-async.transport" .) }}
+{{- $transport := include "llm-d-async.transport" . }}
+{{- $inlineURL := include "llm-d-async.inlineTransportURL" . }}
+{{- $configuredURLSecretURL := include "llm-d-async.urlSecretURL" . }}
+{{- $urlSecretRefName := include "llm-d-async.urlSecretRefName" . }}
+{{- $legacyRedisURL := include "llm-d-async.legacyRedisURL" . }}
+{{- $urlSecretName := include "llm-d-async.urlSecretName" . }}
+{{- $urlSecretKey := include "llm-d-async.urlSecretKey" . }}
+{{- if not $transport }}
 {{- fail "No transport configured: set ap.transport (redis-pubsub|redis-sortedset|gcp-pubsub|sql) with ap.transportConfig, or enable a backend via ap.redis.enabled / ap.gcpPubSub.enabled (deprecated)." }}
+{{- end }}
+{{- $replicaCount := int .Values.ap.replicaCount }}
+{{- if lt $replicaCount 1 }}
+{{- fail "ap.replicaCount must be at least 1." }}
+{{- end }}
+{{- if and (gt $replicaCount 1) (eq $transport "redis-pubsub") }}
+{{- fail "redis-pubsub is unsupported with more than one Async Processor replica; use redis-sortedset or set ap.replicaCount=1." }}
+{{- end }}
+{{- if and (gt $replicaCount 1) .Values.ap.topologySpread.enabled }}
+{{- if lt (int .Values.ap.topologySpread.maxSkew) 1 }}
+{{- fail "ap.topologySpread.maxSkew must be at least 1 when topology spreading is enabled." }}
+{{- end }}
+{{- if not .Values.ap.topologySpread.topologyKey }}
+{{- fail "ap.topologySpread.topologyKey must be non-empty when topology spreading is enabled." }}
+{{- end }}
+{{- if not (has .Values.ap.topologySpread.whenUnsatisfiable (list "ScheduleAnyway" "DoNotSchedule")) }}
+{{- fail "ap.topologySpread.whenUnsatisfiable must be ScheduleAnyway or DoNotSchedule." }}
+{{- end }}
+{{- end }}
+{{- if and .Values.ap.podDisruptionBudget.enabled (lt $replicaCount 2) }}
+{{- fail "ap.podDisruptionBudget.enabled requires ap.replicaCount of at least 2." }}
+{{- end }}
+{{- if and .Values.ap.podDisruptionBudget.enabled (lt (int .Values.ap.podDisruptionBudget.minAvailable) 1) }}
+{{- fail "ap.podDisruptionBudget.minAvailable must be at least 1 when enabled." }}
+{{- end }}
+{{- if and .Values.ap.podDisruptionBudget.enabled (ge (int .Values.ap.podDisruptionBudget.minAvailable) $replicaCount) }}
+{{- fail "ap.podDisruptionBudget.minAvailable must be less than ap.replicaCount so voluntary disruptions can proceed." }}
 {{- end }}
 {{- if .Values.ap.transport }}
 {{- /* New transport surface. */ -}}
 {{- if not .Values.ap.transportConfig }}
 {{- fail "ap.transport is set but ap.transportConfig is empty: provide the transport configuration document (see the README 'Transport Configuration' section)." }}
 {{- end }}
-{{- if and (hasPrefix "redis" .Values.ap.transport) (not (hasKey .Values.ap.transportConfig "url")) (not (include "llm-d-async.redisSecretName" .)) }}
-{{- fail "redis transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or an inline url in ap.transportConfig (dev only). The deprecated ap.redis.url / ap.redis.secretName still work. The resolved Secret is injected as REDIS_URL." }}
+{{- if and (hasPrefix "redis" .Values.ap.transport) (empty $inlineURL) (not $urlSecretName) }}
+{{- fail "redis transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or a non-empty inline url in ap.transportConfig (dev only). The deprecated ap.redis.url / ap.redis.secretName still work. The resolved Secret is mounted as a file and passed with --transport-url-file." }}
 {{- end }}
-{{- if and (eq .Values.ap.transport "sql") (not (hasKey .Values.ap.transportConfig "url")) (not (include "llm-d-async.redisSecretName" .)) }}
-{{- fail "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or an inline url in ap.transportConfig (dev only). The resolved Secret is injected as SQL_URL." }}
+{{- if and (eq .Values.ap.transport "sql") (empty $inlineURL) (not $urlSecretName) }}
+{{- fail "sql transport has no connection: set ap.transportConfig.urlSecret.url (chart creates a Secret) or ap.transportConfig.urlSecret.name/key (reference an existing Secret), or a non-empty inline url in ap.transportConfig (dev only). The resolved Secret is mounted as a file and passed with --transport-url-file." }}
 {{- end }}
 {{- else }}
 {{- /* Deprecated per-backend surface. */ -}}
 {{- if .Values.ap.redis.enabled }}
-{{- if and (not .Values.ap.redis.url) (not .Values.ap.redis.secretName) }}
+{{- if and (empty $legacyRedisURL) (not .Values.ap.redis.secretName) }}
 {{- fail "ap.redis is enabled but no connection is configured: set ap.redis.url, or set ap.redis.secretName/ap.redis.secretKey to reference an existing Secret." }}
 {{- end }}
 {{- else if .Values.ap.gcpPubSub.enabled }}
@@ -37,6 +71,15 @@
 {{- fail "Cannot set both queuesConfig and gateType. Use queuesConfig with per-queue gate_type instead." }}
 {{- end }}
 {{- end }}
+{{- /* The pod's grace period is the drain plus 10s to cancel what is left,
+       hand it back for retry and stop. mustDateModify parses ap.drainTimeout
+       with time.ParseDuration, the parser behind --drain-timeout. */ -}}
+{{- $drainTimeout := toString (.Values.ap.drainTimeout | default "2m") }}
+{{- $t0 := toDate "2006-01-02" "2000-01-01" }}
+{{- $drainSeconds := sub (mustDateModify $drainTimeout $t0).Unix $t0.Unix }}
+{{- if lt $drainSeconds 0 }}
+{{- fail (printf "ap.drainTimeout must not be negative, got %q." $drainTimeout) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -44,20 +87,65 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "llm-d-async.labels" . | nindent 4 }}
+{{- $urlSecretURL := "" }}
+{{- if and (empty $inlineURL) $urlSecretName }}
+{{- /* Only a chart-created Secret can be checksummed. A referenced Secret's
+       contents are not visible to the chart. */}}
+{{- if .Values.ap.transport }}
+{{- if $configuredURLSecretURL }}
+{{- $urlSecretURL = $configuredURLSecretURL }}
+{{- else if and (empty $urlSecretRefName) (hasPrefix "redis" $transport) }}
+{{- $urlSecretURL = $legacyRedisURL }}
+{{- end }}
+{{- else if hasPrefix "redis" $transport }}
+{{- $urlSecretURL = $legacyRedisURL }}
+{{- end }}
+{{- end }}
 spec:
+  {{- with .Values.ap.strategy }}
+  strategy:
+    {{- if eq (.type | default "") "Recreate" }}
+    {{- omit . "rollingUpdate" | toYaml | nindent 4 }}
+    {{- else }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "llm-d-async.selectorLabels" . | nindent 6 }}
-  replicas: 1
+  replicas: {{ $replicaCount }}
   template:
     metadata:
       labels:
         {{- include "llm-d-async.selectorLabels" . | nindent 8 }}
+      {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig $urlSecretURL }}
+      annotations:
+        {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig }}
+        {{- /* The processor reads these files only at startup, so a change to the
+               ConfigMap alone must roll the pod. The hash covers the three values
+               that make up ap-configmap.yaml's data. */}}
+        checksum/config: {{ pick .Values.ap "workerPools" "transformConfig" "requestMergePolicyConfig" | toJson | sha256sum }}
+        {{- end }}
+        {{- if $urlSecretURL }}
+        {{- /* The processor reads the mounted URL only at startup, so changing
+               the chart-created Secret must also roll the pod. */}}
+        checksum/transport-url: {{ $urlSecretURL | sha256sum }}
+        {{- end }}
+      {{- end }}
     spec:
       securityContext:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
+      {{- if and (gt $replicaCount 1) .Values.ap.topologySpread.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ int .Values.ap.topologySpread.maxSkew }}
+          topologyKey: {{ .Values.ap.topologySpread.topologyKey | quote }}
+          whenUnsatisfiable: {{ .Values.ap.topologySpread.whenUnsatisfiable | quote }}
+          labelSelector:
+            matchLabels:
+              {{- include "llm-d-async.selectorLabels" . | nindent 14 }}
+      {{- end }}
       containers:
       - command:
         # Must match the binary produced by the Dockerfile (ENTRYPOINT /llm-d-async).
@@ -70,6 +158,9 @@ spec:
           - --transport={{ include "llm-d-async.transport" . }}
           - --transport-config
           - {{ include "llm-d-async.transportConfig" . | quote }}
+          {{- if $urlSecretName }}
+          - --transport-url-file=/etc/llm-d-async/secrets/url
+          {{- end }}
           {{- if .Values.ap.prometheusURL }}
           - --prometheus-url={{ .Values.ap.prometheusURL }}
           {{- end }}
@@ -95,12 +186,15 @@ spec:
           {{- end }}
           - --concurrency={{ .Values.ap.concurrency | default 64 }}
           - --gate-wait-timeout={{ .Values.ap.gateWaitTimeout }}
-          - --drain-timeout={{ .Values.ap.drainTimeout | default "2m" }}
+          - --drain-timeout={{ $drainTimeout }}
           {{- with .Values.ap.resultHeaderPrefixes }}
           - --result-header-prefixes={{ join "," . }}
           {{- end }}
           {{- with .Values.ap.maxResponseBytes }}
           - --max-response-bytes={{ int64 . }}
+          {{- end }}
+          {{- if .Values.ap.otel.jsonLogs }}
+          - --otel-json-logs=true
           {{- end }}
           - --health-port={{ .Values.ap.health.port | default 8081 }}
           - --metrics-endpoint-auth={{ .Values.ap.metrics.secure }}
@@ -108,6 +202,7 @@ spec:
           {{- if .Values.ap.tls.insecureSkipVerify }}
           - --tls-insecure-skip-verify=true
           {{- end }}
+          - --tls-min-version={{ .Values.ap.tls.minVersion | default "1.3" }}
           {{- if .Values.ap.tls.caCertKey }}
           - --tls-ca-cert=/etc/tls/{{ .Values.ap.tls.caCertKey }}
           {{- end }}
@@ -141,13 +236,6 @@ spec:
             value: "llm-d-async"
           - name: OTEL_RESOURCE_ATTRIBUTES
             value: "k8s.namespace.name=$(NAMESPACE),k8s.pod.name=$(POD_NAME),service.version={{ .Chart.AppVersion }}"
-          {{- end }}
-          {{- if and (include "llm-d-async.urlEnvVar" .) (include "llm-d-async.redisSecretName" .) }}
-          - name: {{ include "llm-d-async.urlEnvVar" . }}
-            valueFrom:
-              secretKeyRef:
-                name: {{ include "llm-d-async.redisSecretName" . }}
-                key: {{ include "llm-d-async.redisSecretKey" . }}
           {{- end }}
           {{- with .Values.ap.env }}
           {{- toYaml . | nindent 10 }}
@@ -192,7 +280,7 @@ spec:
         resources:
           {{- toYaml . | nindent 12 }}
         {{- end }}
-        {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig .Values.ap.tls.secretName }}
+        {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig .Values.ap.tls.secretName $urlSecretName }}
         volumeMounts:
           {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig }}
           - name: ap-config
@@ -204,10 +292,15 @@ spec:
             mountPath: /etc/tls
             readOnly: true
           {{- end }}
+          {{- if $urlSecretName }}
+          - name: transport-url
+            mountPath: /etc/llm-d-async/secrets
+            readOnly: true
+          {{- end }}
         {{- end }}
       serviceAccountName: {{ include "llm-d-async.fullname" . }}
-      terminationGracePeriodSeconds: 130
-      {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig .Values.ap.tls.secretName }}
+      terminationGracePeriodSeconds: {{ add $drainSeconds 10 }}
+      {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig .Values.ap.tls.secretName $urlSecretName }}
       volumes:
         {{- if or .Values.ap.workerPools .Values.ap.transformConfig .Values.ap.requestMergePolicyConfig }}
         - name: ap-config
@@ -218,6 +311,15 @@ spec:
         - name: tls-certs
           secret:
             secretName: {{ .Values.ap.tls.secretName }}
+        {{- end }}
+        {{- if $urlSecretName }}
+        - name: transport-url
+          secret:
+            secretName: {{ $urlSecretName }}
+            defaultMode: 0444
+            items:
+              - key: {{ $urlSecretKey }}
+                path: url
         {{- end }}
       {{- end }}
       {{- with .Values.ap.affinity }}

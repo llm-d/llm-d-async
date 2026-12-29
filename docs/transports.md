@@ -28,7 +28,7 @@ The transport (message queue) is selected with `--transport` and configured with
 }
 ```
 
-Queue hot reload is enabled with `--transport redis-sortedset --transport-config-file FILE --transport-config-watch-interval INTERVAL`. Only `queues` may change; URL, retry/result queue names, polling, batch, tracing, and any other transport fields are rejected until restart. An empty `queues` array drains all queues, and queues may be added again by a later reload. Inline `--transport-config` and deprecated per-backend queue configuration do not support hot reload.
+Queue hot reload is enabled with `--transport redis-sortedset --transport-config-file FILE --transport-config-watch-interval INTERVAL`. Only `queues` may change; URL, retry/result queue names, polling, batch, tracing, and any other transport fields are rejected until restart. The URL supplied by `--transport-url-file` is re-read on each reload, and a URL change requires a processor restart. An empty `queues` array drains all queues, and queues may be added again by a later reload. Inline `--transport-config` and deprecated per-backend queue configuration do not support hot reload.
 
 **`sql`:**
 ```json
@@ -62,11 +62,11 @@ Producers read results one of two ways. `GetResult`/`GetResults` delete the resu
 
 | Field | Transports | Default | Description |
 |-------|-----------|---------|-------------|
-| `url` | redis-* | `REDIS_URL` env | Redis/Valkey URL (e.g. `redis://user:pass@host:port/db`, `rediss://...` for TLS). An explicit `url` takes precedence; `REDIS_URL` fills it in only when empty. Required (one of the two). Credentials, TLS and client tuning in the URL apply to every `mode`. |
+| `url` | redis-* | — | Redis/Valkey URL (e.g. `redis://user:pass@host:port/db`, `rediss://...` for TLS). Required. Provide it inline, through `--transport-url-file`, or through the `REDIS_URL` fallback. An inline `url` wins over `--transport-url-file`, which wins over `REDIS_URL`. Credentials, TLS and client tuning in the URL apply to every `mode`. |
 | `mode` | redis-* | `standalone` | Redis topology: `standalone`, `cluster` or `sentinel`. See [Redis Cluster and Sentinel](#redis-cluster-and-sentinel). |
 | `addrs` | redis-* | — | Additional cluster seed nodes or sentinel addresses (`host:port`) beyond the host in `url`. Only valid with `mode: cluster` or `mode: sentinel`. |
 | `master_name` | redis-* | — | Sentinel-monitored master name. Required with `mode: sentinel`. |
-| `url` | sql | — | Postgres DSN: `postgres://user:pass@host:port/db`. An explicit `url` takes precedence; `SQL_URL` fills it in only when empty. Required (one of the two). |
+| `url` | sql | — | Postgres DSN with an explicit `sslmode`, such as `postgres://user:pass@host:port/db?sslmode=require`. Omitting `sslmode` means `prefer`, which the TLS 1.3 default rejects. Required. Provide it inline, through `--transport-url-file`, or through the `SQL_URL` fallback. An inline `url` wins over `--transport-url-file`, which wins over `SQL_URL`. |
 | `retry_queue_name` | redis-* | `retry-sortedset` | Sorted set used for retry scheduling. |
 | `result_queue_name` | redis-pubsub | `result-queue` | Channel for results. |
 | `result_queue_name` | redis-sortedset | `result-list` | List for results. |
@@ -106,7 +106,7 @@ Each entry in `queues`/`topics` describes one request source and where its reque
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
-| `queue_name` (Redis) / `subscriber_id` (Pub/Sub) | yes | — | The Redis channel/sorted-set name, or the GCP Pub/Sub subscriber ID. |
+| `queue_name` (Redis) / `subscriber_id` (Pub/Sub) | yes | — | The Redis channel/sorted-set name, or the GCP Pub/Sub subscriber ID. The full `projects/<project>/subscriptions/<name>` path also works, and is needed for a subscription in another project. |
 | `igw_base_url` | yes | — | Base URL of `llm-d-router`, an inference gateway, or target model server. |
 | `request_path_url` | no | `/v1/completions` | Request path (e.g. `/v1/chat/completions`). |
 | `inference_objective` | no | — | InferenceObjective for requests (set as the HTTP header `x-llm-d-inference-objective` if not empty). |
@@ -203,7 +203,7 @@ Results are written to the result queue/topic with the following structure:
 | `payload_encoding` | string | Absent when `payload` is the body itself. `base64` when the body was not valid UTF-8 (audio, images) and `payload` holds its standard base64. Go consumers can call `ResultMessage.Body()`. |
 | `content_type` | string | The inference response's `Content-Type` header, when it had one. |
 | `headers` | object | Inference response headers matching `--result-header-prefixes` (chart: `ap.resultHeaderPrefixes`), keyed by lowercase name. Repeated headers are joined with `, `. Absent when none match. |
-| `error_code` | string | Set for non-HTTP failures (when `status_code` is absent): `DEADLINE_EXCEEDED`, `CANCELLED`, `GATE_DROPPED`, `GATE_ERROR`, `INFERENCE_ERROR`, `INVALID_REQUEST`, `PAYLOAD_UNAVAILABLE`. A response larger than `--max-response-bytes` (chart: `ap.maxResponseBytes`) is not retried and yields `INFERENCE_ERROR`. |
+| `error_code` | string | Set for non-HTTP failures (when `status_code` is absent): `DEADLINE_EXCEEDED`, `CANCELLED`, `GATE_DROPPED`, `GATE_ERROR`, `INFERENCE_ERROR`, `INVALID_REQUEST`, `AUTH_ERROR`, `PARSE_ERROR`, `PAYLOAD_UNAVAILABLE`. See [request transform failures](request-body-transforms.md#failures) for the category mapping. A response larger than `--max-response-bytes` (chart: `ap.maxResponseBytes`) is not retried and yields `INFERENCE_ERROR`. |
 | `error_message` | string | Human-readable description accompanying `error_code` |
 
 `--max-response-bytes` limits the response body before encoding. A base64-encoded body is about 4/3 of that size on the result transport, so size the limit to what the transport can deliver:
@@ -228,7 +228,7 @@ You only need this format when publishing directly to the broker, bypassing a pr
 
 The Async Processor uses the Redis wire protocol for its message queue implementations (`redis-sortedset`, `redis-pubsub`) and dispatch gates (`redis`, `redis-leased-rate`, `redis-quota`). Redis-protocol-compatible backends such as [Valkey](https://valkey.io/) can be used with the existing Redis configuration surface.
 
-The `url` field in the transport configuration (see [Transport Configuration](#transport-configuration)), the `REDIS_URL` environment variable, and the deprecated `--redis.*` CLI flags all work unchanged with Valkey — point them at your Valkey endpoint the same way you would with Redis.
+The `url` field in the transport configuration (see [Transport Configuration](#transport-configuration)), `--transport-url-file`, the `REDIS_URL` environment variable, and the deprecated `--redis.*` CLI flags all work unchanged with Valkey — point them at your Valkey endpoint the same way you would with Redis.
 
 > **Note:** The `url`/`redis.*` naming is retained because it refers to the wire protocol, not a specific product.
 
@@ -252,7 +252,7 @@ The Redis transports connect to a standalone server by default. Set `mode` in th
 
 Producers must use the same topology: `producer.RedisSortedSetConfig` has matching `RedisMode`, `RedisAddrs` and `RedisMasterName` fields, and an injected cluster client is detected automatically.
 
-In cluster mode every multi-key Lua script must stay within one hash slot. The shared keys keep their names: request queues, the retry queue, result lists and the per-request `request-active:<id>` / `request-cancel:<id>` markers and `request-payload:<id>:<token>` keys are exactly what they are in standalone mode. The private bookkeeping keys are hash-tagged onto the shared key they belong to, so a queue named `request-sortedset` keeps its claims under `{request-sortedset}:claimed` rather than `request-sortedset:claimed` (a tagged key hashes like the bare key, so the pair shares a slot). The producer's per-queue `request-seq:<queue>:<deadline>` counters, which expire an hour after their deadline, and its `request-enqueued:<queue>:<token>` enqueue guards, one per submitted request for 2 minutes, follow the same rule. Standalone and sentinel deployments keep today's key names, so switching an existing deployment to cluster mode is a cutover: drain the queues first, because in-flight claims under the old names are not migrated.
+In cluster mode every multi-key Lua script must stay within one hash slot. The shared keys keep their names: request queues, the retry queue, result lists and the per-request `request-active:<id>` / `request-cancel:<id>` markers, `request-generations:<id>` / `request-cancelled-generations:<id>` sets and `request-payload:<id>:<token>` keys are exactly what they are in standalone mode. The private bookkeeping keys are hash-tagged onto the shared key they belong to, so a queue named `request-sortedset` keeps its claims under `{request-sortedset}:claimed` rather than `request-sortedset:claimed` (a tagged key hashes like the bare key, so the pair shares a slot). The producer's per-queue `request-seq:<queue>:<deadline>` counters, which expire an hour after their deadline, and its `request-enqueued:<queue>:<token>` enqueue guards, one per submitted request for 2 minutes, follow the same rule. Standalone and sentinel deployments keep today's key names, so switching an existing deployment to cluster mode is a cutover: drain the queues first, because in-flight claims under the old names are not migrated.
 
 A result list usually lands in a different slot than its request queue. Publishing a result then takes two single-slot steps instead of one atomic script: the dispatcher renews its lease, pushes the record, then drops the claim. A crash between the push and the drop leaves the claim to expire and be redelivered, so a consumer can see that result twice. This is within the transport's documented at-least-once contract, and [durable result delivery](guides/durable-result-delivery.md) de-duplicates it by `(ID, RequestToken)`; name the result list with the queue's hash tag (for example `{request-sortedset}:results`) if you want the atomic path back. A payload stored apart with `WithPayloadKeys` lives in its own slot too, so in cluster mode it is deleted with a separate command after the ack, and the producer writes it before the enqueue; a payload key that outlives a crash expires on its own.
 
@@ -281,7 +281,7 @@ The producer writes each payload inline in the queued request. With `producer.Wi
 - `redis.url`: Redis/Valkey URL (e.g. `redis://user:pass@host:port/db` or `rediss://...` for TLS). Supports Redis-protocol-compatible backends such as Valkey. Can also be set via `REDIS_URL` env var.
 - `redis.ss.igw-base-url`: Base URL of the IGW (e.g. https://localhost:30800).<br> Mutually exclusive with `redis.ss.queues-config-file` flag.
 - `redis.ss.request-path-url`: Request path url (e.g.: "/v1/completions"). <br> Mutually exclusive with `redis.ss.queues-config-file` flag.
-- `redis.ss.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-gateway-inference-objective if not empty).  <br> Mutually exclusive with `redis.ss.queues-config-file` flag.
+- `redis.ss.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-llm-d-inference-objective if not empty).  <br> Mutually exclusive with `redis.ss.queues-config-file` flag.
 - `redis.ss.request-queue-name`: The name of the sorted-set for the requests. Default is <u>request-sortedset</u>.  <br> Mutually exclusive with `redis.ss.queues-config-file` flag.
 - `redis.ss.result-queue-name`: The name of the list for the results. Default is <u>result-list</u>.
 - `redis.ss.queues-config-file`: The configuration file name when using multiple queues — a JSON array of [queue entries](#queue-and-topic-entry-fields). <br> Mutually exclusive with `redis.ss.igw-base-url`, `redis.ss.request-queue-name`, `redis.ss.request-path-url` and `redis.ss.inference-objective` flags.
@@ -312,7 +312,7 @@ This transport does not support per-queue dispatch gates (see [Queue and Topic E
 - `redis.url`: Redis/Valkey URL (e.g. `redis://user:pass@host:port/db` or `rediss://...` for TLS). Supports Redis-protocol-compatible backends such as Valkey. Can also be set via `REDIS_URL` env var.
 - `redis.igw-base-url`: Base URL of the IGW (e.g. https://localhost:30800).<br> Mutually exclusive with `redis.queues-config-file` flag.
 - `redis.request-path-url`: Request path url (e.g.: "/v1/completions"). <br> Mutually exclusive with `redis.queues-config-file` flag.
-- `redis.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-gateway-inference-objective if not empty).  <br> Mutually exclusive with `redis.queues-config-file` flag.
+- `redis.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-llm-d-inference-objective if not empty).  <br> Mutually exclusive with `redis.queues-config-file` flag.
 - `redis.request-queue-name`: The name of the channel for the requests. Default is <u>request-queue</u>.  <br> Mutually exclusive with `redis.queues-config-file` flag.
 - `redis.retry-queue-name`: The name of the channel for the retries. Default is <u>retry-sortedset</u>.
 - `redis.result-queue-name`: The name of the channel for the results. Default is <u>result-queue</u>.
@@ -345,7 +345,7 @@ The GCP PubSub implementation requires the user to configure the following:
 - `pubsub.project-id`: The name GCP project ID using the PubSub API.
 - `pubsub.igw-base-url`: Base URL of the IGW (e.g. https://localhost:30800).<br> Mutually exclusive with `pubsub.topics-config-file` flag.
 - `pubsub.request-path-url`: Request path url (e.g.: "/v1/completions"). <br> Mutually exclusive with `pubsub.topics-config-file` flag.
-- `pubsub.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-gateway-inference-objective if not empty). <br> Mutually exclusive with `pubsub.topics-config-file` flag.
+- `pubsub.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-llm-d-inference-objective if not empty). <br> Mutually exclusive with `pubsub.topics-config-file` flag.
 - `pubsub.request-subscriber-id`: The subscriber ID for the requests topic.<br> Mutually exclusive with `pubsub.topics-config-file` flag.
 - `pubsub.result-topic-id`: The results topic ID.
 - `pubsub.batch-size`: Number of inflight messages. Default is <u>10</u>.

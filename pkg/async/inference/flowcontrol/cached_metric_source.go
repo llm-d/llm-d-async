@@ -71,9 +71,15 @@ func (c *CachedMetricSource) Query(ctx context.Context) ([]Sample, error) {
 
 	samples, err := c.source.Query(ctx)
 	if err != nil && ctx.Err() != nil {
-		return nil, err
+		return nil, fmt.Errorf("metric source query: %w", err)
 	}
 	c.samples, c.err = samples, err
 	c.expiry = now.Add(c.ttl)
+	if err != nil {
+		// A query that timed out may have taken longer than the TTL. Counted from
+		// its start, its error would expire at once, and every caller would wait
+		// for a timeout of its own.
+		c.expiry = c.now().Add(c.ttl)
+	}
 	return c.samples, c.err
 }

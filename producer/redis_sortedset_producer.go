@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/llm-d/llm-d-async/api"
@@ -43,7 +44,9 @@ const (
 // submitRequestScript assigns the enqueue sequence and enqueues the request
 // as ARGV[4] .. seq .. ARGV[5], scored as api.InternalRequest.QueueScore.
 // Standalone only: its keys span several cluster slots.
-// KEYS[4] is the enqueue guard (see enqueueGuardKey).
+// KEYS[4] is the enqueue guard (see enqueueGuardKey). KEYS[5] collects the
+// tokens of the ID's generations for CancelRequests and lives until the latest
+// deadline among them. KEYS[6], when present, is the payload key.
 var submitRequestScript = redis.NewScript(`
 if not redis.call("SET", KEYS[4], "1", "NX", "PX", ARGV[7]) then
   return 0
@@ -51,12 +54,30 @@ end
 local seq = redis.call("INCR", KEYS[1])
 redis.call("EXPIREAT", KEYS[1], ARGV[3])
 redis.call("SET", KEYS[2], ARGV[1], "PX", ARGV[2])
+redis.call("SADD", KEYS[5], ARGV[1])
+if redis.call("PTTL", KEYS[5]) < tonumber(ARGV[2]) then
+  redis.call("PEXPIRE", KEYS[5], ARGV[2])
+end
 local score = tonumber(ARGV[6]) + math.min(seq, 2097151) / 2097152
 redis.call("ZADD", KEYS[3], string.format("%.17g", score), ARGV[4] .. seq .. ARGV[5])
-if KEYS[5] then
-  redis.call("SET", KEYS[5], ARGV[8], "PX", ARGV[9])
+if KEYS[6] then
+  redis.call("SET", KEYS[6], ARGV[8], "PX", ARGV[9])
 end
 return seq
+`)
+
+// addGenerationsScript adds generation tokens to a set and extends its TTL to
+// at least ttlMillis. One script, so a racing or retried call can neither
+// shorten the set's life nor leave it without an expiry.
+// KEYS: set. ARGV: ttlMillis, token...
+var addGenerationsScript = redis.NewScript(`
+for i = 2, #ARGV do
+  redis.call("SADD", KEYS[1], ARGV[i])
+end
+if redis.call("PTTL", KEYS[1]) < tonumber(ARGV[1]) then
+  redis.call("PEXPIRE", KEYS[1], ARGV[1])
+end
+return 1
 `)
 
 // enqueueRequestScript is the cluster-mode half of submitRequestScript: the
@@ -362,6 +383,7 @@ func (p *RedisSortedSetProducer) SubmitRequest(ctx context.Context, req api.Requ
 			api.RequestActiveTokenKey(r.ReqID()),
 			targetQueue,
 			enqueueGuardKey(targetQueue, ir.RequestToken, false),
+			api.RequestGenerationsKey(r.ReqID()),
 		}
 		args := []any{
 			ir.RequestToken,
@@ -386,11 +408,18 @@ func (p *RedisSortedSetProducer) SubmitRequest(ctx context.Context, req api.Requ
 }
 
 // enqueueCluster is SubmitRequest's write path when the keys cannot share a
-// slot. The active-token marker and the payload are written first with
-// single-key commands, then the sequence stamp and ZADD run in one script on
-// the queue's slot. If the script fails, the marker and payload merely outlive
+// slot. The generations set, the active-token marker and the payload are
+// written first with single-key commands, then the sequence stamp and ZADD run
+// in one script on the queue's slot. If the script fails, they merely outlive
 // a request that never enqueued, and expire with the deadline.
 func (p *RedisSortedSetProducer) enqueueCluster(ctx context.Context, reqID, token, queue string, deadline int64, activeTTL time.Duration, seqExpireAt int64, jsonBefore, jsonAfter []byte, payloadRef string, payload []byte, payloadTTL time.Duration) error {
+	// The generations set keeps the latest deadline among its generations, so
+	// a resubmission with an earlier deadline cannot expire an older one that
+	// is still queued.
+	if err := addGenerationsScript.Run(ctx, p.client, []string{api.RequestGenerationsKey(reqID)},
+		max(activeTTL.Milliseconds(), 1), token).Err(); err != nil {
+		return fmt.Errorf("failed to add a generation of request %q: %w", reqID, err)
+	}
 	pipe := p.client.Pipeline()
 	pipe.Set(ctx, api.RequestActiveTokenKey(reqID), token, activeTTL)
 	if payloadRef != "" {
@@ -405,29 +434,54 @@ func (p *RedisSortedSetProducer) enqueueCluster(ctx context.Context, reqID, toke
 	).Err()
 }
 
-// CancelRequests marks request IDs as cancelled so dequeue/dispatch paths can drop them.
+// CancelRequests marks request IDs as cancelled so dequeue/dispatch paths can
+// drop them. It cancels every generation of an ID submitted before the call,
+// queued or already claimed; a later submission reusing the ID is not cancelled.
 func (p *RedisSortedSetProducer) CancelRequests(ctx context.Context, requestIDs []string) error {
 	if len(requestIDs) == 0 {
 		return nil
 	}
 
-	// The marker copies the active generation token so a later submission
-	// reusing the ID is not cancelled with it. Two single-key commands
-	// rather than one script: the keys sit in different cluster slots, and
-	// a resubmission racing the copy only ever leaves the older token in the
-	// marker, which the dispatcher already treats as "not this generation".
+	// The tokens in the generations set are added to the cancelled-generations
+	// set, which the dispatcher checks next to the marker. The marker still
+	// copies the active generation token, for dispatchers that read only the
+	// marker. Single-key steps rather than one script: the keys sit in
+	// different cluster slots, and a resubmission racing the copy is left out
+	// of it, as a submission after the call is.
 	for _, requestID := range requestIDs {
 		if requestID == "" {
 			continue
 		}
-		active, err := p.client.Get(ctx, api.RequestActiveTokenKey(requestID)).Result()
-		if errors.Is(err, redis.Nil) {
-			continue
+		reads := p.client.Pipeline()
+		activeCmd := reads.Get(ctx, api.RequestActiveTokenKey(requestID))
+		generationsCmd := reads.SMembers(ctx, api.RequestGenerationsKey(requestID))
+		_, _ = reads.Exec(ctx)
+		active, err := activeCmd.Result()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return fmt.Errorf("failed to mark request %q as cancelled: %w", requestID, err)
 		}
+		generations, err := generationsCmd.Result()
 		if err != nil {
 			return fmt.Errorf("failed to mark request %q as cancelled: %w", requestID, err)
 		}
-		if err := p.client.Set(ctx, api.RequestCancellationKey(requestID), active, cancellationMarkerTTL).Err(); err != nil {
+		// An older producer writes only the active token.
+		if active != "" && !slices.Contains(generations, active) {
+			generations = append(generations, active)
+		}
+		if len(generations) == 0 {
+			continue
+		}
+		args := []any{cancellationMarkerTTL.Milliseconds()}
+		for _, token := range generations {
+			args = append(args, token)
+		}
+		writes := p.client.Pipeline()
+		// EVAL, not EVALSHA: a pipelined script cannot fall back on NOSCRIPT.
+		addGenerationsScript.Eval(ctx, writes, []string{api.RequestCancelledGenerationsKey(requestID)}, args...)
+		if active != "" {
+			writes.Set(ctx, api.RequestCancellationKey(requestID), active, cancellationMarkerTTL)
+		}
+		if _, err := writes.Exec(ctx); err != nil {
 			return fmt.Errorf("failed to mark request %q as cancelled: %w", requestID, err)
 		}
 	}

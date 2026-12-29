@@ -209,10 +209,11 @@ func runClusterRoundTrip(t *testing.T, addrs []string) {
 		require.NoError(t, err)
 		assert.Zero(t, n, "key %s should be gone", key)
 	}
-	// One EXISTS per key: the two markers sit in different slots, and a
+	// One EXISTS per key: the markers and sets sit in different slots, and a
 	// multi-key EXISTS across slots is a CROSSSLOT error, not a zero.
 	for _, id := range []string{"a", "b", "c", "p1", "p2", "cancelled"} {
-		for _, key := range []string{api.RequestActiveTokenKey(id), api.RequestCancellationKey(id)} {
+		for _, key := range []string{api.RequestActiveTokenKey(id), api.RequestCancellationKey(id),
+			api.RequestGenerationsKey(id), api.RequestCancelledGenerationsKey(id)} {
 			waitUntil(t, 5*time.Second, func() bool {
 				n, err := rdb.Exists(ctx, key).Result()
 				return err == nil && n == 0
