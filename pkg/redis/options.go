@@ -66,7 +66,7 @@ func (c *PubSubConfig) ApplyDefaults() {
 
 func (c *PubSubConfig) Validate() error {
 	if c.URL == "" {
-		return fmt.Errorf("url is required (set url in the transport config or REDIS_URL)")
+		return fmt.Errorf("url is required (set url in the transport config, pass --transport-url-file, or set REDIS_URL)")
 	}
 	if err := validateConnection(c.connection()); err != nil {
 		return err
@@ -197,7 +197,7 @@ func (c *SortedSetConfig) Validate() error {
 
 func (c *SortedSetConfig) validate(allowEmptyQueues bool) error {
 	if c.URL == "" {
-		return fmt.Errorf("url is required (set url in the transport config or REDIS_URL)")
+		return fmt.Errorf("url is required (set url in the transport config, pass --transport-url-file, or set REDIS_URL)")
 	}
 	if err := validateConnection(c.connection()); err != nil {
 		return err

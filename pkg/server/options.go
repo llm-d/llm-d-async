@@ -45,9 +45,12 @@ type WorkerConfig struct {
 
 // TransportOptions groups the transport selection and configuration flags.
 type TransportOptions struct {
-	Type                  string
-	Config                string
-	ConfigFile            string
+	Type       string
+	Config     string
+	ConfigFile string
+	// URLFile supplies the Redis or SQL URL when the transport config's url
+	// is absent, empty, or null.
+	URLFile               string
 	ConfigWatchInterval   time.Duration
 	MergePolicyConfigFile string
 	BacklogPollInterval   time.Duration
@@ -159,6 +162,7 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.Transport.Type, "transport", o.Transport.Type, "The transport implementation to use. Supported: redis-pubsub, redis-sortedset, gcp-pubsub, sql")
 	fs.StringVar(&o.Transport.Config, "transport-config", o.Transport.Config, "Inline JSON transport configuration. Mutually exclusive with --transport-config-file.")
 	fs.StringVar(&o.Transport.ConfigFile, "transport-config-file", o.Transport.ConfigFile, "Path to transport configuration JSON file. Mutually exclusive with --transport-config.")
+	fs.StringVar(&o.Transport.URLFile, "transport-url-file", o.Transport.URLFile, "Path to a file containing the Redis or SQL URL; used only when the transport config does not set a non-empty url (empty and null are treated as unset).")
 	fs.DurationVar(&o.Transport.ConfigWatchInterval, "transport-config-watch-interval", o.Transport.ConfigWatchInterval, "If positive, periodically reload the queues field of --transport-config-file; 0 disables hot reload (default)")
 	fs.StringVar(&o.Transport.MergePolicyConfigFile, "request-merge-policy-config-file", o.Transport.MergePolicyConfigFile, "Path to the request merge policy configuration JSON file (empty defaults to random-robin)")
 	// Deprecated: use --request-merge-policy-config-file. Retained for backwards compatibility.
@@ -205,15 +209,16 @@ func (o *Options) IsQueueConfigSet() bool {
 }
 
 // usingNewTransport reports whether the caller opted into the new transport
-// flags (--transport / --transport-config / --transport-config-file). When true,
-// the deprecated per-backend flags are ignored.
+// flags (--transport / --transport-config / --transport-config-file /
+// --transport-url-file). When true, the deprecated per-backend flags are ignored.
 func (o *Options) usingNewTransport() bool {
 	if o.flagSet == nil {
 		return false
 	}
 	return o.flagSet.Changed("transport") ||
 		o.flagSet.Changed("transport-config") ||
-		o.flagSet.Changed("transport-config-file")
+		o.flagSet.Changed("transport-config-file") ||
+		o.flagSet.Changed("transport-url-file")
 }
 
 // mergePolicyConfigFile returns the effective merge-policy config file path,
@@ -303,6 +308,12 @@ func (o *Options) validateNewTransport() error {
 	}
 	if !hasInline && !hasFile {
 		return fmt.Errorf("--transport-config or --transport-config-file is required")
+	}
+	if o.Transport.URLFile != "" &&
+		o.Transport.Type != "redis-pubsub" &&
+		o.Transport.Type != "redis-sortedset" &&
+		o.Transport.Type != "sql" {
+		return fmt.Errorf("--transport-url-file requires --transport redis-pubsub, redis-sortedset, or sql")
 	}
 	return nil
 }

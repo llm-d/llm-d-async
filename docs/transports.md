@@ -28,7 +28,7 @@ The transport (message queue) is selected with `--transport` and configured with
 }
 ```
 
-Queue hot reload is enabled with `--transport redis-sortedset --transport-config-file FILE --transport-config-watch-interval INTERVAL`. Only `queues` may change; URL, retry/result queue names, polling, batch, tracing, and any other transport fields are rejected until restart. An empty `queues` array drains all queues, and queues may be added again by a later reload. Inline `--transport-config` and deprecated per-backend queue configuration do not support hot reload.
+Queue hot reload is enabled with `--transport redis-sortedset --transport-config-file FILE --transport-config-watch-interval INTERVAL`. Only `queues` may change; URL, retry/result queue names, polling, batch, tracing, and any other transport fields are rejected until restart. The URL supplied by `--transport-url-file` is re-read on each reload, and a URL change requires a processor restart. An empty `queues` array drains all queues, and queues may be added again by a later reload. Inline `--transport-config` and deprecated per-backend queue configuration do not support hot reload.
 
 **`sql`:**
 ```json
@@ -62,11 +62,11 @@ Producers read results one of two ways. `GetResult`/`GetResults` delete the resu
 
 | Field | Transports | Default | Description |
 |-------|-----------|---------|-------------|
-| `url` | redis-* | `REDIS_URL` env | Redis/Valkey URL (e.g. `redis://user:pass@host:port/db`, `rediss://...` for TLS). An explicit `url` takes precedence; `REDIS_URL` fills it in only when empty. Required (one of the two). Credentials, TLS and client tuning in the URL apply to every `mode`. |
+| `url` | redis-* | — | Redis/Valkey URL (e.g. `redis://user:pass@host:port/db`, `rediss://...` for TLS). Required. Provide it inline, through `--transport-url-file`, or through the `REDIS_URL` fallback. An inline `url` wins over `--transport-url-file`, which wins over `REDIS_URL`. Credentials, TLS and client tuning in the URL apply to every `mode`. |
 | `mode` | redis-* | `standalone` | Redis topology: `standalone`, `cluster` or `sentinel`. See [Redis Cluster and Sentinel](#redis-cluster-and-sentinel). |
 | `addrs` | redis-* | — | Additional cluster seed nodes or sentinel addresses (`host:port`) beyond the host in `url`. Only valid with `mode: cluster` or `mode: sentinel`. |
 | `master_name` | redis-* | — | Sentinel-monitored master name. Required with `mode: sentinel`. |
-| `url` | sql | — | Postgres DSN with an explicit `sslmode`, such as `postgres://user:pass@host:port/db?sslmode=require`. Omitting `sslmode` means `prefer`, which the TLS 1.3 default rejects. An explicit `url` takes precedence; `SQL_URL` fills it in only when empty. Required (one of the two). |
+| `url` | sql | — | Postgres DSN with an explicit `sslmode`, such as `postgres://user:pass@host:port/db?sslmode=require`. Omitting `sslmode` means `prefer`, which the TLS 1.3 default rejects. Required. Provide it inline, through `--transport-url-file`, or through the `SQL_URL` fallback. An inline `url` wins over `--transport-url-file`, which wins over `SQL_URL`. |
 | `retry_queue_name` | redis-* | `retry-sortedset` | Sorted set used for retry scheduling. |
 | `result_queue_name` | redis-pubsub | `result-queue` | Channel for results. |
 | `result_queue_name` | redis-sortedset | `result-list` | List for results. |
@@ -228,7 +228,7 @@ You only need this format when publishing directly to the broker, bypassing a pr
 
 The Async Processor uses the Redis wire protocol for its message queue implementations (`redis-sortedset`, `redis-pubsub`) and dispatch gates (`redis`, `redis-leased-rate`, `redis-quota`). Redis-protocol-compatible backends such as [Valkey](https://valkey.io/) can be used with the existing Redis configuration surface.
 
-The `url` field in the transport configuration (see [Transport Configuration](#transport-configuration)), the `REDIS_URL` environment variable, and the deprecated `--redis.*` CLI flags all work unchanged with Valkey — point them at your Valkey endpoint the same way you would with Redis.
+The `url` field in the transport configuration (see [Transport Configuration](#transport-configuration)), `--transport-url-file`, the `REDIS_URL` environment variable, and the deprecated `--redis.*` CLI flags all work unchanged with Valkey — point them at your Valkey endpoint the same way you would with Redis.
 
 > **Note:** The `url`/`redis.*` naming is retained because it refers to the wire protocol, not a specific product.
 

@@ -45,7 +45,8 @@ make deploy-ap-on-k8s
 | `transport` | `redis-pubsub` | The transport (message queue) implementation. One of `redis-pubsub` (**deprecated**: it still works but will be removed in a future release), `redis-sortedset`, `gcp-pubsub`, `sql` (**experimental**). Gating is configured per queue/topic via `gate_type` in the transport config (this replaces the former `gcp-pubsub-gated` implementation). |
 | `transport-config` | — | Inline JSON transport configuration. See [Transport Configuration](transports.md#transport-configuration). Mutually exclusive with `transport-config-file`; exactly one of the two is required. |
 | `transport-config-file` | — | Path to a JSON file with the transport configuration. Mutually exclusive with `transport-config`. |
-| `transport-config-watch-interval` | `0` | For `redis-sortedset` only, periodically reloads the `queues` field from `transport-config-file`. The file must contain a complete valid transport configuration. Changes to other transport fields require a restart. |
+| `transport-url-file` | — | Path to a file containing the Redis or SQL URL. Used when the transport config does not set a non-empty `url`; takes precedence over `REDIS_URL` or `SQL_URL`. Requires `redis-pubsub`, `redis-sortedset`, or `sql`. |
+| `transport-config-watch-interval` | `0` | For `redis-sortedset` only, periodically reloads the `queues` field from `transport-config-file`. The file must contain a complete valid transport configuration. Changes to other transport fields, including the URL from `--transport-url-file`, require a restart. |
 | `pool-config-file` | — | Path to the JSON worker pool definitions. If omitted, a single `"default"` worker pool is created with concurrency determined by the global `concurrency` flag. See [Worker Pools Configuration](#worker-pools-configuration). |
 | `request-merge-policy-config-file` | — | Path to the JSON request merge policy specification (`type` and `parameters`). If not specified, defaults to the `random-robin` policy. The older `--request-merge-policy-config` name is a deprecated alias. |
 | `transform-config-file` | — | Path to the JSON request body transform configuration. Empty disables transforms. See [Request Body Transform Reference](request-body-transforms.md#request-body-transform-reference). |
@@ -78,6 +79,8 @@ These two flags let metric gates query a Prometheus API that requires a bearer t
 | `metrics-endpoint-auth` | `true` | Enables authentication and authorization of the metrics endpoint. |
 | `health-port` | `8081` | The health probe port. |
 | `metrics-backlog-poll-interval` | `15s` | Interval to poll the broker for queue backlog metrics (`0` disables). Only applies to transports that support it (`redis-sortedset`, `gcp-pubsub`, `sql`). |
+
+The Helm chart can create an optional NetworkPolicy that allows ingress to the health and metrics ports. It is disabled by default; set `ap.networkPolicy.enabled=true` to create it. When enabled, the policy allows those ports from any source.
 
 **TLS (inference gateway, Redis/Valkey, and PostgreSQL):**
 
