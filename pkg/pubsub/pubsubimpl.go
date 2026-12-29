@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -380,6 +381,18 @@ func (r *PubSubMQFlow) Shutdown() {
 	}
 }
 
+// subscriptionProjectAndName returns the project and the short name Cloud
+// Monitoring files a subscription under. subscriberID is either the short name,
+// which belongs to defaultProject, or the full
+// projects/<project>/subscriptions/<name> path: the two forms
+// pubsub.Client.Subscriber accepts.
+func subscriptionProjectAndName(defaultProject, subscriberID string) (project, name string) {
+	if parts := strings.Split(subscriberID, "/"); len(parts) == 4 {
+		return parts[1], parts[3]
+	}
+	return defaultProject, subscriberID
+}
+
 // QueueBacklog reports the number of undelivered messages per subscription,
 // sourced from the Cloud Monitoring metric
 // pubsub.googleapis.com/subscription/num_undelivered_messages. The value is
@@ -413,11 +426,12 @@ func (r *PubSubMQFlow) QueueBacklog(ctx context.Context) ([]pipeline.QueueBacklo
 	var firstErr error
 	for _, cd := range r.requestChannels {
 		subID := cd.subscriberID
+		project, name := subscriptionProjectAndName(r.projectID, subID)
 		req := &monitoringpb.ListTimeSeriesRequest{
-			Name: "projects/" + r.projectID,
+			Name: "projects/" + project,
 			Filter: fmt.Sprintf(
 				`metric.type="pubsub.googleapis.com/subscription/num_undelivered_messages" AND resource.labels.subscription_id="%s"`,
-				subID),
+				name),
 			Interval: interval,
 			View:     monitoringpb.ListTimeSeriesRequest_FULL,
 		}

@@ -17,6 +17,7 @@ The available gate types, at a glance:
 | `redis-quota` | admission | Per-attribute quota (rate limit or concurrency) via Redis. |
 | `sql-quota` | admission | `redis-quota` counted in the `sql` transport's Postgres database (**experimental**). |
 | `tier-priority-admission` | admission | Three-way verdict from saturation × tier × classification. |
+| `response-feedback` | admission | Paces per-band concurrency from router HTTP responses (queue delay, evictions, `429`/`502`/`503`/`504`, and `Retry-After`) without Prometheus. Evaluates before claiming on `redis-sortedset`. |
 | `composite` | combinator | Combines multiple gates: minimum budget across all inner dispatch gates, all-or-nothing quota acquisition across inner attribute gates. |
 | `wait-on-refuse` | combinator | Wraps an inner gate and converts `ActionRefuse` into `ActionWait` (parking in-memory instead of broker redelivery). |
 
@@ -172,6 +173,9 @@ The available gate types, at a glance:
   the key cannot be read or validated, so controllers should renew leases well
   before expiry. All Async replicas using the same `control_key` and `state_key`
   share one aggregate token bucket.
+
+Each query the Prometheus gates below send has 10 seconds to complete. A query that takes longer
+counts as failed.
 
 - `prometheus-saturation`: Queries Prometheus for a pool saturation metric. The gate closes (returns `0.0`) when saturation ≥ threshold; when open it returns `(1 - saturation) - (1 - threshold)`, i.e. the margin below the threshold.
   - `pool` (**required**): The inference pool name to filter metrics by.
@@ -389,10 +393,28 @@ The available gate types, at a glance:
 
 - `sql-quota` (**experimental**): The same quota as `redis-quota`, counted in the database of the `sql` transport, so it needs no Redis and works only with `--transport sql`. It takes the same parameters except `address`; `prefix` namespaces keys in the quota tables, and `window` applies only to `rate-limit` mode. Limits are exact across every processor sharing the database: each processor sends one query per quota key at a time, and requests that arrive meanwhile share the next query. A rate limit admits at most `limit` requests in any `window`; gates on the same key with different windows count separately. Concurrency slots belong to the processor that took them and stop counting once it stops heartbeating for `lease_ttl_seconds`, so a crashed processor's slots come back without a TTL on the counter.
 
-- `tier-priority-admission`: Implements a three-way admission verdict based on saturation, queue tier, and reservation classification. Saturation is determined by evaluating an inner gate: if the inner gate returns `ActionRefuse`, the pool is considered saturated. If the pool is saturated: (1) returns `ActionWait` if classification is `reserved` (parking worker threads cleanly); (2) drops immediately with a `429` status payload if tier is `interactive` and classification is `overflow`; (3) otherwise — including `async`/`batch` overflow and unclassified requests — returns `ActionRefuse` to place the request back in the queue. If not saturated, returns `ActionContinue`.
+- `tier-priority-admission`: Implements a three-way admission verdict based on saturation, queue tier, and reservation classification. Saturation is determined by evaluating an inner gate: if the inner gate returns `ActionRefuse` or `ActionWait`, the pool is considered saturated, and the inner gate's reason is kept on the verdict. An `ActionDrop` from the inner gate is returned unchanged. If the pool is saturated: (1) returns `ActionWait` if classification is `reserved` (parking worker threads cleanly); (2) drops immediately with a `429` status payload if tier is `interactive` and classification is `overflow`; (3) otherwise — including `async`/`batch` overflow and unclassified requests — returns `ActionRefuse` to place the request back in the queue. If not saturated, returns `ActionContinue`.
   - `saturation_gate` (**required**): The type string of the inner gate used to evaluate pool saturation (e.g. `"prometheus-query"`).
   - `saturation_gate_params` (optional): JSON-serialized string of parameters for the inner saturation gate.
   - `tier_label` (optional): The label key to check the queue's SLA tier. Default is `"tier"`.
+
+- `response-feedback`: Worker-pool concurrency gate (pool-level only, not supported on individual queues) that paces each `(classification, tier)` band from live `llm-d-router` HTTP responses (`x-llm-d-flow-queue-duration-ms`, `429` evictions and `Retry-After`, and `502`/`503`/`504`) without Prometheus or fixed latency targets. On `redis-sortedset`, a direct `response-feedback` pool gate evaluates before claiming messages from Redis, and workers also refuse already-buffered messages back to Redis while their band is paused; `sql`, `gcp-pubsub`, and supported combinator wrappers (`composite`, `wait-on-refuse`) run on workers and forward response feedback. `tier-priority-admission` rejects `response-feedback` (direct or nested) as `saturation_gate` because it drops `overflow` `interactive` requests with HTTP 429 on any refusal, while `response-feedback` starts at `min_window=1` and refuses on normal pacing. Inside `composite`, place `response-feedback` after any classifying quota gate so admission and outcome feedback use the same band key. See [docs/response-feedback.md](response-feedback.md) for the control laws, worked example, and failure modes.
+  - `min_window` (optional): Minimum concurrency window per band. Default is `1`.
+  - `max_window` (optional): Maximum concurrency window per band. Defaults to the owning worker pool's configured `workers` (fallback `16`).
+  - `max_retry_after` (optional): Upper bound on the base pause duration for `429`/`502`/`503`/`504` responses (Go duration string; `+0-25%` jitter is applied after clamping, so effective pauses reach up to `1.25x`). Default is `"5s"`.
+  - `tier_label` (optional): Queue label key combined with request classification to form the band key (`classification:tier`). Default is `"tier"`.
+
+  Minimal `worker-pools.json` entry (zero required `gate_params`):
+
+  ```json
+  [
+    {
+      "id": "teams",
+      "workers": 16,
+      "gate_type": "response-feedback"
+    }
+  ]
+  ```
 
 ## Combinator gates
 

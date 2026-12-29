@@ -126,3 +126,14 @@ func TestDetachedContextCreatesLinkedSpan(t *testing.T) {
 	}
 	t.Fatal("detached span not found")
 }
+
+func TestServiceName(t *testing.T) {
+	t.Setenv("OTEL_SERVICE_NAME", "")
+	if got := ServiceName(); got != defaultServiceName {
+		t.Errorf("ServiceName() = %q with OTEL_SERVICE_NAME empty, want %q", got, defaultServiceName)
+	}
+	t.Setenv("OTEL_SERVICE_NAME", "ap-test")
+	if got := ServiceName(); got != "ap-test" {
+		t.Errorf("ServiceName() = %q, want ap-test", got)
+	}
+}

@@ -10,6 +10,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/llm-d/llm-d-async/api"
+	"github.com/llm-d/llm-d-async/internal/feedback"
 	"github.com/llm-d/llm-d-async/pipeline"
 	"github.com/llm-d/llm-d-async/pkg/asyncworker"
 	"github.com/llm-d/llm-d-async/pkg/metrics"
@@ -93,13 +98,54 @@ func generateTestCert(t *testing.T, dir string) (caPath, certPath, keyPath strin
 	return caPath, certPath, keyPath
 }
 
-func TestBuildTLSConfig_noFlags(t *testing.T) {
+func TestBuildTLSConfig_defaultsToTLS13(t *testing.T) {
 	cfg, err := buildTLSConfig(TLSConfig{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	if cfg == nil || cfg.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("unexpected TLS config: %+v", cfg)
+	}
+}
+
+func TestInitInferenceClientDefaultsToHTTP2(t *testing.T) {
+	protos := make(chan string, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case protos <- r.Proto:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	client, err := initInferenceClient(TLSConfig{InsecureSkipVerify: true}, 1, WorkerConfig{})
+	if err != nil {
+		t.Fatalf("initInferenceClient() error = %v", err)
+	}
+	if _, err := client.SendRequest(context.Background(), server.URL, nil, []byte(`{}`)); err != nil {
+		t.Fatalf("SendRequest() error = %v", err)
+	}
+
+	select {
+	case proto := <-protos:
+		if proto != "HTTP/2.0" {
+			t.Fatalf("request protocol = %q, want HTTP/2.0", proto)
+		}
+	default:
+		t.Fatal("test server did not receive a request")
+	}
+}
+
+func TestBuildTLSConfig_TLS12Override(t *testing.T) {
+	cfg, err := buildTLSConfig(TLSConfig{MinVersion: "1.2"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if cfg != nil {
-		t.Error("expected nil config when no TLS flags are set")
+		t.Errorf("expected default transport TLS settings for explicit TLS 1.2, got %+v", cfg)
 	}
 }
 
@@ -136,8 +182,8 @@ func TestBuildTLSConfig_caCertOnly(t *testing.T) {
 	if cfg.RootCAs == nil {
 		t.Error("expected RootCAs to be populated")
 	}
-	if cfg.MinVersion != tls.VersionTLS12 {
-		t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tls.VersionTLS12)
+	if cfg.MinVersion != tls.VersionTLS13 {
+		t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tls.VersionTLS13)
 	}
 	if len(cfg.Certificates) != 0 {
 		t.Errorf("expected no client certificates, got %d", len(cfg.Certificates))
@@ -190,8 +236,8 @@ func TestBuildTLSConfig_insecureSkipVerify(t *testing.T) {
 	if !cfg.InsecureSkipVerify {
 		t.Error("expected InsecureSkipVerify to be true")
 	}
-	if cfg.MinVersion != tls.VersionTLS12 {
-		t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tls.VersionTLS12)
+	if cfg.MinVersion != tls.VersionTLS13 {
+		t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tls.VersionTLS13)
 	}
 }
 
@@ -265,11 +311,25 @@ func histogramSampleCount(c prometheus.Collector) uint64 {
 	return total
 }
 
+// startPolling polls reporter until the test ends, and then waits for the
+// poller to return: a last poll would write into the next test's metrics.
+func startPolling(t *testing.T, reporter pipeline.BacklogReporter) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pollBacklog(ctx, reporter, 10*time.Millisecond, nil)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
 func TestPollBacklogObservesDeadlineViews(t *testing.T) {
 	metrics.DeadlineProximity.Reset()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	// Cumulative counts for buckets 0, 1s, ..., 24h (see
 	// metrics.DeadlineProximityBucketLabels). Every poll replaces the
 	// snapshot, so the final state is deterministic regardless of tick count.
@@ -286,7 +346,7 @@ func TestPollBacklogObservesDeadlineViews(t *testing.T) {
 		Depth:          2,
 		ExpiringCounts: counts,
 	}}}
-	go pollBacklog(ctx, reporter, 10*time.Millisecond)
+	startPolling(t, reporter)
 	time.Sleep(50 * time.Millisecond)
 
 	if got := histogramSampleCount(metrics.DeadlineProximity); got != 9 {
@@ -306,15 +366,13 @@ func TestPollBacklogObservesDeadlineViews(t *testing.T) {
 func TestPollBacklogSkipsNilDeadlineViews(t *testing.T) {
 	metrics.DeadlineProximity.Reset()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	reporter := &fakeBacklogReporter{stats: []pipeline.QueueBacklogStat{{
 		QueueID:   "q1",
 		QueueName: "queue-1",
 		PoolName:  "pool-a",
 		Depth:     5,
 	}}}
-	go pollBacklog(ctx, reporter, 10*time.Millisecond)
+	startPolling(t, reporter)
 	time.Sleep(50 * time.Millisecond)
 
 	if got := histogramSampleCount(metrics.DeadlineProximity); got != 0 {
@@ -331,9 +389,7 @@ func TestPollBacklogRemovesDeletedQueueSnapshots(t *testing.T) {
 		ExpiringCounts: make([]pipeline.ExpiringCount, len(metrics.DeadlineProximityBuckets()))}
 	reporter := &fakeBacklogReporter{stats: []pipeline.QueueBacklogStat{labels}}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go pollBacklog(ctx, reporter, 10*time.Millisecond)
+	startPolling(t, reporter)
 	waitFor(t, "initial backlog snapshot", func() bool {
 		return testutil.CollectAndCount(metrics.BrokerBacklog) == 1
 	})
@@ -388,5 +444,99 @@ func TestGateWaitTimeoutOption(t *testing.T) {
 	opts.Worker.GateWaitTimeout = -time.Second
 	if err := opts.Validate(); err == nil || !strings.Contains(err.Error(), "--gate-wait-timeout must be non-negative") {
 		t.Fatalf("Validate() error = %v, want negative gate-wait-timeout error", err)
+	}
+}
+
+func TestLoadWorkerPoolsDeadlineScaling(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name, pools, wantErr string
+	}{
+		{"valid", `[{"id": "p", "workers": 1, "deadline_scaling": {"throughput_rps": 2, "cold_start_seconds": 60, "max_replicas": 8}}]`, ""},
+		{"no max_replicas", `[{"id": "p", "workers": 1, "deadline_scaling": {"throughput_rps": 2, "cold_start_seconds": 60}}]`, `pool "p": deadline_scaling.max_replicas`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, tc.name+".json")
+			if err := os.WriteFile(path, []byte(tc.pools), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			pools, _, err := loadWorkerPools(WorkerConfig{PoolConfigFile: path}, logr.Discard())
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want one containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ds := pools["p"].DeadlineScaling; ds == nil || ds.MaxReplicas != 8 {
+				t.Fatalf("pool deadline_scaling = %+v, want max_replicas 8", ds)
+			}
+		})
+	}
+}
+
+type stubFeedbackObserver struct {
+	observed []feedback.DispatchOutcome
+}
+
+var _ feedback.Observer = (*stubFeedbackObserver)(nil)
+
+func (s *stubFeedbackObserver) ObserveOutcome(_ *api.InternalRequest, _ time.Time, out feedback.DispatchOutcome) {
+	s.observed = append(s.observed, out)
+}
+
+func TestObserveOnlyGatePassesApplyRefusesWhenPausedAndForwardsOutcome(t *testing.T) {
+	obs := &stubFeedbackObserver{}
+	paused := false
+	g := observeOnlyGate{obs: obs, isPaused: func(*api.InternalRequest) bool { return paused }}
+
+	if got := g.Budget(t.Context()); got != 1.0 {
+		t.Fatalf("Budget() = %v, want 1.0", got)
+	}
+	var rels []pipeline.GateReleaseFunc
+	v, err := g.Apply(t.Context(), nil, &rels)
+	if err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if v.Action != pipeline.ActionContinue || len(rels) != 0 {
+		t.Fatalf("Apply() = (%v, len(rels)=%d), want (ActionContinue, 0)", v.Action, len(rels))
+	}
+
+	paused = true
+	v, err = g.Apply(t.Context(), nil, &rels)
+	if err != nil {
+		t.Fatalf("Apply() while paused error = %v", err)
+	}
+	if v.Action != pipeline.ActionRefuse || v.Reason != metrics.ReasonGateClosed || len(rels) != 0 {
+		t.Fatalf("Apply() while paused = (%v, reason=%q, len(rels)=%d), want (ActionRefuse, %q, 0)", v.Action, v.Reason, len(rels), metrics.ReasonGateClosed)
+	}
+
+	want := feedback.DispatchOutcome{StatusCode: 200, QueueDuration: 150 * time.Millisecond, Duration: time.Second}
+	g.ObserveOutcome(nil, time.Now(), want)
+	if len(obs.observed) != 1 || obs.observed[0] != want {
+		t.Fatalf("observed = %+v, want [%+v]", obs.observed, want)
+	}
+}
+
+func TestOTelJSONLogsOption(t *testing.T) {
+	if NewOptions().Observability.OTelJSONLogs {
+		t.Fatal("OpenTelemetry JSON logs are on by default")
+	}
+	if !newTestOptions(t, "--otel-json-logs").Observability.OTelJSONLogs {
+		t.Fatal("--otel-json-logs did not turn OpenTelemetry JSON logs on")
+	}
+}
+
+func TestTLSMinVersionOption(t *testing.T) {
+	opts := NewOptions()
+	if opts.TLS.MinVersion != "1.3" {
+		t.Fatalf("default TLS minimum version = %q, want %q", opts.TLS.MinVersion, "1.3")
+	}
+	opts.RedisConnection.URL = "redis://localhost:6379"
+	opts.TLS.MinVersion = "1.1"
+	if err := opts.Validate(); err == nil || !strings.Contains(err.Error(), "--tls-min-version") {
+		t.Fatalf("Validate() error = %v, want tls-min-version error", err)
 	}
 }

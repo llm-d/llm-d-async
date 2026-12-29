@@ -27,6 +27,9 @@ func NewQuotaStore(rdb redis.UniversalClient, slotTTL time.Duration) *QuotaStore
 // after this deadline.
 const quotaCallTimeout = 30 * time.Second
 
+// quotaRollbackTimeout limits the retry budget for synchronous best-effort cleanup.
+const quotaRollbackTimeout = 2 * time.Second
+
 // quotaCallGuardTTL outlasts the retries of one script call. The last attempt
 // starts within quotaCallTimeout of the first. The remaining 90s cover that
 // attempt's connection handshake and write, unless the Redis URL raises
@@ -45,15 +48,21 @@ func quotaCallGuardKey(key, token string) string {
 func (s *QuotaStore) AcquireSlot(ctx context.Context, key string, limit int) (func(), bool, error) {
 	// Use Lua script for atomic check and increment
 	script := `
-		if redis.call("EXISTS", KEYS[2]) == 1 then
-			return 1
+		local guard = redis.call("GET", KEYS[2])
+		if guard then
+			return tonumber(guard)
 		end
 		local current = redis.call("GET", KEYS[1])
 		if current and tonumber(current) >= tonumber(ARGV[1]) then
 			return 0
 		end
 		redis.call("SET", KEYS[2], "1", "PX", ARGV[3])
-		redis.call("INCR", KEYS[1])
+		local count = redis.pcall("INCR", KEYS[1])
+		if type(count) == "table" then
+			-- A failed increment must not be mistaken for a grant.
+			redis.call("SET", KEYS[2], "0", "PX", ARGV[3])
+			return count
+		end
 		-- Refresh the TTL on every acquire so the counter cannot expire while
 		-- requests are still in flight (#311 sibling). The key then expires only
 		-- after ARGV[2] seconds of total inactivity (crash-orphan cleanup).
@@ -73,8 +82,12 @@ func (s *QuotaStore) AcquireSlot(ctx context.Context, key string, limit int) (fu
 	keys := []string{key, quotaCallGuardKey(key, token)}
 	callCtx, cancel := context.WithTimeout(ctx, quotaCallTimeout)
 	defer cancel()
+	if err := callCtx.Err(); err != nil {
+		return nil, false, fmt.Errorf("acquire concurrency quota: %w", err)
+	}
 	res, err := s.rdb.Eval(callCtx, script, keys, limit, ttl, quotaCallGuardTTL.Milliseconds()).Int64()
 	if err != nil {
+		s.rollbackAcquire(keys, ttl)
 		return nil, false, fmt.Errorf("acquire concurrency quota: %w", err)
 	}
 	if res == 0 {
@@ -96,6 +109,34 @@ func (s *QuotaStore) AcquireSlot(ctx context.Context, key string, limit int) (fu
 		}
 	}
 	return release, true, nil
+}
+
+// rollbackAcquire reuses the acquire guard to undo its grant at most once.
+func (s *QuotaStore) rollbackAcquire(keys []string, ttl int) {
+	script := `
+		local guard = redis.call("GET", KEYS[2])
+		if guard == "0" then
+			return 0
+		end
+		local remaining = redis.call("PTTL", KEYS[2])
+		-- Fence a delayed acquire with the same token, even if it has not run.
+		redis.call("SET", KEYS[2], "0", "PX", ARGV[2])
+		-- The guard can outlive the counter. Only roll back while the original
+		-- counter's TTL still guarantees it has not expired and been recreated.
+		if guard == "1" and remaining > 0 and tonumber(ARGV[2]) - remaining < tonumber(ARGV[1]) * 1000 then
+			local current = redis.call("GET", KEYS[1])
+			if current and tonumber(current) > 0 then
+				redis.call("DECR", KEYS[1])
+			end
+		end
+		return 0
+	`
+	// The acquire context may be canceled even when the increment succeeded.
+	ctx, cancel := context.WithTimeout(context.Background(), quotaRollbackTimeout)
+	defer cancel()
+	if err := s.rdb.Eval(ctx, script, keys, ttl, quotaCallGuardTTL.Milliseconds()).Err(); err != nil {
+		log.Log.Error(err, "Failed to roll back concurrency quota acquire", "key", keys[0])
+	}
 }
 
 // releaseSlot returns one reservation on key and reports the count

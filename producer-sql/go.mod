@@ -1,6 +1,6 @@
 module github.com/llm-d/llm-d-async/producer-sql
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/exaring/otelpgx v0.14.0
@@ -25,8 +25,8 @@ require (
 	go.opentelemetry.io/otel/metric v1.48.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 )
 
 replace github.com/llm-d/llm-d-async/api => ../api

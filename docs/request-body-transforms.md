@@ -37,7 +37,7 @@ ap:
 
 The chain does not work out which plugin owns a request; each plugin decides for itself. The worker runs it in two steps:
 
-1. **Validate, before dispatch:** every plugin's `Validate` runs, in `requestTransforms` order. The first error fails the request; no plugin is skipped at this step.
+1. **Validate, before dispatch:** every plugin's `Validate` runs, in `requestTransforms` order. The first error fails the request with `INVALID_REQUEST`.
 2. **Transform, at each dispatch attempt:** plugins run in order until one handles the request (`handled=true`), whose body is sent; the rest are skipped. An error ends the chain, and the request is handled as described in [Failures](#failures).
 
 An error from any plugin, at either step, stops the chain, even when that plugin was not the one meant to handle the request: no later plugin gets to run. A `Validate` error fails the request; a `Transform` error is retried or fails it as described in [Failures](#failures). So each plugin must claim only the requests it owns and pass on the rest, in both steps:
@@ -54,9 +54,10 @@ Transforms run on every dispatch attempt, including retries. A plugin that also 
 - If the request's own deadline expires while the transform runs, the result is `DEADLINE_EXCEEDED`.
 - If `--request-timeout`, which limits one attempt, stops the transform while the request's deadline is still ahead, the request is retried with backoff.
 - If the processor shuts down while the transform runs, the request is re-enqueued and the interrupted attempt is not counted.
-- Any other error fails the request with `INVALID_REQUEST`.
+- `AUTH_ERROR` and `PARSE_ERROR` fail the request with the corresponding result code. For example, storage credentials rejected while fetching an object yield `AUTH_ERROR`.
+- `INVALID_REQ`, an empty category, and errors without an `api.InferenceError` yield `INVALID_REQUEST`. An explicit `UNKNOWN` or any other unrecognized non-empty category yields `INFERENCE_ERROR`.
 
-For an `api.ClientError`, the error result, the span and the retry log carry its category and message but not the cause it wraps in `RawError`, so a plugin can keep an SDK error (with request IDs or signed URLs) for `errors.Is`/`errors.As` without it reaching results or traces. This only drops `RawError`: other errors, and any text wrapped around the `ClientError`, are reported as they are. The span records the error's own category, while the result code stays `INVALID_REQUEST`.
+For an `api.ClientError`, the error result, the span and the retry log carry its category and message but not the cause it wraps in `RawError`, so a plugin can keep an SDK error (with request IDs or signed URLs) for `errors.Is`/`errors.As` without it reaching results or traces. This only drops `RawError`: other errors, and any text wrapped around the `ClientError`, are reported as they are.
 
 ## `gcs_uri_multipart` plugin
 

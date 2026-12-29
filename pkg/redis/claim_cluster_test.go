@@ -165,6 +165,27 @@ func TestClusterKeys_AckResultSameSlotStaysAtomic(t *testing.T) {
 	}
 }
 
+// The drop script cannot read a retry queue in another slot: a parked claim
+// whose retry still waits there is kept, one whose retry is back in its
+// request queue is dropped.
+func TestClusterKeys_ShutdownDropsParkedClaimOnceItsRetryIsBack(t *testing.T) {
+	if sameHashSlot("{q}:claim-owners", "retry-sortedset") {
+		t.Fatal("test fixture: the retry queue must live in a different slot than the queue")
+	}
+	for _, back := range []bool{false, true} {
+		s, rdb, ctx, _ := newClaimTestFlow(t)
+		old, member := parkedRetry(t, s, rdb, "c1", true)
+		if back {
+			rdb.ZRem(ctx, old.retryQueue(), member)
+			rdb.ZAdd(ctx, "q", redis.Z{Score: testScore, Member: member})
+		}
+		old.Shutdown()
+		if n, _ := rdb.HLen(ctx, newClaimKeys("q", true).claimed).Result(); (n == 1) == back {
+			t.Fatalf("retry back in its queue = %v: claim kept = %v", back, n == 1)
+		}
+	}
+}
+
 func TestClusterKeys_AckResultDropsThePayloadKeyAfterThePush(t *testing.T) {
 	for name, resultList := range map[string]string{"cross-slot list": "results", "same-slot list": "{q}:results"} {
 		t.Run(name, func(t *testing.T) {
