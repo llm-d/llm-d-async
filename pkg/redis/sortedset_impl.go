@@ -1338,6 +1338,12 @@ func (r *RedisSortedSetFlow) retryWorker(ctx context.Context) {
 	}
 }
 
+// retryNowSeconds keeps retry scores in Unix seconds without rounding the
+// start of a backoff or the mover's cutoff down to the previous whole second.
+func retryNowSeconds() float64 {
+	return float64(time.Now().UnixNano()) / float64(time.Second)
+}
+
 func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeline.RetryMessage) {
 	if len(batch) == 0 {
 		return
@@ -1378,7 +1384,7 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 		// directly: there the score means deadline and a peek would pick a
 		// future-scored retry immediately (and ahead of all fresh traffic,
 		// since now+backoff sorts below any realistic deadline).
-		retryScore := float64(time.Now().Unix()) + msg.BackoffDurationSeconds
+		retryScore := retryNowSeconds() + msg.BackoffDurationSeconds
 		entry := retryEntry{
 			queue:       r.retryQueue(),
 			value:       redis.Z{Score: retryScore, Member: string(bytes)},
@@ -1595,10 +1601,10 @@ func (r *RedisSortedSetFlow) retryMover(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			now := float64(time.Now().Unix())
+			now := retryNowSeconds()
 			members, err := r.rdb.ZRangeArgs(ctx, redis.ZRangeArgs{
 				Key: r.retryQueue(), ByScore: true,
-				Start: "-inf", Stop: fmt.Sprintf("%f", now),
+				Start: "-inf", Stop: strconv.FormatFloat(now, 'f', -1, 64),
 				Count: int64(r.batchSize), Offset: 0,
 			}).Result()
 			if err != nil {
