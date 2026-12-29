@@ -66,7 +66,7 @@ Producers read results one of two ways. `GetResult`/`GetResults` delete the resu
 | `mode` | redis-* | `standalone` | Redis topology: `standalone`, `cluster` or `sentinel`. See [Redis Cluster and Sentinel](#redis-cluster-and-sentinel). |
 | `addrs` | redis-* | — | Additional cluster seed nodes or sentinel addresses (`host:port`) beyond the host in `url`. Only valid with `mode: cluster` or `mode: sentinel`. |
 | `master_name` | redis-* | — | Sentinel-monitored master name. Required with `mode: sentinel`. |
-| `url` | sql | — | Postgres DSN: `postgres://user:pass@host:port/db`. An explicit `url` takes precedence; `SQL_URL` fills it in only when empty. Required (one of the two). |
+| `url` | sql | — | Postgres DSN with an explicit `sslmode`, such as `postgres://user:pass@host:port/db?sslmode=require`. Omitting `sslmode` means `prefer`, which the TLS 1.3 default rejects. An explicit `url` takes precedence; `SQL_URL` fills it in only when empty. Required (one of the two). |
 | `retry_queue_name` | redis-* | `retry-sortedset` | Sorted set used for retry scheduling. |
 | `result_queue_name` | redis-pubsub | `result-queue` | Channel for results. |
 | `result_queue_name` | redis-sortedset | `result-list` | List for results. |
@@ -106,7 +106,7 @@ Each entry in `queues`/`topics` describes one request source and where its reque
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
-| `queue_name` (Redis) / `subscriber_id` (Pub/Sub) | yes | — | The Redis channel/sorted-set name, or the GCP Pub/Sub subscriber ID. |
+| `queue_name` (Redis) / `subscriber_id` (Pub/Sub) | yes | — | The Redis channel/sorted-set name, or the GCP Pub/Sub subscriber ID. The full `projects/<project>/subscriptions/<name>` path also works, and is needed for a subscription in another project. |
 | `igw_base_url` | yes | — | Base URL of `llm-d-router`, an inference gateway, or target model server. |
 | `request_path_url` | no | `/v1/completions` | Request path (e.g. `/v1/chat/completions`). |
 | `inference_objective` | no | — | InferenceObjective for requests (set as the HTTP header `x-llm-d-inference-objective` if not empty). |
@@ -203,7 +203,7 @@ Results are written to the result queue/topic with the following structure:
 | `payload_encoding` | string | Absent when `payload` is the body itself. `base64` when the body was not valid UTF-8 (audio, images) and `payload` holds its standard base64. Go consumers can call `ResultMessage.Body()`. |
 | `content_type` | string | The inference response's `Content-Type` header, when it had one. |
 | `headers` | object | Inference response headers matching `--result-header-prefixes` (chart: `ap.resultHeaderPrefixes`), keyed by lowercase name. Repeated headers are joined with `, `. Absent when none match. |
-| `error_code` | string | Set for non-HTTP failures (when `status_code` is absent): `DEADLINE_EXCEEDED`, `CANCELLED`, `GATE_DROPPED`, `GATE_ERROR`, `INFERENCE_ERROR`, `INVALID_REQUEST`, `PAYLOAD_UNAVAILABLE`. A response larger than `--max-response-bytes` (chart: `ap.maxResponseBytes`) is not retried and yields `INFERENCE_ERROR`. |
+| `error_code` | string | Set for non-HTTP failures (when `status_code` is absent): `DEADLINE_EXCEEDED`, `CANCELLED`, `GATE_DROPPED`, `GATE_ERROR`, `INFERENCE_ERROR`, `INVALID_REQUEST`, `AUTH_ERROR`, `PARSE_ERROR`, `PAYLOAD_UNAVAILABLE`. See [request transform failures](request-body-transforms.md#failures) for the category mapping. A response larger than `--max-response-bytes` (chart: `ap.maxResponseBytes`) is not retried and yields `INFERENCE_ERROR`. |
 | `error_message` | string | Human-readable description accompanying `error_code` |
 
 `--max-response-bytes` limits the response body before encoding. A base64-encoded body is about 4/3 of that size on the result transport, so size the limit to what the transport can deliver:
@@ -281,7 +281,7 @@ The producer writes each payload inline in the queued request. With `producer.Wi
 - `redis.url`: Redis/Valkey URL (e.g. `redis://user:pass@host:port/db` or `rediss://...` for TLS). Supports Redis-protocol-compatible backends such as Valkey. Can also be set via `REDIS_URL` env var.
 - `redis.ss.igw-base-url`: Base URL of the IGW (e.g. https://localhost:30800).<br> Mutually exclusive with `redis.ss.queues-config-file` flag.
 - `redis.ss.request-path-url`: Request path url (e.g.: "/v1/completions"). <br> Mutually exclusive with `redis.ss.queues-config-file` flag.
-- `redis.ss.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-gateway-inference-objective if not empty).  <br> Mutually exclusive with `redis.ss.queues-config-file` flag.
+- `redis.ss.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-llm-d-inference-objective if not empty).  <br> Mutually exclusive with `redis.ss.queues-config-file` flag.
 - `redis.ss.request-queue-name`: The name of the sorted-set for the requests. Default is <u>request-sortedset</u>.  <br> Mutually exclusive with `redis.ss.queues-config-file` flag.
 - `redis.ss.result-queue-name`: The name of the list for the results. Default is <u>result-list</u>.
 - `redis.ss.queues-config-file`: The configuration file name when using multiple queues — a JSON array of [queue entries](#queue-and-topic-entry-fields). <br> Mutually exclusive with `redis.ss.igw-base-url`, `redis.ss.request-queue-name`, `redis.ss.request-path-url` and `redis.ss.inference-objective` flags.
@@ -312,7 +312,7 @@ This transport does not support per-queue dispatch gates (see [Queue and Topic E
 - `redis.url`: Redis/Valkey URL (e.g. `redis://user:pass@host:port/db` or `rediss://...` for TLS). Supports Redis-protocol-compatible backends such as Valkey. Can also be set via `REDIS_URL` env var.
 - `redis.igw-base-url`: Base URL of the IGW (e.g. https://localhost:30800).<br> Mutually exclusive with `redis.queues-config-file` flag.
 - `redis.request-path-url`: Request path url (e.g.: "/v1/completions"). <br> Mutually exclusive with `redis.queues-config-file` flag.
-- `redis.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-gateway-inference-objective if not empty).  <br> Mutually exclusive with `redis.queues-config-file` flag.
+- `redis.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-llm-d-inference-objective if not empty).  <br> Mutually exclusive with `redis.queues-config-file` flag.
 - `redis.request-queue-name`: The name of the channel for the requests. Default is <u>request-queue</u>.  <br> Mutually exclusive with `redis.queues-config-file` flag.
 - `redis.retry-queue-name`: The name of the channel for the retries. Default is <u>retry-sortedset</u>.
 - `redis.result-queue-name`: The name of the channel for the results. Default is <u>result-queue</u>.
@@ -345,7 +345,7 @@ The GCP PubSub implementation requires the user to configure the following:
 - `pubsub.project-id`: The name GCP project ID using the PubSub API.
 - `pubsub.igw-base-url`: Base URL of the IGW (e.g. https://localhost:30800).<br> Mutually exclusive with `pubsub.topics-config-file` flag.
 - `pubsub.request-path-url`: Request path url (e.g.: "/v1/completions"). <br> Mutually exclusive with `pubsub.topics-config-file` flag.
-- `pubsub.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-gateway-inference-objective if not empty). <br> Mutually exclusive with `pubsub.topics-config-file` flag.
+- `pubsub.inference-objective`: InferenceObjective to use for requests (set as the HTTP header x-llm-d-inference-objective if not empty). <br> Mutually exclusive with `pubsub.topics-config-file` flag.
 - `pubsub.request-subscriber-id`: The subscriber ID for the requests topic.<br> Mutually exclusive with `pubsub.topics-config-file` flag.
 - `pubsub.result-topic-id`: The results topic ID.
 - `pubsub.batch-size`: Number of inflight messages. Default is <u>10</u>.

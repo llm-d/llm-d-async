@@ -65,8 +65,10 @@ These two flags let metric gates query a Prometheus API that requires a bearer t
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `request-timeout` | `5m` | Timeout for individual inference requests. |
+| `request-timeout` | `5m` | Timeout for one inference attempt. An attempt it cuts off is retried with backoff while the request's own deadline is ahead; only the deadline ends a request as `DEADLINE_EXCEEDED`. |
 | `drain-timeout` | `2m` | Maximum time to wait for in-flight requests to complete after SIGTERM. |
+
+`request-timeout` trade-off: a generation that needs longer than `request-timeout` never completes. Each attempt is cut off and retried until the request's own deadline, and every attempt holds a worker slot for the full timeout; with the `5m` default and a 24h deadline that is about 250 attempts. Set `request-timeout` above the longest generation you expect.
 
 **Ports and endpoints:**
 
@@ -77,13 +79,23 @@ These two flags let metric gates query a Prometheus API that requires a bearer t
 | `health-port` | `8081` | The health probe port. |
 | `metrics-backlog-poll-interval` | `15s` | Interval to poll the broker for queue backlog metrics (`0` disables). Only applies to transports that support it (`redis-sortedset`, `gcp-pubsub`, `sql`). |
 
-**TLS (outbound, towards the inference gateway):**
+**TLS (inference gateway, Redis/Valkey, and PostgreSQL):**
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `tls-ca-cert` | — | Path to CA certificate file (PEM) for verifying the inference gateway. |
 | `tls-cert` / `tls-key` | — | Paths to client certificate/key files (PEM) for mTLS. Must be provided together. |
 | `tls-insecure-skip-verify` | `false` | Skip TLS certificate verification (dev/test only). |
+| `tls-min-version` | `1.3` | Minimum TLS version for the inference gateway, Redis/Valkey, and PostgreSQL. |
+
+`tls-min-version` does not enable TLS. Use `https://` for the inference gateway,
+`rediss://` for Redis/Valkey, and PostgreSQL `sslmode=require`, `sslmode=verify-ca`,
+or `sslmode=verify-full`. PostgreSQL `sslmode=prefer` (the default when omitted)
+and `sslmode=allow` are rejected because they can use plaintext. With the TLS 1.3
+default, Async cannot connect to an
+endpoint that supports only TLS 1.2, such as an older Redis server. Set
+`--tls-min-version=1.2`, or Helm value `ap.tls.minVersion: "1.2"`, for that
+endpoint. For PostgreSQL without TLS, use `sslmode=disable`.
 
 **Logging:**
 
@@ -91,6 +103,7 @@ These two flags let metric gates query a Prometheus API that requires a bearer t
 |------|---------|-------------|
 | `v` | `2` | Log level verbosity. |
 | `zap-*` | — | Standard controller-runtime zap flags (`zap-devel`, `zap-encoder`, `zap-log-level`, `zap-stacktrace-level`, `zap-time-encoding`). |
+| `otel-json-logs` | `false` | Write logs to stdout as OpenTelemetry JSON records instead of the `zap-encoder` format. See [OpenTelemetry JSON Logs](observability.md#opentelemetry-json-logs). |
 
 > **Deprecated:** The per-backend flags — `--message-queue-impl`, `--redis.url`, `--redis.*`, `--redis.ss.*`, `--pubsub.*`, `--redis-tracing`, and `--request-merge-policy-config` — still work for backwards compatibility but are deprecated. When used, the processor logs a warning and translates them into the transport config. `--transport`/`--transport-config` take precedence when both are set. The legacy flags are documented per backend under [Implementations](transports.md#implementations).
 
@@ -115,5 +128,6 @@ When using multiple queues or topics, the worker capacities and pool-level gates
 **Fields:**
 - `id` (required): Unique pool identifier referenced by queue/topic configurations.
 - `workers` (required): Number of concurrent workers dedicated to this pool. Must be positive.
-- `gate_type` (optional): The type of dispatch gate to apply to the pool (e.g. `local-max-concurrency`, `prometheus-saturation`).
+- `gate_type` (optional): The type of dispatch gate to apply to the pool (e.g. `local-max-concurrency`, `prometheus-saturation`, `response-feedback`).
 - `gate_params` (optional): Key-value parameters configuring the gate.
+- `deadline_scaling` (optional): **Experimental.** Publishes `llm_d_async_async_pool_deadline_required_replicas` for the pool (see [Deadline Scaling](deadline-scaling.md#worker-pools)), on the `redis-sortedset` and `sql` transports only; on other transports, or with backlog polling off, the processor logs a warning and ignores it. Fields: `throughput_rps` (items one replica finishes per second; a queue's own `deadline_scaling.throughput_rps` overrides it for that queue), `cold_start_seconds`, `max_replicas`, and optional `safety_factor` in (0, 1].

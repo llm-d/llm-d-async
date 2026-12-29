@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"crypto/tls"
 	"strings"
 	"testing"
 
@@ -45,6 +46,15 @@ func TestUniversalOptions_MapsURLAndTopology(t *testing.T) {
 		}
 		if o.MasterName != "mymaster" || strings.Join(o.Addrs, ",") != "s1:26379,s2:26379" || o.DB != 1 || o.IsClusterMode {
 			t.Fatalf("unexpected options: %+v", o)
+		}
+	})
+	t.Run("TLS minimum version is applied to rediss", func(t *testing.T) {
+		o, err := universalOptions(ConnectionConfig{URL: "rediss://h1:6379", TLSMinVersion: tls.VersionTLS13})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.TLSConfig == nil || o.TLSConfig.MinVersion != tls.VersionTLS13 {
+			t.Fatalf("unexpected TLS config: %+v", o.TLSConfig)
 		}
 	})
 }

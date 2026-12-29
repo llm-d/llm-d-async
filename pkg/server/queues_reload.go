@@ -53,6 +53,7 @@ func startQueuesConfigReload(
 				logger.Error(err, "Failed to parse queues config file; keeping last good queues")
 				return
 			}
+			cfg.TLSMinVersion = lastGood.TLSMinVersion
 			if reflect.DeepEqual(cfg, lastGood) {
 				return
 			}
