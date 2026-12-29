@@ -8,7 +8,7 @@ func TestNewestRelease(t *testing.T) {
 		refs []string
 		want string
 	}{
-		{"numeric order", []string{"refs/tags/v0.9.1", "refs/tags/v0.10.0", "refs/tags/v1.0.0", "refs/tags/v1.1.0"}, "v1.1.0"},
+		{"numeric order", []string{"refs/tags/v1.10.0", "refs/tags/v1.9.0", "refs/tags/v0.10.1"}, "v1.10.0"},
 		{"pre-releases skipped", []string{"refs/tags/v1.0.0", "refs/tags/v1.1.0-rc.1", "refs/tags/v0.7.0-RC3"}, "v1.0.0"},
 		{"ls-remote output", []string{"f4b9322", "refs/tags/v1.1.0", "b9c83e0", "refs/tags/v1.0.0", "refs/heads/main", "refs/tags/v0"}, "v1.1.0"},
 		{"none", []string{"refs/tags/v0", "refs/tags/v1.0.0-rc.1", "refs/heads/main"}, ""},
