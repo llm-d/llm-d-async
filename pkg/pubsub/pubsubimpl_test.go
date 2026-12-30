@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	monitoring "cloud.google.com/go/monitoring/apiv3/v2"
+	"cloud.google.com/go/monitoring/apiv3/v2/monitoringpb"
 	"cloud.google.com/go/pubsub/v2"
 	"cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
 	"cloud.google.com/go/pubsub/v2/pstest"
@@ -470,5 +474,89 @@ func TestQueueBacklogMarksSourceUnavailableWithoutMetricClient(t *testing.T) {
 	}
 	if stats[0].Depth != 0 || stats[0].SourceAvailable {
 		t.Fatalf("backlog without metric client = %+v, want unavailable zero sentinel", stats[0])
+	}
+}
+
+// fakeMonitoringServer holds one undelivered-message sample per subscription,
+// keyed the way Cloud Monitoring stores it: by project and short name.
+type fakeMonitoringServer struct {
+	monitoringpb.UnimplementedMetricServiceServer
+	depths map[string]int64 // "projects/<project> <short name>" -> depth
+}
+
+func (s *fakeMonitoringServer) ListTimeSeries(_ context.Context, req *monitoringpb.ListTimeSeriesRequest) (*monitoringpb.ListTimeSeriesResponse, error) {
+	resp := &monitoringpb.ListTimeSeriesResponse{}
+	for key, depth := range s.depths {
+		project, name, _ := strings.Cut(key, " ")
+		if req.GetName() != project || !strings.Contains(req.GetFilter(), fmt.Sprintf(`resource.labels.subscription_id=%q`, name)) {
+			continue
+		}
+		resp.TimeSeries = append(resp.TimeSeries, &monitoringpb.TimeSeries{
+			Points: []*monitoringpb.Point{{
+				Value: &monitoringpb.TypedValue{Value: &monitoringpb.TypedValue_Int64Value{Int64Value: depth}},
+			}},
+		})
+	}
+	return resp, nil
+}
+
+func newFakeMetricClient(t *testing.T, depths map[string]int64) *monitoring.MetricClient {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := grpc.NewServer()
+	monitoringpb.RegisterMetricServiceServer(srv, &fakeMonitoringServer{depths: depths})
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	client, err := monitoring.NewMetricClient(context.Background(),
+		option.WithEndpoint(lis.Addr().String()),
+		option.WithoutAuthentication(),
+		option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
+	)
+	if err != nil {
+		t.Fatalf("NewMetricClient: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func TestQueueBacklogFindsTheSubscriptionInEitherForm(t *testing.T) {
+	client := newFakeMetricClient(t, map[string]int64{
+		"projects/" + testProject + " sub-1": 500,
+		"projects/other-project sub-1":       7,
+	})
+	for _, tc := range []struct {
+		name         string
+		subscriberID string
+		wantDepth    int64
+	}{
+		{"short name", "sub-1", 500},
+		{"full path", "projects/" + testProject + "/subscriptions/sub-1", 500},
+		{"full path in another project", "projects/other-project/subscriptions/sub-1", 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flow := &PubSubMQFlow{
+				projectID:       testProject,
+				metricClient:    client,
+				requestChannels: []RequestChannelData{{subscriberID: tc.subscriberID}},
+			}
+
+			stats, err := flow.QueueBacklog(context.Background())
+			if err != nil {
+				t.Fatalf("QueueBacklog returned error: %v", err)
+			}
+			if len(stats) != 1 {
+				t.Fatalf("QueueBacklog returned %d stats, want 1", len(stats))
+			}
+			if stats[0].Depth != tc.wantDepth || !stats[0].SourceAvailable {
+				t.Errorf("backlog = %+v, want depth %d from an available source", stats[0], tc.wantDepth)
+			}
+			if stats[0].QueueID != tc.subscriberID || stats[0].QueueName != tc.subscriberID {
+				t.Errorf("queue labels = %q, %q, want the configured %q", stats[0].QueueID, stats[0].QueueName, tc.subscriberID)
+			}
+		})
 	}
 }

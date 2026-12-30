@@ -81,18 +81,9 @@ Transport config JSON document passed via --transport-config. On the new surface
 it is ap.transportConfig verbatim; otherwise it is synthesized from the deprecated
 per-backend values so existing values files keep working.
 */}}
-{{- define "llm-d-async.urlEnvVar" -}}
-{{- $transport := include "llm-d-async.transport" . -}}
-{{- if hasPrefix "redis" $transport -}}
-REDIS_URL
-{{- else if eq $transport "sql" -}}
-SQL_URL
-{{- end -}}
-{{- end -}}
-
 {{- define "llm-d-async.transportConfig" -}}
 {{- if .Values.ap.transport -}}
-{{- /* urlSecret is a chart-only directive (it wires REDIS_URL from a Secret);
+{{- /* urlSecret is a chart-only directive (it mounts the Secret and passes its URL through --transport-url-file);
        strip it so it is never passed to the processor or rendered into args. */ -}}
 {{- omit .Values.ap.transportConfig "urlSecret" | toJson -}}
 {{- else -}}
@@ -101,9 +92,43 @@ SQL_URL
 {{- end }}
 
 {{/*
+Normalized inline transport URL. Empty and whitespace-only values are unset.
+*/}}
+{{- define "llm-d-async.inlineTransportURL" -}}
+{{- if .Values.ap.transport -}}
+{{- trim (toString (default "" (dig "url" "" (.Values.ap.transportConfig | default dict)))) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Normalized URL value for a chart-created transport Secret.
+*/}}
+{{- define "llm-d-async.urlSecretURL" -}}
+{{- if .Values.ap.transport -}}
+{{- trim (toString (default "" (dig "urlSecret" "url" "" (.Values.ap.transportConfig | default dict)))) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+User-provided name of an existing transport URL Secret.
+*/}}
+{{- define "llm-d-async.urlSecretRefName" -}}
+{{- if .Values.ap.transport -}}
+{{- trim (toString (default "" (dig "urlSecret" "name" "" (.Values.ap.transportConfig | default dict)))) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Normalized deprecated Redis URL.
+*/}}
+{{- define "llm-d-async.legacyRedisURL" -}}
+{{- trim (toString (default "" .Values.ap.redis.url)) -}}
+{{- end }}
+
+{{/*
 Synthesize a transport config JSON document from the deprecated per-backend chart
 values (ap.redis.* / ap.gcpPubSub.* / ap.otel.redisTracing). The Redis "url" is
-deliberately left unset so the injected REDIS_URL env var supplies it.
+deliberately left unset so the mounted urlSecret supplies it.
 */}}
 {{- define "llm-d-async.legacyTransportConfig" -}}
 {{- $ap := .Values.ap -}}
@@ -165,9 +190,9 @@ notice never fires for a non-Redis backend or when urlSecret already supersedes 
 */}}
 {{- define "llm-d-async.usingDeprecatedRedisConn" -}}
 {{- $transport := include "llm-d-async.transport" . -}}
-{{- $ts := .Values.ap.transportConfig | default dict -}}
-{{- $hasUrlSecret := or (dig "urlSecret" "url" "" $ts) (dig "urlSecret" "name" "" $ts) -}}
-{{- if and (hasPrefix "redis" $transport) (not $hasUrlSecret) (or .Values.ap.redis.url .Values.ap.redis.secretName) -}}
+{{- $hasURLSecret := or (include "llm-d-async.urlSecretURL" .) (include "llm-d-async.urlSecretRefName" .) -}}
+{{- $legacyRedisURL := include "llm-d-async.legacyRedisURL" . -}}
+{{- if and (hasPrefix "redis" $transport) (not $hasURLSecret) (or $legacyRedisURL .Values.ap.redis.secretName) -}}
 true
 {{- end -}}
 {{- end }}
@@ -184,18 +209,21 @@ Name of the connection Secret the chart creates from a literal URL.
 {{- end }}
 
 {{/*
-Resolve the Redis secret name.
-If redis.url is set, the chart creates a Secret named <fullname>-redis.
-Otherwise, use the user-provided redis.secretName.
+Resolve the URL Secret name for the Redis or SQL transports. If redis.url is
+set, the chart creates a Secret named <fullname>-redis; otherwise it uses the
+user-provided Secret name.
 */}}
-{{- define "llm-d-async.redisSecretName" -}}
-{{- $ts := .Values.ap.transportConfig | default dict -}}
+{{- define "llm-d-async.urlSecretName" -}}
 {{- $transport := include "llm-d-async.transport" . -}}
-{{- if and .Values.ap.transport (dig "urlSecret" "url" "" $ts) -}}
+{{- $usesURL := or (hasPrefix "redis" $transport) (eq $transport "sql") -}}
+{{- $urlSecretURL := include "llm-d-async.urlSecretURL" . -}}
+{{- $urlSecretRefName := include "llm-d-async.urlSecretRefName" . -}}
+{{- $legacyRedisURL := include "llm-d-async.legacyRedisURL" . -}}
+{{- if and $usesURL .Values.ap.transport $urlSecretURL -}}
 {{- include "llm-d-async.createdSecretName" . -}}
-{{- else if and .Values.ap.transport (dig "urlSecret" "name" "" $ts) -}}
-{{- dig "urlSecret" "name" "" $ts -}}
-{{- else if and (hasPrefix "redis" $transport) .Values.ap.redis.url -}}
+{{- else if and $usesURL .Values.ap.transport $urlSecretRefName -}}
+{{- $urlSecretRefName -}}
+{{- else if and (hasPrefix "redis" $transport) $legacyRedisURL -}}
 {{- printf "%s-redis" (include "llm-d-async.fullname" .) -}}
 {{- else if hasPrefix "redis" $transport -}}
 {{- .Values.ap.redis.secretName -}}
@@ -203,17 +231,20 @@ Otherwise, use the user-provided redis.secretName.
 {{- end }}
 
 {{/*
-Resolve the Redis secret key.
-When the chart creates the Secret, the key is always "url".
+Resolve the URL Secret key. When the chart creates the Secret, the key is
+always "url".
 */}}
-{{- define "llm-d-async.redisSecretKey" -}}
-{{- $ts := .Values.ap.transportConfig | default dict -}}
+{{- define "llm-d-async.urlSecretKey" -}}
 {{- $transport := include "llm-d-async.transport" . -}}
-{{- if and .Values.ap.transport (dig "urlSecret" "url" "" $ts) -}}
+{{- $usesURL := or (hasPrefix "redis" $transport) (eq $transport "sql") -}}
+{{- $urlSecretURL := include "llm-d-async.urlSecretURL" . -}}
+{{- $urlSecretRefName := include "llm-d-async.urlSecretRefName" . -}}
+{{- $legacyRedisURL := include "llm-d-async.legacyRedisURL" . -}}
+{{- if and $usesURL .Values.ap.transport $urlSecretURL -}}
 url
-{{- else if and .Values.ap.transport (dig "urlSecret" "name" "" $ts) -}}
-{{- dig "urlSecret" "key" "url" $ts | default "url" -}}
-{{- else if and (hasPrefix "redis" $transport) .Values.ap.redis.url -}}
+{{- else if and $usesURL .Values.ap.transport $urlSecretRefName -}}
+{{- dig "urlSecret" "key" "url" (.Values.ap.transportConfig | default dict) | default "url" -}}
+{{- else if and (hasPrefix "redis" $transport) $legacyRedisURL -}}
 url
 {{- else if hasPrefix "redis" $transport -}}
 {{- .Values.ap.redis.secretKey -}}

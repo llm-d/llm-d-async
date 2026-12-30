@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/api"
 	"github.com/stretchr/testify/require"
@@ -120,6 +121,22 @@ func TestPromQLMetricSource_ServerUnreachable(t *testing.T) {
 
 	_, err := source.Query(context.Background())
 	require.Error(t, err)
+}
+
+func TestPromQLMetricSource_SilentServer(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+	source, err := NewPromQLMetricSource(api.Config{Address: server.URL}, "my_metric")
+	require.NoError(t, err)
+	require.Equal(t, promQLQueryTimeout, source.timeout)
+	source.timeout = 50 * time.Millisecond
+
+	_, err = source.Query(context.Background())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestPromQLMetricSource_QueryPassthrough(t *testing.T) {
@@ -266,11 +283,15 @@ func TestNewSaturationPromQLSourceFromConfig(t *testing.T) {
 	promConfig := api.Config{Address: "http://localhost:9090"}
 
 	t.Run("DefaultQuery", func(t *testing.T) {
+		// EPP records per-stage prefill and decode series beside the effective
+		// one, and each EPP replica reports its own. The gate reads the first
+		// sample, so the query must reduce them to one value.
 		source, err := NewSaturationPromQLSourceFromConfig(promConfig,
 			map[string]any{"pool": "my-pool"})
 		require.NoError(t, err)
-		require.Contains(t, source.expr, `1 - llm_d_epp_flow_control_pool_saturation{inference_pool="my-pool"}`)
-		require.NotContains(t, source.expr, "namespace")
+		want := `(1 - max(llm_d_epp_flow_control_pool_saturation{inference_pool="my-pool",stage="effective"})) and on() ` +
+			`(count(count by(namespace)(llm_d_epp_flow_control_pool_saturation{inference_pool="my-pool",stage="effective"})) == 1)`
+		require.Equal(t, want, source.expr)
 	})
 
 	t.Run("RequiresPool", func(t *testing.T) {
@@ -283,7 +304,7 @@ func TestNewSaturationPromQLSourceFromConfig(t *testing.T) {
 		source, err := NewSaturationPromQLSourceFromConfig(promConfig,
 			map[string]any{"pool": "my-pool", "namespace": "prod"})
 		require.NoError(t, err)
-		require.Contains(t, source.expr, `inference_pool="my-pool"`)
-		require.Contains(t, source.expr, `namespace="prod"`)
+		want := `1 - max(llm_d_epp_flow_control_pool_saturation{inference_pool="my-pool",namespace="prod",stage="effective"})`
+		require.Equal(t, want, source.expr)
 	})
 }

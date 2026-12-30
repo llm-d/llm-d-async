@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -541,6 +543,7 @@ func TestSortedSetFlow_RetryBackoff(t *testing.T) {
 		batchSize:    10,
 		gate:         noopGate(),
 	}
+	registerTestClaim(ctx, flow, queue, "retry-1", "")
 
 	go flow.retryWorker(ctx)
 
@@ -1349,6 +1352,10 @@ func TestSortedSetFlow_RetryWorkerDrainsOnShutdown(t *testing.T) {
 		gate:         noopGate(),
 	}
 
+	for i := 0; i < totalMessages; i++ {
+		registerTestClaim(ctx, flow, queue, "drain-"+strconv.Itoa(i), "")
+	}
+
 	workerCtx, workerCancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -1405,7 +1412,9 @@ func TestSortedSetFlow_RetryBatchAfterFailure(t *testing.T) {
 		gate:         noopGate(),
 	}
 
-	// Inject an error so the first pipeline flush fails.
+	registerTestClaim(ctx, flow, queue, "retry-batch-msg", "")
+
+	// Inject an error so the first attempt to park the retry fails.
 	s.SetError("READONLY simulated failure")
 	go flow.retryWorker(ctx)
 
@@ -1592,6 +1601,211 @@ func TestSortedSetFlow_RetrySustainedOutage_DropsClaimHandle(t *testing.T) {
 	claimedExists, _ := rdb.HExists(ctx, keys.claimed, retryClaimID).Result()
 	if claimedExists {
 		t.Fatal("expected claimed hash entry to be removed after reclaim")
+	}
+}
+
+// TestSortedSetFlow_RetryParkedOnlyByTheClaimOwner is a regression test for
+// #625: a worker whose lease lapsed must not park a retry, or the request is
+// dispatched once more after the reclaimer redelivered it. Worker A dispatches
+// the request through the dequeue loop. In the lapse cases its lease expires
+// and the reclaimer returns the request to the queue, where worker B may take
+// it. A's copy then ends with a retryable error, the retry mover runs, and A
+// polls the queue again.
+func TestSortedSetFlow_RetryParkedOnlyByTheClaimOwner(t *testing.T) {
+	cases := []struct {
+		name           string
+		lapse          bool // A's lease expires and the reclaimer runs
+		takenOver      bool // B claims and dispatches the redelivered request
+		heartbeatFirst bool // A's heartbeater runs before the retry
+		wantParked     int64
+	}{
+		{name: "owner keeps the claim", wantParked: 1},
+		{name: "claim taken over by another worker", lapse: true, takenOver: true},
+		{name: "claim taken over and heartbeat ran first", lapse: true, takenOver: true, heartbeatFirst: true},
+		{name: "claim reclaimed and redelivery still queued", lapse: true},
+	}
+	for i, tc := range slices.Concat(cases, cases) {
+		// In cluster mode the retry set is in another slot than the claim.
+		clusterKeys := i >= len(cases)
+		t.Run(fmt.Sprintf("%s/cluster=%t", tc.name, clusterKeys), func(t *testing.T) {
+			_, rdb, ctx, a := newClaimTestFlow(t)
+			a.claimLeaseTTL, a.clusterKeys = time.Hour, clusterKeys
+			b := &RedisSortedSetFlow{rdb: rdb, batchSize: 10, claimLeaseTTL: time.Hour, clusterKeys: clusterKeys, queues: a.queues, queueOrder: a.queueOrder}
+			claimID := claimKey("r1", "gen-1")
+
+			ir := api.NewInternalRequest(api.InternalRouting{RequestQueueName: "q", RequestToken: "gen-1"}, &api.RequestMessage{
+				ID:       "r1",
+				Created:  time.Now().Unix(),
+				Deadline: testDeadline,
+				Payload:  testPayload(map[string]any{"model": "m", "prompt": "p"}),
+			})
+			raw, err := json.Marshal(ir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rdb.ZAdd(ctx, "q", redis.Z{Score: testScore, Member: string(raw)}).Err(); err != nil {
+				t.Fatal(err)
+			}
+			toA := make(chan *api.InternalRequest, 4)
+			toB := make(chan *api.InternalRequest, 4)
+
+			a.processMessages(ctx, toA, "q", "q", noopGate(), logr.Discard())
+			if len(toA) != 1 {
+				t.Fatalf("A dispatched %d requests, want 1", len(toA))
+			}
+			sent := <-toA
+
+			if tc.lapse {
+				if err := rdb.ZAdd(ctx, newClaimKeys("q", clusterKeys).idx, redis.Z{Score: 1, Member: claimID}).Err(); err != nil {
+					t.Fatal(err)
+				}
+				if released, err := b.reclaimExpiredClaims(ctx); released != 1 || err != nil {
+					t.Fatalf("reclaim: released=%d err=%v, want 1", released, err)
+				}
+			}
+			if tc.takenOver {
+				b.processMessages(ctx, toB, "q", "q", noopGate(), logr.Discard())
+				if len(toB) != 1 {
+					t.Fatalf("B dispatched %d requests, want 1", len(toB))
+				}
+			}
+			if tc.heartbeatFirst {
+				a.heartbeatClaims(ctx)
+				if _, held := a.claimTokens.Load(claimID); held {
+					t.Fatal("A's heartbeat kept the handle of a claim B owns")
+				}
+			}
+
+			// A's copy ends with a retryable error.
+			a.flushRetryBatch(ctx, []pipeline.RetryMessage{{EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{InternalRequest: sent}}})
+			if parked, _ := rdb.ZCard(ctx, a.retryQueue()).Result(); parked != tc.wantParked {
+				t.Errorf("parked retries = %d, want %d", parked, tc.wantParked)
+			}
+			if _, held := a.claimTokens.Load(claimID); held != (tc.wantParked == 1) {
+				t.Errorf("handle held = %t, want it only with a parked retry", held)
+			}
+
+			// The mover re-enters a due retry, then A polls the queue again.
+			moverCtx, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+			a.retryMover(moverCtx)
+			stop()
+			a.processMessages(ctx, toA, "q", "q", noopGate(), logr.Discard())
+
+			if dispatches := 1 + len(toB) + len(toA); dispatches != 2 {
+				t.Fatalf("request dispatched %d times, want 2", dispatches)
+			}
+		})
+	}
+}
+
+// retryFor claims a request on "q" and returns the message of its failed send.
+func retryFor(t *testing.T, flow *RedisSortedSetFlow, id string) pipeline.RetryMessage {
+	t.Helper()
+	ir, member := claimEnvelope(t, id, testDeadline)
+	flow.rdb.ZAdd(t.Context(), "q", redis.Z{Score: testScore, Member: member})
+	if _, ok, err := flow.claimRequest(t.Context(), "q", ir, member, float64(testDeadline)); !ok || err != nil {
+		t.Fatalf("claim %q: ok=%v err=%v", id, ok, err)
+	}
+	return pipeline.RetryMessage{EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{InternalRequest: ir}}
+}
+
+// takeOver makes another worker the owner of the request's claim.
+func takeOver(t *testing.T, flow *RedisSortedSetFlow, rdb *redis.Client, msg pipeline.RetryMessage) {
+	t.Helper()
+	id := claimKey(msg.PublicRequest.ReqID(), msg.RequestToken)
+	if err := rdb.HSet(context.Background(), newClaimKeys("q", flow.clusterKeys).owners, id, "other-owner").Err(); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestSortedSetFlow_RetryBatchParksOnlyOwnedRequests(t *testing.T) {
+	for _, clusterKeys := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster=%t", clusterKeys), func(t *testing.T) {
+			_, rdb, ctx, flow := newClaimTestFlow(t)
+			flow.clusterKeys = clusterKeys
+			owned, lost, last := retryFor(t, flow, "owned"), retryFor(t, flow, "lost"), retryFor(t, flow, "last")
+			takeOver(t, flow, rdb, lost)
+
+			flow.flushRetryBatch(ctx, []pipeline.RetryMessage{owned, lost, last})
+			if parked, _ := rdb.ZCard(ctx, flow.retryQueue()).Result(); parked != 2 {
+				t.Errorf("parked retries = %d, want 2", parked)
+			}
+			for _, msg := range []pipeline.RetryMessage{owned, lost, last} {
+				id := msg.PublicRequest.ReqID()
+				if _, held := flow.claimTokens.Load(claimKey(id, msg.RequestToken)); held != (id != "lost") {
+					t.Errorf("handle of %q held = %t", id, held)
+				}
+			}
+		})
+	}
+}
+
+// failOneZAddHook runs onFail and fails the first ZADD command.
+type failOneZAddHook struct {
+	holdOneScriptHook
+	onFail func()
+	failed bool
+}
+
+func (h *failOneZAddHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "zadd" && !h.failed {
+			h.failed = true
+			h.onFail()
+			return errors.New("simulated failure")
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// The retry set is in another slot, so the claim is renewed before the retry is
+// parked. If parking fails, the next attempt has to check the owner again.
+func TestClusterKeys_RetryChecksTheOwnerOnEveryAttempt(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lost=%t", lost), func(t *testing.T) {
+			s, _, ctx, flow := newClaimTestFlow(t)
+			flow.clusterKeys = true
+			msg := retryFor(t, flow, "c1")
+			other := redis.NewClient(&redis.Options{Addr: s.Addr()})
+			defer other.Close() // nolint:errcheck
+			flow.rdb.AddHook(&failOneZAddHook{onFail: func() {
+				if lost {
+					takeOver(t, flow, other, msg)
+				}
+			}})
+
+			flow.flushRetryBatch(ctx, []pipeline.RetryMessage{msg})
+			if parked, _ := other.ZCard(ctx, flow.retryQueue()).Result(); (parked == 1) == lost {
+				t.Errorf("parked retries = %d with the claim lost = %t", parked, lost)
+			}
+		})
+	}
+}
+
+// This instance claims the request again while the retry of its earlier claim
+// is on its way to Redis. The retry is refused and the new claim keeps its handle.
+func TestClusterKeys_RefusedRetryKeepsTheHandleOfANewClaim(t *testing.T) {
+	_, rdb, ctx, flow := newClaimTestFlow(t)
+	flow.clusterKeys = true
+	msg := retryFor(t, flow, "c1")
+	hook := &holdOneScriptHook{armed: make(chan struct{}, 1), entered: make(chan struct{}), release: make(chan struct{})}
+	rdb.AddHook(hook)
+	hook.armed <- struct{}{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		flow.flushRetryBatch(ctx, []pipeline.RetryMessage{msg})
+	}()
+	<-hook.entered
+	retryFor(t, flow, "c1")
+	close(hook.release)
+	<-done
+
+	if parked, _ := rdb.ZCard(ctx, flow.retryQueue()).Result(); parked != 0 {
+		t.Errorf("parked retries = %d, want 0", parked)
+	}
+	if _, held := flow.claimTokens.Load(claimKey("c1", msg.RequestToken)); !held {
+		t.Error("the refused retry deleted the handle of the new claim")
 	}
 }
 
@@ -2073,6 +2287,7 @@ func TestNewRedisSortedSetFlow_RetryFallsBackToFirstQueue(t *testing.T) {
 		},
 		BackoffDurationSeconds: 0,
 	}
+	registerTestClaim(context.Background(), flow, primaryQueue, "retry-no-queue", "")
 
 	flow.flushRetryBatch(context.Background(), []pipeline.RetryMessage{retryMsg})
 
