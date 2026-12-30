@@ -18,9 +18,10 @@ import (
 // TestSortedSetFlow_RefusedTenantDoesNotHideOthers is the case of #619.
 // Tenant A holds its one redis-quota slot (concurrency mode, blocking) and
 // its requests sit ahead of tenant B's request in one queue. B has quota and
-// must be dispatched however many of A's requests are ahead; batch_size is 10.
+// must be dispatched with up to 99 of A's requests ahead: a poll reads ten pages
+// of batch_size 10.
 func TestSortedSetFlow_RefusedTenantDoesNotHideOthers(t *testing.T) {
-	for _, ahead := range []int{9, 10, 30} {
+	for _, ahead := range []int{9, 10, 99} {
 		t.Run(fmt.Sprintf("%d_refused_ahead", ahead), func(t *testing.T) {
 			s := miniredis.RunT(t)
 			rdb := goredis.NewClient(&goredis.Options{Addr: s.Addr()})

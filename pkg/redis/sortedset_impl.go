@@ -861,6 +861,8 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			// so remove it rather than letting it wedge the peek window.
 			if err := r.rdb.ZRem(ctx, queueName, member).Err(); err != nil {
 				logger.V(logutil.DEFAULT).Error(err, "Failed to remove unparsable message", "queue", queueName)
+			} else {
+				page.gone++
 			}
 			continue
 		}
@@ -892,6 +894,15 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			}
 		}
 
+		claim := func() (string, bool, error) {
+			token, claimed, err := r.claimRequest(ctx, queueName, ir, member, deadline)
+			if err == nil {
+				// Claimed here or by another consumer: either way it left the queue.
+				page.gone++
+			}
+			return token, claimed, err
+		}
+
 		// Runs off the cancelled ctx so the hand-back still reaches Redis.
 		releaseOnShutdown := func(token string, requestToken string) {
 			if err := retryRedisOp(context.Background(), func(ctx context.Context) error {
@@ -904,7 +915,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 		if deadline < currentTime {
 			logger.V(logutil.DEFAULT).Info("Deadline expired", "id", reqID)
 			metrics.RecordExceededDeadlineReq(queueID, queueName, poolName)
-			token, claimed, claimErr := r.claimRequest(ctx, queueName, ir, member, deadline)
+			token, claimed, claimErr := claim()
 			if claimErr != nil {
 				logger.V(logutil.DEFAULT).Error(claimErr, "Failed to claim expired request", "id", reqID)
 				continue
@@ -935,8 +946,6 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			skipKey, canSkip = poolRefusalSkipKey(pg, gate, ir)
 			if canSkip {
 				if _, refused := refusedPoolKeys[skipKey]; refused {
-					page.held++
-					page.refused = true
 					continue
 				}
 			}
@@ -948,7 +957,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			// authoritative pre-dispatch cancellation check and fails closed.
 			logger.V(logutil.DEFAULT).Error(err, "Failed to check request cancellation", "id", reqID)
 		} else if cancelled {
-			token, claimed, claimErr := r.claimRequest(ctx, queueName, ir, member, deadline)
+			token, claimed, claimErr := claim()
 			if claimErr != nil {
 				logger.V(logutil.DEFAULT).Error(claimErr, "Failed to claim cancelled request", "id", reqID)
 				continue
@@ -984,7 +993,6 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			// No claim was taken: the entry simply stays pending in the
 			// sorted set and is retried on a later poll.
 			pipeline.ReleaseGateReleases(releases)
-			page.held++
 			continue
 		}
 
@@ -996,8 +1004,9 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			metrics.RecordGateDecision(reason, queueID, queueName, poolName)
 			// Entry remains pending (peek, not pop): no re-enqueue churn.
 			pipeline.ReleaseGateReleases(releases)
-			page.held++
-			page.refused = true
+			if reason == metrics.ReasonQuotaExhausted {
+				page.overQuota++
+			}
 			if poolRefused && canSkip {
 				if refusedPoolKeys == nil {
 					refusedPoolKeys = make(map[string]struct{})
@@ -1016,7 +1025,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			} else {
 				resultMsg = api.NewGateDroppedResult(rview, ir.InternalRouting)
 			}
-			token, claimed, claimErr := r.claimRequest(ctx, queueName, ir, member, deadline)
+			token, claimed, claimErr := claim()
 			if claimErr != nil {
 				logger.V(logutil.DEFAULT).Error(claimErr, "Failed to claim dropped request", "id", reqID)
 				continue
@@ -1036,7 +1045,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 		// Claim before handing downstream: past msgChannel the request
 		// lives only in process memory, so this lease is its sole recovery
 		// path if the process dies.
-		token, claimed, claimErr := r.claimRequest(ctx, queueName, ir, member, deadline)
+		token, claimed, claimErr := claim()
 		if claimErr != nil {
 			logger.V(logutil.DEFAULT).Error(claimErr, "Failed to claim request", "id", reqID)
 			pipeline.ReleaseGateReleases(releases)
@@ -1085,51 +1094,50 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 	}
 }
 
-// maxPeekPages bounds the pages of a queue one poll reads: the head, then
-// the pages past the entries its gate refused.
+// maxPeekPages bounds the pages of a queue that one poll reads: the head, then
+// the pages behind entries that are over their quota.
 const maxPeekPages = 10
 
-// peekPage is what a poll records about the page it is reading: how many of
-// its entries stay in the queue (refused, skipped after their pool band was
-// refused, or the gate failed) and whether any was refused or skipped.
+// peekPage is what a poll records about the entries of the page it is reading.
 type peekPage struct {
-	held    int
-	refused bool
+	// gone counts the entries that left the queue. Each uses a slot of the poll.
+	gone int
+	// overQuota counts the entries that stay because their own quota is used up.
+	// The gate can still admit the entries behind them.
+	overQuota int
 }
 
-// peek yields queueName's entries in score order, batchSize of them at
-// first. A refused entry stays where it is, so a poll that read only the
-// head would read the same refused entries every time and never reach the
-// requests behind them (#619). After a page with a refusal, peek reads the
-// next page past the entries the poll left in the queue, as many as the
-// slots still free, up to maxPeekPages pages.
+// peek yields queueName's entries in score order until batchSize of them have
+// left the queue. An entry over its quota stays where it is, so a poll that read
+// only the head would read the same refused entries every time and never reach
+// the requests behind them (#619). After such a page peek reads the next one, up
+// to maxPeekPages. An entry that stays for any other reason (a closed gate, a
+// full pool, a gate or Redis error) ends the poll with its page, because the
+// entries behind it would most likely stay as well.
+//
+// Another replica can add or claim entries between two pages. The next page then
+// repeats or skips some entries, and the next poll starts at the head again.
 func (r *RedisSortedSetFlow) peek(ctx context.Context, queueName string, batchSize int, page *peekPage, logger logr.Logger) iter.Seq[redis.Z] {
 	return func(yield func(redis.Z) bool) {
-		offset, want := 0, batchSize
+		free, offset := batchSize, 0
 		for range maxPeekPages {
-			zs, err := r.rdb.ZRangeByScoreWithScores(ctx, queueName, &redis.ZRangeBy{
-				Min:    "-inf",
-				Max:    "+inf",
-				Offset: int64(offset),
-				Count:  int64(want),
-			}).Result()
+			zs, err := r.rdb.ZRangeWithScores(ctx, queueName, int64(offset), int64(offset+batchSize-1)).Result()
 			if err != nil {
 				logger.V(logutil.DEFAULT).Error(err, "Failed to peek from sorted set")
 				return
 			}
 			*page = peekPage{}
 			for _, z := range zs {
-				if !yield(z) {
+				if !yield(z) || page.gone == free {
 					return
 				}
 			}
-			if !page.refused || len(zs) < want {
+			if page.overQuota == 0 || page.gone+page.overQuota < len(zs) || len(zs) < batchSize {
 				return
 			}
-			// The entries the page left in the queue still sit at offset;
-			// the others were taken, each using a slot.
-			offset += page.held
-			want = page.held
+			// The refused entries still sit in front of the next page.
+			offset += page.overQuota
+			free -= page.gone
 		}
 	}
 }
