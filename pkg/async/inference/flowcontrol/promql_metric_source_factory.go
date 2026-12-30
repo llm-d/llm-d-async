@@ -27,19 +27,23 @@ import (
 
 // NewSaturationPromQLSourceFromConfig builds a PromQLMetricSource for the saturation use case.
 // It returns a budget value (1 - saturation) by constructing a PromQL query of the form
-// "1 - llm_d_epp_flow_control_pool_saturation{...}", filtered by the "pool" param (required).
+// "1 - max(llm_d_epp_flow_control_pool_saturation{...,stage="effective"})", filtered by the
+// "pool" param (required). EPP records per-stage prefill and decode series beside the effective
+// one, and each EPP replica reports its own, so max reduces them to the most saturated report.
 func NewSaturationPromQLSourceFromConfig(promConfig promapi.Config, params map[string]any) (*PromQLMetricSource, error) {
 	inferencePool := paramString(params, "pool", "")
 	if inferencePool == "" {
 		return nil, fmt.Errorf("inference pool name is required for saturation PromQL")
 	}
 
-	labels := map[string]string{"inference_pool": inferencePool}
-	if ns := paramString(params, "namespace", ""); ns != "" {
-		labels["namespace"] = ns
+	namespace := paramString(params, "namespace", "")
+	labels := map[string]string{"inference_pool": inferencePool, "stage": "effective"}
+	if namespace != "" {
+		labels["namespace"] = namespace
 	}
 
-	queryExpr := "1 - " + buildPromQL("llm_d_epp_flow_control_pool_saturation", labels)
+	metric := buildPromQL("llm_d_epp_flow_control_pool_saturation", labels)
+	queryExpr := requireSingleNamespace("1 - max("+metric+")", namespace, metric)
 	return NewPromQLMetricSource(promConfig, queryExpr)
 }
 
