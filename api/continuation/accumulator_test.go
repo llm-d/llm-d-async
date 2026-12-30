@@ -19,6 +19,7 @@ package continuation
 import (
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -498,6 +499,163 @@ func TestFinalStateCarriesGeneratedTokenIDsAcrossAttempts(t *testing.T) {
 	got := second.CheckpointSnapshot().GeneratedTokenIDs
 	if len(got) != 4 {
 		t.Fatalf("GeneratedTokenIDs = %v, want four ids across both attempts", got)
+	}
+}
+
+func TestCheckpointSnapshotEndsTokenIDsWhereTheTextEnds(t *testing.T) {
+	// A character split over several tokens is held back by the model server
+	// until its last token, so its first IDs arrive with no text. The IDs are
+	// from the Qwen3 tokenizer.
+	const (
+		hello = `{"choices":[{"index":0,"text":"Hello","token_ids":[9707]}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`
+		world = `{"choices":[{"index":0,"text":" world","token_ids":[1879]}],"usage":{"prompt_tokens":2,"completion_tokens":2}}`
+		noon  = `{"choices":[{"index":0,"text":"엔","token_ids":[136233]}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`
+		cake1 = `{"choices":[{"index":0,"text":"","token_ids":[5140]}],"usage":{"prompt_tokens":2,"completion_tokens":2}}`
+		cake2 = `{"choices":[{"index":0,"text":"","token_ids":[244]}],"usage":{"prompt_tokens":2,"completion_tokens":3}}`
+		cake3 = `{"choices":[{"index":0,"text":" 떡","token_ids":[94]}],"usage":{"prompt_tokens":2,"completion_tokens":4}}`
+		start = `{"choices":[{"index":0,"text":"","token_ids":[61804]}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`
+		wave1 = `{"choices":[{"index":0,"text":"","token_ids":[61804]}],"usage":{"prompt_tokens":2,"completion_tokens":2}}`
+		wave2 = `{"choices":[{"index":0,"text":" 👋","token_ids":[233]}],"usage":{"prompt_tokens":2,"completion_tokens":3}}`
+	)
+	tests := []struct {
+		name     string
+		opts     Options
+		frames   []string
+		wantText string
+		wantIDs  []int
+	}{
+		{"ascii", Options{}, []string{hello, world}, "Hello world", []int{9707, 1879}},
+		{"korean_cut_after_the_first_of_three_tokens", Options{}, []string{noon, cake1}, "엔", []int{136233}},
+		{"korean_cut_after_the_second_of_three_tokens", Options{}, []string{noon, cake1, cake2}, "엔", []int{136233}},
+		{"korean_cut_after_the_last_token", Options{}, []string{noon, cake1, cake2, cake3}, "엔 떡", []int{136233, 5140, 244, 94}},
+		{"emoji_cut_inside", Options{}, []string{hello, wave1}, "Hello", []int{9707}},
+		{"emoji_cut_after_the_last_token", Options{}, []string{hello, wave1, wave2}, "Hello 👋", []int{9707, 61804, 233}},
+		{"capped_inside_a_character", Options{MaxCheckpointTokens: 2}, []string{hello, wave1, wave2}, "Hello", []int{9707}},
+		{"nothing_but_the_start_of_a_character", Options{}, []string{start}, "", nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.opts.TokenExact = true
+			a, _ := consume(EndpointCompletions, nil, tc.opts, tc.frames...)
+			snap := a.CheckpointSnapshot()
+			if snap.Text != tc.wantText {
+				t.Errorf("Text = %q, want %q", snap.Text, tc.wantText)
+			}
+			if !slices.Equal(snap.GeneratedTokenIDs, tc.wantIDs) {
+				t.Errorf("GeneratedTokenIDs = %v, want %v", snap.GeneratedTokenIDs, tc.wantIDs)
+			}
+			// The next attempt generates the dropped tokens again, so they must
+			// not count against its budget.
+			if got := snap.Usage.GeneratedTokens; got != len(tc.wantIDs) {
+				t.Errorf("GeneratedTokens = %d, want %d", got, len(tc.wantIDs))
+			}
+		})
+	}
+}
+
+func TestChatCheckpointSnapshotEndsTokenIDsWhereTheOutputEnds(t *testing.T) {
+	tests := []struct {
+		name    string
+		frames  []string
+		wantIDs []int
+	}{
+		{
+			name: "content_cut_inside_a_character",
+			frames: []string{
+				`{"choices":[{"index":0,"delta":{"content":"안"},"token_ids":[1]}]}`,
+				`{"choices":[{"index":0,"delta":{"content":""},"token_ids":[2]}]}`,
+			},
+			wantIDs: []int{1},
+		},
+		{
+			name: "reasoning_cut_inside_a_character",
+			frames: []string{
+				`{"choices":[{"index":0,"delta":{"reasoning":"음"},"token_ids":[1]}]}`,
+				`{"choices":[{"index":0,"delta":{},"token_ids":[2]}]}`,
+			},
+			wantIDs: []int{1},
+		},
+		{
+			// The snapshot drops the call, so its IDs have to go with it.
+			name: "partial_tool_call",
+			frames: []string{
+				`{"choices":[{"index":0,"delta":{"content":"before"},"token_ids":[1]}]}`,
+				`{"choices":[{"index":0,"delta":{},"token_ids":[2]}]}`,
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"f","arguments":"{\"partial\":"}}]},"token_ids":[3,4]}]}`,
+			},
+			wantIDs: []int{1},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := consume(EndpointChatCompletions, nil, Options{TokenExact: true}, tc.frames...)
+			snap := a.CheckpointSnapshot()
+			if !slices.Equal(snap.GeneratedTokenIDs, tc.wantIDs) {
+				t.Errorf("GeneratedTokenIDs = %v, want %v", snap.GeneratedTokenIDs, tc.wantIDs)
+			}
+			if got := snap.Usage.GeneratedTokens; got != len(tc.wantIDs) {
+				t.Errorf("GeneratedTokens = %d, want %d", got, len(tc.wantIDs))
+			}
+		})
+	}
+}
+
+func TestATokenIDPromptResumesFromTheLastWholeCharacter(t *testing.T) {
+	opts := Options{TokenExact: true}
+	original := []byte(`{"prompt":[10,20],"max_tokens":3}`)
+
+	// Every attempt but the last is cut inside the emoji.
+	first, _ := consume(EndpointCompletions, nil, opts,
+		`{"choices":[{"index":0,"text":"Hello","token_ids":[9707],"prompt_token_ids":[10,20]}]}`,
+		`{"choices":[{"index":0,"text":"","token_ids":[61804]}]}`)
+	second, _ := consume(EndpointCompletions, first.CheckpointSnapshot(), opts,
+		`{"choices":[{"index":0,"text":"","token_ids":[61804]}]}`)
+
+	body, exhausted, err := BuildContinuationRequest(original, second.CheckpointSnapshot(), opts)
+	if err != nil || exhausted {
+		t.Fatalf("BuildContinuationRequest() = exhausted %v, %v", exhausted, err)
+	}
+	doc := decodeDoc(t, body)
+	var prompt []int
+	decodeField(t, doc, "prompt", &prompt)
+	if want := []int{10, 20, 9707}; !slices.Equal(prompt, want) {
+		t.Errorf("prompt = %v, want %v", prompt, want)
+	}
+	if got := string(doc["max_tokens"]); got != "2" {
+		t.Errorf("max_tokens = %s, want 2, enough for both tokens of the emoji", got)
+	}
+
+	third, err := consume(EndpointCompletions, second.CheckpointSnapshot(), opts,
+		`{"choices":[{"index":0,"text":"","token_ids":[61804]}]}`,
+		`{"choices":[{"index":0,"text":" 👋","token_ids":[233],"finish_reason":"length"}]}`,
+		`[DONE]`)
+	if err != nil {
+		t.Fatalf("ConsumeStream() error = %v", err)
+	}
+	got := third.FinalState()
+	if got.Text != "Hello 👋" {
+		t.Errorf("Text = %q, want %q", got.Text, "Hello 👋")
+	}
+	if want := []int{9707, 61804, 233}; !slices.Equal(got.GeneratedTokenIDs, want) {
+		t.Errorf("GeneratedTokenIDs = %v, want %v", got.GeneratedTokenIDs, want)
+	}
+	if got.Usage.GeneratedTokens != 3 {
+		t.Errorf("GeneratedTokens = %d, want 3", got.Usage.GeneratedTokens)
+	}
+}
+
+func TestACompletedAttemptKeepsEveryTokenID(t *testing.T) {
+	// An end-of-sequence token has no text either, but nothing resumes from a
+	// finished generation.
+	a, err := consume(EndpointCompletions, nil, Options{TokenExact: true},
+		`{"choices":[{"index":0,"text":"Hello","token_ids":[9707]}]}`,
+		`{"choices":[{"index":0,"text":"","token_ids":[151645],"finish_reason":"stop"}]}`,
+		`[DONE]`)
+	if err != nil {
+		t.Fatalf("ConsumeStream() error = %v", err)
+	}
+	if got, want := a.FinalState().GeneratedTokenIDs, []int{9707, 151645}; !slices.Equal(got, want) {
+		t.Errorf("GeneratedTokenIDs = %v, want %v", got, want)
 	}
 }
 

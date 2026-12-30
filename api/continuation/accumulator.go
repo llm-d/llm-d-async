@@ -66,6 +66,12 @@ type Accumulator struct {
 	attemptCompToks          int
 	attemptReasonToks        int
 
+	// alignedTokenIDs is how many of live.GeneratedTokenIDs had arrived by the
+	// last text, reasoning or refusal delta. Later IDs stand for output the
+	// state does not hold: a character the model server holds back until its
+	// last token, or a tool call.
+	alignedTokenIDs int
+
 	streamDone bool
 	live       *State
 	cappedSnap *State
@@ -287,6 +293,7 @@ func NewAccumulator(endpoint Endpoint, prior *State, opts Options) *Accumulator 
 		priorReasoningTokens:  base.Usage.ReasoningTokens,
 		priorInReasoning:      priorInReasoning,
 		thinkSplitOffset:      thinkOffset,
+		alignedTokenIDs:       len(base.GeneratedTokenIDs),
 		live:                  base,
 		textBuf:               textBuf,
 		refusalBuf:            refusalBuf,
@@ -385,7 +392,8 @@ func (a *Accumulator) FinalState() *State {
 // CheckpointSnapshot returns a safe, interruption-clean snapshot of partial
 // progress suitable for persisting to a checkpoint store or passing to
 // BuildContinuationRequest after a stream failure. Partial tool calls are
-// stripped and MaxCheckpointTokens is respected per attempt.
+// stripped, token IDs that arrived after the last output are dropped, and
+// MaxCheckpointTokens is respected per attempt.
 func (a *Accumulator) CheckpointSnapshot() *State {
 	if a.cappedSnap != nil {
 		return a.cappedSnap.Clone()
@@ -402,6 +410,13 @@ func (a *Accumulator) buildInterruptedState() *State {
 	snap.ToolCalls = nil
 	if len(a.chatToolCalls) > 0 {
 		snap.DroppedPartialToolCall = true
+	}
+
+	// A continuation has to start where the captured output ends. The next
+	// attempt generates the dropped tokens again, so they return to the budget.
+	if ahead := len(snap.GeneratedTokenIDs) - a.alignedTokenIDs; ahead > 0 {
+		snap.GeneratedTokenIDs = snap.GeneratedTokenIDs[:a.alignedTokenIDs]
+		snap.Usage.GeneratedTokens -= ahead
 	}
 
 	// If a chat continuation resumed mid-reasoning and emitted remaining
@@ -671,6 +686,9 @@ func (a *Accumulator) feedCompletions(ev SSEEvent) error {
 		} else if c.Text != "" {
 			chunkDeltas++
 		}
+		if c.Text != "" {
+			a.alignedTokenIDs = len(a.live.GeneratedTokenIDs)
+		}
 		if c.FinishReason != nil && *c.FinishReason != "" {
 			a.live.FinishReason = *c.FinishReason
 			a.live.Completed = isTerminalFinishReason(*c.FinishReason)
@@ -810,6 +828,9 @@ func (a *Accumulator) feedChatCompletions(ev SSEEvent) error {
 			chunkDeltas += len(c.TokenIDs)
 		} else if emittedAny {
 			chunkDeltas++
+		}
+		if rDelta != "" || c.Delta.Content != "" || c.Delta.Refusal != "" {
+			a.alignedTokenIDs = len(a.live.GeneratedTokenIDs)
 		}
 		if c.FinishReason != nil && *c.FinishReason != "" {
 			a.live.FinishReason = *c.FinishReason
