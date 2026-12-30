@@ -69,6 +69,20 @@ Every exit path is paired with exactly one claim outcome:
 | Owner dies or graceful shutdown stops heartbeating | reclaimer redelivers after lease expiry; another instance picks it up |
 | Gate refuses / gate error | no claim was taken; entry simply stays pending |
 
+## Requests of a newer version
+
+After a rollback, the queue can hold requests of a `request_kind` that the older
+processor does not know. The poll and the retry mover do not delete them. Each
+one moves to `<queue>:unrecognized:<request_kind>`, a hash of
+`RequestToken -> member JSON`, and the set `<queue>:unrecognized` lists the
+kinds. The next processor that knows the kind puts the requests back at their
+queue score, when it starts and then every `claim_reclaim_interval_ms`.
+
+`llm_d_async_async_unrecognized_requests` counts the held requests by kind. If no
+processor that knows the kind runs, Redis drops them seven days after the last
+one arrived. An entry that is not valid JSON or has no `request_kind` is removed
+as before.
+
 ## Delivery guarantees
 
 - **At-least-once execution**: a request whose owner crashed is re-run by the

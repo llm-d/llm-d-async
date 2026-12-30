@@ -32,6 +32,7 @@ func TestGetAsyncProcessorCollectors_includesGauges(t *testing.T) {
 			"InflightRequests":             InflightRequests,
 			"BrokerBacklog":                BrokerBacklog,
 			"BrokerBacklogSourceAvailable": BrokerBacklogSourceAvailable,
+			"UnrecognizedRequests":         UnrecognizedRequests,
 			"DispatchBudget":               DispatchBudget,
 			"PoolWorkerLimit":              PoolWorkerLimit,
 			"DrainLimitRPS":                DrainLimitRPS,
@@ -81,8 +82,11 @@ func TestRemoveQueueSnapshots(t *testing.T) {
 	BrokerBacklog.Reset()
 	BrokerBacklogSourceAvailable.Reset()
 	DispatchBudget.Reset()
+	UnrecognizedRequests.Reset()
 	DeadlineProximity.Reset()
 	SetBrokerBacklog("q1", "queue-1", "pool-a", 2)
+	SetUnrecognizedRequests("q1", "queue-1", "pool-a", "kind-a", 1)
+	SetUnrecognizedRequests("q1", "queue-1", "pool-a", "kind-b", 2)
 	SetBrokerBacklogSourceAvailable("q1", "queue-1", "pool-a", true)
 	SetDispatchBudget(0.42, "q1", "queue-1", "pool-a")
 	SetDeadlineProximity("q1", "queue-1", "pool-a", make([]int64, len(DeadlineProximityBuckets())))
@@ -96,6 +100,9 @@ func TestRemoveQueueSnapshots(t *testing.T) {
 	}
 	if got := testutil.CollectAndCount(DispatchBudget); got != 0 {
 		t.Errorf("DispatchBudget still exposes %d series, want 0", got)
+	}
+	if got := testutil.CollectAndCount(UnrecognizedRequests); got != 0 {
+		t.Errorf("UnrecognizedRequests still exposes %d series, want 0", got)
 	}
 	if got := testutil.CollectAndCount(DeadlineProximity); got != 0 {
 		t.Errorf("DeadlineProximity still exposes %d series, want 0", got)

@@ -404,8 +404,9 @@ func (r *RedisSortedSetFlow) Start(ctx context.Context) {
 	}
 	r.queueMu.Unlock()
 
-	r.consumeWg.Add(1)
+	r.consumeWg.Add(2)
 	go func() { defer r.consumeWg.Done(); r.retryMover(consumeCtx) }()
+	go func() { defer r.consumeWg.Done(); r.startUnrecognizedRestorer(consumeCtx) }()
 
 	r.drainWg.Add(3)
 	go func() { defer r.drainWg.Done(); r.retryWorker(drainCtx) }()  // #nosec G118
@@ -877,6 +878,12 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 		member, _ := z.Member.(string)
 		ir, deadline, ok := r.parseMessage(member, logger)
 		if !ok || ir == nil || ir.PublicRequest == nil {
+			if envelope, kind, unknown := unrecognizedKind(member); unknown {
+				if err := r.holdUnrecognized(ctx, queueName, kind, envelope.RequestToken, member, true); err != nil {
+					logger.V(logutil.DEFAULT).Error(err, "Failed to hold a request of an unknown kind")
+				}
+				continue
+			}
 			// Unparsable entry: no request identity survives to redeliver,
 			// so remove it rather than letting it wedge the peek window.
 			if err := r.rdb.ZRem(ctx, queueName, member).Err(); err != nil {
@@ -1652,7 +1659,9 @@ func (r *RedisSortedSetFlow) retryMover(ctx context.Context) {
 					continue
 				}
 				var ir api.InternalRequest
-				if err := json.Unmarshal([]byte(member), &ir); err != nil || ir.PublicRequest == nil {
+				var unknown *api.UnknownRequestKindError
+				err = json.Unmarshal([]byte(member), &ir)
+				if !errors.As(err, &unknown) && (err != nil || ir.PublicRequest == nil) {
 					logger.V(logutil.DEFAULT).Error(err, "Failed to parse due retry, dropping", "member", member[:min(len(member), 120)])
 					continue
 				}
@@ -1665,6 +1674,9 @@ func (r *RedisSortedSetFlow) retryMover(ctx context.Context) {
 				// the move is finished or rolled back: Shutdown drops the claims
 				// of parked retries, which would leave no other copy.
 				if err := retryRedisOp(ctx, func(ctx context.Context) error {
+					if unknown != nil {
+						return r.holdUnrecognized(ctx, queueName, unknown.Kind, ir.RequestToken, member, false)
+					}
 					return r.rdb.ZAdd(ctx, queueName, redis.Z{
 						Score:  ir.QueueScore(),
 						Member: member,

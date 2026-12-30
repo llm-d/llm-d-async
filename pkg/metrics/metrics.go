@@ -30,6 +30,7 @@ const (
 	LabelGateType      = "gate_type"
 	LabelGateIndex     = "gate_index"
 	LabelBand          = "band"
+	LabelRequestKind   = "request_kind"
 )
 
 var queueLabels = []string{LabelQueueID, LabelQueueName, LabelPoolName}
@@ -139,6 +140,10 @@ var (
 		Subsystem: SchedulerSubsystem, Name: "async_broker_backlog_source_available",
 		Help: "1 when this replica's most recent broker-backlog read for the queue succeeded; 0 when the source was unavailable or returned an error.",
 	}, queueLabels)
+	UnrecognizedRequests = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Subsystem: SchedulerSubsystem, Name: "async_unrecognized_requests",
+		Help: "Requests held in Redis because this processor does not know their request_kind, for example after a rollback. A processor that knows the kind puts them back into their queue. Every replica reports the same requests, so use max, not sum.",
+	}, append(slices.Clone(queueLabels), LabelRequestKind))
 	DispatchBudget = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_dispatch_budget",
 		Help: "Last normalized dispatch budget [0.0-1.0] returned by this replica's queue-gate evaluation. It represents the gate's estimate of available capacity and is applied locally by this replica; 0.0 closes dispatch. Do not sum across pods.",
@@ -517,6 +522,12 @@ func SetBrokerBacklogSourceAvailable(queueID, queueName, poolName string, availa
 	BrokerBacklogSourceAvailable.WithLabelValues(queueID, queueName, poolName).Set(v)
 }
 
+// SetUnrecognizedRequests sets the number of requests of one unknown
+// request_kind that are held for a queue.
+func SetUnrecognizedRequests(queueID, queueName, poolName, kind string, held int64) {
+	UnrecognizedRequests.WithLabelValues(queueID, queueName, poolName, kind).Set(float64(held))
+}
+
 // SetDispatchBudget sets the current dispatch budget [0.0-1.0] for a queue's gate.
 func SetDispatchBudget(budget float64, queueID, queueName, poolName string) {
 	DispatchBudget.WithLabelValues(queueID, queueName, poolName).Set(budget)
@@ -528,6 +539,7 @@ func RemoveQueueSnapshots(queueID, queueName, poolName string) {
 	BrokerBacklog.DeleteLabelValues(queueID, queueName, poolName)
 	BrokerBacklogSourceAvailable.DeleteLabelValues(queueID, queueName, poolName)
 	DispatchBudget.DeleteLabelValues(queueID, queueName, poolName)
+	UnrecognizedRequests.DeletePartialMatch(prometheus.Labels{LabelQueueID: queueID, LabelQueueName: queueName, LabelPoolName: poolName})
 	DeadlineProximity.Delete(queueID, queueName, poolName)
 	DeadlineRequiredReplicas.DeleteLabelValues(queueID, queueName)
 }
@@ -632,7 +644,7 @@ func DeleteFeedbackBandState(poolName, band string) {
 func GetAsyncProcessorCollectors(supportsMessageLatency bool) []prometheus.Collector {
 	collectors := []prometheus.Collector{
 		Retries, AsyncReqs, DispatchedReqs, GateWaitRequeues, ExceededDeadlineReqs, FailedReqs, SuccessfulReqs, SheddedRequests, Tokens,
-		QueueDepth, GateWaitingRequests, InflightRequests, BrokerBacklog, BrokerBacklogSourceAvailable, InferenceLatencyTime, QueueResidenceTime,
+		QueueDepth, GateWaitingRequests, InflightRequests, BrokerBacklog, BrokerBacklogSourceAvailable, UnrecognizedRequests, InferenceLatencyTime, QueueResidenceTime,
 		DeadlineProximity, DeadlineRequiredReplicas,
 		DispatchBudget, PoolWorkerLimit, PoolDeadlineRequiredReplicas, QueueConfigReloads, QueueConfigLastSuccess,
 		DrainLimitRPS, DrainLimitLeaseValid, DrainLimitValidUntil, GateDecisions,
