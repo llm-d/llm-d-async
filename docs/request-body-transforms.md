@@ -37,7 +37,7 @@ ap:
 
 The chain does not work out which plugin owns a request; each plugin decides for itself. The worker runs it in two steps:
 
-1. **Validate, before dispatch:** every plugin's `Validate` runs, in `requestTransforms` order. The first error fails the request with `INVALID_REQUEST`.
+1. **Validate, before dispatch:** the worker calls each plugin's `Validate` in `requestTransforms` order. The first error fails the request with `INVALID_REQUEST`. Otherwise, no plugin is skipped at this step.
 2. **Transform, at each dispatch attempt:** plugins run in order until one handles the request (`handled=true`), whose body is sent; the rest are skipped. An error ends the chain, and the request is handled as described in [Failures](#failures).
 
 An error from any plugin, at either step, stops the chain, even when that plugin was not the one meant to handle the request: no later plugin gets to run. A `Validate` error fails the request; a `Transform` error is retried or fails it as described in [Failures](#failures). So each plugin must claim only the requests it owns and pass on the rest, in both steps:
