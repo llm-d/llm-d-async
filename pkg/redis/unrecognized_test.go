@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/go-logr/logr"
 	"github.com/llm-d/llm-d-async/api"
 	"github.com/llm-d/llm-d-async/pkg/metrics"
@@ -91,6 +92,22 @@ func TestPoll_HoldsUnknownKind(t *testing.T) {
 		}
 		if ttl, _ := rdb.TTL(ctx, unrecognizedKey("q", futureKind, cluster)).Result(); ttl != unrecognizedTTL {
 			t.Errorf("TTL of the held requests = %v, want %v", ttl, unrecognizedTTL)
+		}
+	}
+}
+
+// A failed hold leaves the request in the queue.
+func TestPoll_FailedHoldKeepsTheRequest(t *testing.T) {
+	for _, key := range []string{unrecognizedKindsKey("q", false), unrecognizedKey("q", futureKind, false)} {
+		s, rdb, ctx, flow := newClaimTestFlow(t)
+		future := futureEnvelope(t, "f1", "t1")
+		rdb.ZAdd(ctx, "q", redis.Z{Score: testScore, Member: future})
+		// The key has another type, so the script fails.
+		_ = s.Set(key, "x")
+
+		pollOnce(ctx, flow)
+		if err := rdb.ZScore(ctx, "q", future).Err(); err != nil {
+			t.Errorf("%s of another type: the request is lost: %v", key, err)
 		}
 	}
 }
@@ -199,9 +216,6 @@ func TestRestoreUnrecognized(t *testing.T) {
 			t.Fatalf("restored = %v, want two requests with score %v", restored, want)
 		}
 		wantHeld(t, rdb, cluster, future)
-		if kinds, _ := rdb.SMembers(ctx, unrecognizedKindsKey("q", cluster)).Result(); len(kinds) != 1 || kinds[0] != futureKind {
-			t.Errorf("held kinds = %q, want %q", kinds, futureKind)
-		}
 		for kind, want := range map[string]float64{"plain": 0, futureKind: 1} {
 			if got := testutil.ToFloat64(metrics.UnrecognizedRequests.WithLabelValues("q", "q", "", kind)); got != want {
 				t.Errorf("gauge of %s = %v, want %v", kind, got, want)
@@ -213,21 +227,37 @@ func TestRestoreUnrecognized(t *testing.T) {
 	}
 }
 
-func TestRestoreUnrecognized_GaugeFallsWhenHeldRequestsExpire(t *testing.T) {
-	metrics.UnrecognizedRequests.Reset()
-	s, _, ctx, flow := newClaimTestFlow(t)
-	if err := flow.holdUnrecognized(ctx, "q", futureKind, "t1", futureEnvelope(t, "f1", "t1"), false); err != nil {
-		t.Fatal(err)
-	}
-	gauge := metrics.UnrecognizedRequests.WithLabelValues("q", "q", "", futureKind)
-	for _, want := range []float64{1, 0} {
-		if err := flow.restoreUnrecognized(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if got := testutil.ToFloat64(gauge); got != want {
-			t.Fatalf("gauge = %v, want %v", got, want)
-		}
-		s.FastForward(unrecognizedTTL + time.Second)
+// Every replica reports the held requests, so its gauge must also fall when they
+// are gone without its doing.
+func TestRestoreUnrecognized_GaugeFalls(t *testing.T) {
+	for name, remove := range map[string]func(context.Context, *RedisSortedSetFlow, *miniredis.Miniredis) error{
+		"expired": func(_ context.Context, _ *RedisSortedSetFlow, s *miniredis.Miniredis) error {
+			s.FastForward(unrecognizedTTL + time.Second)
+			return nil
+		},
+		"restored by another replica": func(ctx context.Context, flow *RedisSortedSetFlow, _ *miniredis.Miniredis) error {
+			return flow.restoreKind(ctx, "q", futureKind)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			metrics.UnrecognizedRequests.Reset()
+			s, _, ctx, flow := newClaimTestFlow(t)
+			if err := flow.holdUnrecognized(ctx, "q", futureKind, "t1", futureEnvelope(t, "f1", "t1"), false); err != nil {
+				t.Fatal(err)
+			}
+			gauge := metrics.UnrecognizedRequests.WithLabelValues("q", "q", "", futureKind)
+			for _, want := range []float64{1, 0} {
+				if err := flow.restoreUnrecognized(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if got := testutil.ToFloat64(gauge); got != want {
+					t.Fatalf("gauge = %v, want %v", got, want)
+				}
+				if err := remove(ctx, flow, s); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

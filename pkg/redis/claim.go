@@ -216,35 +216,38 @@ return 1
 `)
 
 // HOLDUNRECOGNIZED holds one request, and with KEYS[3] takes it out of its queue
-// in the same step. A retry and the payload of its lapsed claim are two copies of
-// one request; the token keeps the first.
+// in the same step. Redis does not undo the writes of a script that fails, so the
+// queue gives the request up last. A retry and the payload of its lapsed claim are
+// two copies of one request; the token keeps the first.
 //
 // KEYS: kinds, held, [queue]
 // ARGV: kind, token, member, TTL of held, TTL of kinds
 // Returns 0 when another consumer has taken the member from the queue.
 var holdUnrecognizedScript = redis.NewScript(`
-if KEYS[3] and redis.call('ZREM', KEYS[3], ARGV[3]) == 0 then
+if KEYS[3] and not redis.call('ZSCORE', KEYS[3], ARGV[3]) then
   return 0
 end
 redis.call('SADD', KEYS[1], ARGV[1])
 redis.call('HSETNX', KEYS[2], ARGV[2], ARGV[3])
 redis.call('EXPIRE', KEYS[2], ARGV[4])
 redis.call('EXPIRE', KEYS[1], ARGV[5])
+if KEYS[3] then
+  redis.call('ZREM', KEYS[3], ARGV[3])
+end
 return 1
 `)
 
-// RESTOREUNRECOGNIZED puts one held request back into its queue and forgets the
-// kind once none of its requests is held.
+// RESTOREUNRECOGNIZED puts one held request back into its queue, unless another
+// processor has done so.
 //
-// KEYS: kinds, held, queue
-// ARGV: kind, token, member, queue score
+// KEYS: held, queue
+// ARGV: token, member, queue score
 var restoreUnrecognizedScript = redis.NewScript(`
-if redis.call('HDEL', KEYS[2], ARGV[2]) == 1 then
-  redis.call('ZADD', KEYS[3], tonumber(ARGV[4]), ARGV[3])
+if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then
+  return 0
 end
-if redis.call('EXISTS', KEYS[2]) == 0 then
-  redis.call('SREM', KEYS[1], ARGV[1])
-end
+redis.call('ZADD', KEYS[2], tonumber(ARGV[3]), ARGV[2])
+redis.call('HDEL', KEYS[1], ARGV[1])
 return 1
 `)
 

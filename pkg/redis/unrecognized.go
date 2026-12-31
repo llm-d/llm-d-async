@@ -75,7 +75,8 @@ func (r *RedisSortedSetFlow) holdUnrecognized(ctx context.Context, queueName, ki
 	if inQueue {
 		keys = append(keys, queueName)
 	}
-	// The set of kinds outlives the last hash, so that its gauge falls to 0.
+	// The set of kinds outlives the held requests, also restored ones, so that the
+	// gauge falls to 0 on every replica.
 	ttl := int(unrecognizedTTL.Seconds())
 	err := holdUnrecognizedScript.Run(ctx, r.rdb, keys, kind, requestToken, member, ttl, 2*ttl).Err()
 	if err != nil {
@@ -136,7 +137,6 @@ func (r *RedisSortedSetFlow) restoreUnrecognized(ctx context.Context) error {
 
 func (r *RedisSortedSetFlow) restoreKind(ctx context.Context, queueName, kind string) error {
 	held := unrecognizedKey(queueName, kind, r.clusterKeys)
-	keys := []string{unrecognizedKindsKey(queueName, r.clusterKeys), held, queueName}
 	var cursor uint64
 	for {
 		page, next, err := r.rdb.HScan(ctx, held, cursor, "", restoreScanCount).Result()
@@ -152,7 +152,7 @@ func (r *RedisSortedSetFlow) restoreKind(ctx context.Context, queueName, kind st
 			if err := json.Unmarshal([]byte(member), &ir); err == nil {
 				score = ir.QueueScore()
 			}
-			if err := restoreUnrecognizedScript.Run(ctx, r.rdb, keys, kind, token, member, score).Err(); err != nil {
+			if err := restoreUnrecognizedScript.Run(ctx, r.rdb, []string{held, queueName}, token, member, score).Err(); err != nil {
 				return fmt.Errorf("restore request of kind %q on queue %q: %w", kind, queueName, err)
 			}
 		}
