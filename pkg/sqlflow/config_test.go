@@ -55,6 +55,7 @@ func TestLoadConfigRejectsInvalid(t *testing.T) {
 		"negative cancel linger": `{"url":"postgres://u@h/db","cancel_check_linger_ms":-1,"queues":[{"queue_name":"q","igw_base_url":"http://igw"}]}`,
 		"negative max conns":     `{"url":"postgres://u@h/db","max_connections":-1,"queues":[{"queue_name":"q","igw_base_url":"http://igw"}]}`,
 		"negative handoff":       `{"url":"postgres://u@h/db","handoff_timeout_seconds":-1,"queues":[{"queue_name":"q","igw_base_url":"http://igw"}]}`,
+		"negative timeout":       `{"url":"postgres://u@h/db","queues":[{"queue_name":"q","igw_base_url":"http://igw","request_timeout_seconds":-1}]}`,
 		"malformed json":         `{`,
 	} {
 		_, err := LoadConfig([]byte(raw))

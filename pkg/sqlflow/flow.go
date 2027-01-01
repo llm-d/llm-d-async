@@ -573,6 +573,7 @@ func (f *Flow) stampRouting(ir *api.InternalRequest, cfg QueueConfig) {
 		ir.ResultTTLSeconds = cfg.ResultTTLSeconds
 		ir.ResultRoutingResolved = true
 	}
+	ir.RequestTimeoutSeconds = cfg.RequestTimeoutSeconds
 	if len(cfg.Labels) > 0 {
 		if ir.Labels == nil {
 			ir.Labels = make(map[string]string, len(cfg.Labels))

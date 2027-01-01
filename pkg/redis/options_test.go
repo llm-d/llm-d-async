@@ -83,6 +83,11 @@ func TestSortedSetConfig_ValidateNegativeValues(t *testing.T) {
 			json:    `{"url":"redis://localhost:6379","batch_size":-5,"queues":[{"queue_name":"q","igw_base_url":"http://gw"}]}`,
 			wantErr: "batch_size must be non-negative",
 		},
+		{
+			name:    "negative request_timeout_seconds",
+			json:    `{"url":"redis://localhost:6379","queues":[{"queue_name":"q","igw_base_url":"http://gw","request_timeout_seconds":-1}]}`,
+			wantErr: "request_timeout_seconds must be non-negative",
+		},
 	}
 
 	for _, tc := range cases {

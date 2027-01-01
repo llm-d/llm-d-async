@@ -43,6 +43,9 @@ type SortedSetQueueConfig struct {
 	// this queue needs to meet its deadlines.
 	DeadlineScaling *deadlinescaling.Config `json:"deadline_scaling,omitempty"`
 	Labels          map[string]string       `json:"labels,omitempty"`
+	// RequestTimeoutSeconds, when > 0, limits one dispatch attempt of this
+	// queue's requests instead of --request-timeout.
+	RequestTimeoutSeconds int64 `json:"request_timeout_seconds,omitempty"`
 }
 
 type requestChannelData struct {
@@ -902,6 +905,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			ir.ResultTTLSeconds = cfg.ResultTTLSeconds
 			ir.ResultRoutingResolved = true
 		}
+		ir.RequestTimeoutSeconds = cfg.RequestTimeoutSeconds
 
 		if len(cfg.Labels) > 0 {
 			if ir.Labels == nil {

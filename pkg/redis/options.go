@@ -226,6 +226,9 @@ func (c *SortedSetConfig) validate(allowEmptyQueues bool) error {
 		if q.IGWBaseURL == "" {
 			return fmt.Errorf("queue %q: igw_base_url must be specified", q.QueueName)
 		}
+		if q.RequestTimeoutSeconds < 0 {
+			return fmt.Errorf("queue %q: request_timeout_seconds must be non-negative", q.QueueName)
+		}
 		if seenID[q.ID] {
 			return fmt.Errorf("duplicate queue id %q", q.ID)
 		}

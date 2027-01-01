@@ -24,6 +24,9 @@ type QueueConfig struct {
 	// this queue needs to meet its deadlines.
 	DeadlineScaling *deadlinescaling.Config `json:"deadline_scaling,omitempty"`
 	Labels          map[string]string       `json:"labels,omitempty"`
+	// RequestTimeoutSeconds, when > 0, limits one dispatch attempt of this
+	// queue's requests instead of --request-timeout.
+	RequestTimeoutSeconds int64 `json:"request_timeout_seconds,omitempty"`
 }
 
 type Config struct {
@@ -147,6 +150,9 @@ func (c *Config) Validate() error {
 		seenName[q.QueueName] = true
 		if q.IGWBaseURL == "" {
 			return fmt.Errorf("queue %q: igw_base_url must be specified", q.QueueName)
+		}
+		if q.RequestTimeoutSeconds < 0 {
+			return fmt.Errorf("queue %q: request_timeout_seconds must be non-negative", q.QueueName)
 		}
 		if q.DeadlineScaling != nil {
 			if err := q.DeadlineScaling.Validate(); err != nil {

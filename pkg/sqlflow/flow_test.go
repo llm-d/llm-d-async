@@ -45,6 +45,20 @@ func TestGateReleasesAreScopedToRequestAttempt(t *testing.T) {
 	assert.EqualValues(t, 1, redelivery.Load())
 }
 
+// Every pull sets the queue's request timeout, so a retried request, whose
+// routing is already resolved, follows the current config.
+func TestStampRoutingSetsRequestTimeoutOnEveryPull(t *testing.T) {
+	cfg := QueueConfig{ID: "background", QueueName: "background", RequestTimeoutSeconds: 1200}
+	for name, routing := range map[string]api.InternalRouting{
+		"first":   {},
+		"retried": {RetryCount: 1, ResultRoutingResolved: true},
+	} {
+		ir := api.NewInternalRequest(routing, &api.RequestMessage{ID: name})
+		(&Flow{}).stampRouting(ir, cfg)
+		assert.EqualValues(t, 1200, ir.RequestTimeoutSeconds, name)
+	}
+}
+
 func TestRebalanceRunsQueuesConcurrently(t *testing.T) {
 	store := cancelTestStore(t)
 	ctx := context.Background()
