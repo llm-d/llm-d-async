@@ -101,9 +101,9 @@ By default KEDA starts the first replica as soon as the gauge is above 0. An `ac
       activationThreshold: "0.85"
 ```
 
-For example, 40,000 items at 15 per second with a cold start of 10 minutes read 0.03 while they are due within 24 hours, 0.13 within 6 hours, 0.40 within 2 hours and 0.89 within 1 hour. KEDA starts a replica there, which needs 10 minutes to start and 45 for the items.
+For example, with the default `safety_factor` of 1, 40,000 items at 15 per second with a cold start of 10 minutes read 0.03 while they are due within 24 hours, 0.13 within 6 hours, 0.40 within 2 hours and 0.89 within 1 hour. KEDA starts a replica there, which needs 10 minutes to start and 45 for the items. With a `safety_factor` of 0.9 the last value is 0.99, and with the 0.8 of the configuration above it is 1.11.
 
-As that replica works, the gauge falls again. Once it stays at or below the threshold for KEDA's `cooldownPeriod` (5 minutes by default), KEDA goes back to zero with items still queued. To keep a replica while requests are in flight, put the floor in the query:
+As that replica works, the gauge falls again. Once it stays at or below `activationThreshold` for KEDA's `cooldownPeriod` (5 minutes by default), KEDA goes back to zero with items still queued. To keep a replica while requests are in flight, put the floor in the query:
 
 ```yaml
       query: |
@@ -113,4 +113,6 @@ As that replica works, the gauge falls again. Once it stays at or below the thre
         )
 ```
 
-For the pool gauge, select both series by `pool_name`. Leave `llm_d_async_async_queue_depth` out: requests that a gate holds back at zero replicas count there, so it would start the first replica right away.
+`activationThreshold` has to stay below 1 for this. KEDA's Prometheus scaler is active only while the value is above it, so at 1 the floor wouldn't keep the replica.
+
+For the pool gauge, select both series by `pool_name`. Leave `llm_d_async_async_gate_waiting_requests` and `llm_d_async_async_queue_depth` out. While a pool gate holds requests back at zero replicas, the first counts those that wait in the gate, and the second those buffered behind the waiting workers. Either one would start the first replica right away.
