@@ -262,3 +262,44 @@ func TestGateFactorySQLQuota(t *testing.T) {
 	assert.Equal(t, api.ClassificationOverflow, a.class)
 	held.release()
 }
+
+// The org quota admits one request, so it refuses user b after user a.
+func TestRateQuotaIsRolledBackWhenALaterGateRefuses(t *testing.T) {
+	for name, wrap := range map[string]func(user, org pipeline.Gate) pipeline.Gate{
+		"composite": func(user, org pipeline.Gate) pipeline.Gate {
+			return flowcontrol.NewCompositeGate(user, org)
+		},
+		"nested composite": func(user, org pipeline.Gate) pipeline.Gate {
+			return flowcontrol.NewCompositeGate(flowcontrol.NewCompositeGate(user), org)
+		},
+		"wait-on-refuse": func(user, org pipeline.Gate) pipeline.Gate {
+			return flowcontrol.NewCompositeGate(flowcontrol.NewWaitOnRefuseGate(user), org)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := miniredis.RunT(t)
+			rdb := goredis.NewClient(&goredis.Options{Addr: s.Addr()})
+			t.Cleanup(func() { _ = rdb.Close() })
+			store := redisgate.NewQuotaStore(rdb, 0)
+			gate := wrap(
+				flowcontrol.NewQuotaGate(store, "userid", flowcontrol.QuotaModeRateLimit, 3, time.Hour, "quota:"),
+				flowcontrol.NewQuotaGate(store, "org", flowcontrol.QuotaModeRateLimit, 1, time.Hour, "quota:"),
+			)
+
+			admitted := apply(t, gate, map[string]string{"userid": "a", "org": "x"})
+			require.Equal(t, pipeline.ActionContinue, admitted.verdict.Action)
+			admitted.release()
+			for range 5 {
+				refused := apply(t, gate, map[string]string{"userid": "b", "org": "x"})
+				require.Equal(t, pipeline.ActionRefuse, refused.verdict.Action)
+			}
+
+			for _, key := range []string{"quota:userid:a", "quota:org:x"} {
+				members, err := s.ZMembers(key)
+				require.NoError(t, err)
+				assert.Len(t, members, 1, "%s: a completed request still counts in its window", key)
+			}
+			assert.False(t, s.Exists("quota:userid:b"), "refused requests leave no charge")
+		})
+	}
+}

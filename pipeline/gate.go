@@ -82,16 +82,43 @@ type Gate interface {
 	Apply(ctx context.Context, msg *api.InternalRequest, releases *[]GateReleaseFunc) (Verdict, error)
 }
 
+// RollbackGate is an optional interface for a Gate whose admission outlives the
+// request, such as a charge against a rate window. Releases also run when a
+// request completes, so they cannot undo such an admission.
+type RollbackGate interface {
+	Gate
+	// ApplyWithRollback is Apply, and also appends to rollbacks what undoes the
+	// admission of a request that a later gate does not let through. It appends
+	// nothing when it returns an error or a non-continue verdict.
+	ApplyWithRollback(ctx context.Context, msg *api.InternalRequest, releases, rollbacks *[]GateReleaseFunc) (Verdict, error)
+}
+
+// ApplyWithRollback applies gate, collecting rollbacks if it is a RollbackGate.
+func ApplyWithRollback(ctx context.Context, msg *api.InternalRequest, gate Gate, releases, rollbacks *[]GateReleaseFunc) (Verdict, error) {
+	if g, ok := gate.(RollbackGate); ok {
+		return g.ApplyWithRollback(ctx, msg, releases, rollbacks)
+	}
+	return gate.Apply(ctx, msg, releases)
+}
+
 // ApplyChain runs a series of gates sequentially. If any gate fails or indicates a non-continue
 // verdict, the chain terminates immediately and rolls back any state acquired by previous gates in the chain.
 func ApplyChain(ctx context.Context, msg *api.InternalRequest, gates []Gate, releases *[]GateReleaseFunc) (Verdict, error) {
+	return ApplyChainWithRollback(ctx, msg, gates, releases, nil)
+}
+
+// ApplyChainWithRollback is ApplyChain for a chain nested in another one. When every gate
+// continues, it appends their rollbacks to rollbacks, unless rollbacks is nil.
+func ApplyChainWithRollback(ctx context.Context, msg *api.InternalRequest, gates []Gate, releases, rollbacks *[]GateReleaseFunc) (Verdict, error) {
 	var snapshot int
 	if releases != nil {
 		snapshot = len(*releases)
 	}
+	var chainRollbacks []GateReleaseFunc
 	for _, gate := range gates {
-		verdict, err := gate.Apply(ctx, msg, releases)
+		verdict, err := ApplyWithRollback(ctx, msg, gate, releases, &chainRollbacks)
 		if err != nil || verdict.Action != ActionContinue {
+			ReleaseGateReleases(chainRollbacks)
 			if releases != nil {
 				// Rollback releases acquired in this chain
 				for i := len(*releases) - 1; i >= snapshot; i-- {
@@ -103,6 +130,9 @@ func ApplyChain(ctx context.Context, msg *api.InternalRequest, gates []Gate, rel
 			}
 			return verdict, err
 		}
+	}
+	if rollbacks != nil {
+		*rollbacks = append(*rollbacks, chainRollbacks...)
 	}
 	return Continue(), nil
 }

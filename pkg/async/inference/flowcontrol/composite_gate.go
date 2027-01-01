@@ -27,8 +27,8 @@ import (
 )
 
 var (
-	_ pipeline.Gate     = (*CompositeGate)(nil)
-	_ feedback.Observer = (*CompositeGate)(nil)
+	_ pipeline.RollbackGate = (*CompositeGate)(nil)
+	_ feedback.Observer     = (*CompositeGate)(nil)
 )
 
 // CompositeGate combines multiple pipeline.Gates.
@@ -78,4 +78,9 @@ func (c *CompositeGate) Budget(ctx context.Context) float64 {
 
 func (c *CompositeGate) Apply(ctx context.Context, msg *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
 	return pipeline.ApplyChain(ctx, msg, c.gates, releases)
+}
+
+// ApplyWithRollback implements pipeline.RollbackGate.
+func (c *CompositeGate) ApplyWithRollback(ctx context.Context, msg *api.InternalRequest, releases, rollbacks *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	return pipeline.ApplyChainWithRollback(ctx, msg, c.gates, releases, rollbacks)
 }
