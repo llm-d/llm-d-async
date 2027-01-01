@@ -43,6 +43,7 @@ observations such as backlog must be deduplicated.
 | `llm_d_async_async_inflight_requests` | Gauge | Requests currently being processed by workers (dispatched to inference, awaiting a response) |
 | `llm_d_async_async_broker_backlog` | Gauge | Undelivered/pending messages held by the broker queue (polled every `metrics-backlog-poll-interval`; `redis-sortedset`, `sql`, and `gcp-pubsub` only). A zero is trustworthy only when the matching source-availability gauge is `1`. Replicas independently poll the same logical queue, so use `max` rather than `sum` to deduplicate successful observations. The result is not an exact instantaneous depth because poll times can differ. |
 | `llm_d_async_async_broker_backlog_source_available` | Gauge | `1` when the most recent broker-backlog read succeeded; `0` when the source was unavailable or errored. |
+| `llm_d_async_async_unrecognized_requests` | Gauge | Requests held in Redis because the processor does not know their `request_kind` (extra label), for example after a rollback; `redis-sortedset` only. See [Durable dequeue](guides/durable-dequeue.md#requests-of-a-newer-version). |
 | `llm_d_async_async_pool_worker_limit` | Gauge | Configured worker concurrency limit for a pool (carries only the `pool_name` label). Compare against `llm_d_async_async_inflight_requests` to compute worker utilization. |
 
 **Gates:**

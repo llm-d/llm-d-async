@@ -81,6 +81,8 @@ Check that only the intended processor image is running and ready. Submit one re
    | SQL transport and result leases | To roll back to v1.0.0 or another build without SQL, drain SQL requests and results with the current processor and consumers. Move producers and consumers to a transport supported by the saved revision and verify that revision is configured for it before rolling back. For a rollback that keeps SQL, checkpoint results and finish `AckResult` calls before switching back to destructive `GetResult`/`GetResults` reads. Keep the migrated schema. On schema `0002`, destructive reads skip live result leases and can consume those rows after the lease expires. [SQL result delivery](guides/durable-result-delivery.md#sql-transport) |
    | Redis Cluster key layout | Drain requests, retries, claims and outstanding results on the active backend before switching clients or key mode. Cluster and standalone/Sentinel use different private claim keys. Move producers, processor and consumers together. [Cluster cutover](transports.md#redis-cluster-and-sentinel) |
 
+   On main, a `redis-sortedset` processor holds requests of a `request_kind` it does not know instead of deleting them. If `llm_d_async_async_unrecognized_requests` is above 0 after the rollback, these requests wait for the newer version. [Durable dequeue](guides/durable-dequeue.md#requests-of-a-newer-version)
+
 2. If mixed-version reads are unsafe, use the scale-to-zero steps above before restoring the old revision. This also covers a saved revision that used the default rolling strategy. Verify the saved revision's image, Secrets and broker settings. Roll back to the recorded revision (set `good_revision` to its numeric value from `helm history`).
 
    ```sh

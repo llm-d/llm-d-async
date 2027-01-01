@@ -215,6 +215,42 @@ redis.call('ZADD', KEYS[4], tonumber(ARGV[4]), ARGV[5])
 return 1
 `)
 
+// HOLDUNRECOGNIZED holds one request, and with KEYS[3] takes it out of its queue
+// in the same step. Redis does not undo the writes of a script that fails, so the
+// queue gives the request up last. A retry and the payload of its lapsed claim are
+// two copies of one request; the token keeps the first.
+//
+// KEYS: kinds, held, [queue]
+// ARGV: kind, token, member, TTL of held, TTL of kinds
+// Returns 0 when another consumer has taken the member from the queue.
+var holdUnrecognizedScript = redis.NewScript(`
+if KEYS[3] and not redis.call('ZSCORE', KEYS[3], ARGV[3]) then
+  return 0
+end
+redis.call('SADD', KEYS[1], ARGV[1])
+redis.call('HSETNX', KEYS[2], ARGV[2], ARGV[3])
+redis.call('EXPIRE', KEYS[2], ARGV[4])
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+if KEYS[3] then
+  redis.call('ZREM', KEYS[3], ARGV[3])
+end
+return 1
+`)
+
+// RESTOREUNRECOGNIZED puts one held request back into its queue, unless another
+// processor has done so.
+//
+// KEYS: held, queue
+// ARGV: token, member, queue score
+var restoreUnrecognizedScript = redis.NewScript(`
+if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then
+  return 0
+end
+redis.call('ZADD', KEYS[2], tonumber(ARGV[3]), ARGV[2])
+redis.call('HDEL', KEYS[1], ARGV[1])
+return 1
+`)
+
 // newClaimToken generates the per-claim ownership token that lets ack/release
 // distinguish "my claim" from "a claim redelivered to another instance".
 func newClaimToken() (string, error) {

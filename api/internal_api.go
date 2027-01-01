@@ -217,6 +217,17 @@ func (r *InternalRequest) UnmarshalJSON(b []byte) error {
 		r.PublicRequest = &x
 		return nil
 	default:
-		return fmt.Errorf("api: unknown request_kind %q", w.RequestKind)
+		return &UnknownRequestKindError{Kind: w.RequestKind}
 	}
+}
+
+// UnknownRequestKindError is returned for an envelope whose request_kind this
+// version does not know. The routing fields are decoded anyway, so the caller
+// can keep the message for a version that knows the kind.
+type UnknownRequestKindError struct {
+	Kind string
+}
+
+func (e *UnknownRequestKindError) Error() string {
+	return fmt.Sprintf("api: unknown request_kind %q", e.Kind)
 }
