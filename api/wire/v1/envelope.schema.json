@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://llm-d.ai/schemas/async/v1/envelope.schema.json",
+  "title": "Envelope",
+  "description": "Queued request envelope produced by an llm-d-async producer and decoded by the worker.",
+  "type": "object",
+  "required": ["internal", "request_kind", "data"],
+  "additionalProperties": true,
+  "properties": {
+    "internal": {
+      "type": "object",
+      "required": ["request_token", "request_queue_name", "result_queue_name"],
+      "additionalProperties": true,
+      "properties": {
+        "request_token": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "32 lowercase hex characters identifying one submission generation."
+        },
+        "request_queue_name": { "type": "string", "minLength": 1 },
+        "result_queue_name": { "type": "string", "minLength": 1 },
+        "enqueue_seq": { "type": "integer" },
+        "payload_ref": { "type": "string", "minLength": 1 },
+        "retry_count": { "type": "integer", "minimum": 0 },
+        "queue_id": { "type": "string" },
+        "dispatch_attempt": { "type": "integer" },
+        "result_ttl_seconds": { "type": "integer" },
+        "result_routing_resolved": { "type": "boolean" },
+        "transport_correlation_id": { "type": "string" },
+        "labels": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "request_kind": {
+      "type": "string",
+      "enum": ["plain", "redis", "pubsub"]
+    },
+    "data": {
+      "type": "object",
+      "required": ["id", "created", "deadline", "payload"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "created": { "type": "integer", "description": "Whole Unix seconds." },
+        "deadline": { "type": "integer", "minimum": 1, "description": "Positive Unix seconds." },
+        "payload": {
+          "type": ["object", "null"],
+          "description": "Arbitrary inference JSON object forwarded byte-for-byte, or null when stored apart."
+        },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "endpoint": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

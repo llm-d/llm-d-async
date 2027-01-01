@@ -1,0 +1,62 @@
+name: Wire Conformance
+
+on:
+  push:
+    branches:
+      - main
+      - 'release-*'
+    paths:
+      - 'api/**'
+      - 'clients/rust/**'
+      - '.github/workflows/ci-wire-conformance.yaml'
+  pull_request:
+    paths:
+      - 'api/**'
+      - 'clients/rust/**'
+      - '.github/workflows/ci-wire-conformance.yaml'
+
+concurrency:
+  group: wire-conformance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-conformance:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: api/go.mod
+          cache: true
+
+      - name: Run Go wire conformance tests
+        working-directory: api
+        run: go test -v -race ./...
+
+  rust-conformance:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        working-directory: clients/rust
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        working-directory: clients/rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust wire and JSON Schema conformance tests
+        working-directory: clients/rust
+        run: cargo test --workspace --all-targets

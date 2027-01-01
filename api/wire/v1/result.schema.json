@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://llm-d.ai/schemas/async/v1/result.schema.json",
+  "title": "ResultMessage",
+  "description": "Result record written by an llm-d-async worker for one request generation.",
+  "type": "object",
+  "required": ["id"],
+  "additionalProperties": true,
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "request_token": { "type": ["string", "null"] },
+    "status_code": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 65535,
+      "description": "HTTP status code; absent, null, or 0 means no HTTP response arrived."
+    },
+    "payload": { "type": ["string", "null"] },
+    "payload_encoding": {
+      "description": "Open enum; known value is 'base64'. Absent, null, or empty string means raw UTF-8.",
+      "anyOf": [
+        { "enum": ["base64", "", null] },
+        { "type": "string" }
+      ]
+    },
+    "content_type": { "type": ["string", "null"] },
+    "headers": {
+      "type": ["object", "null"],
+      "additionalProperties": { "type": "string" }
+    },
+    "error_code": {
+      "description": "Open enum; consumers must preserve unknown string values.",
+      "anyOf": [
+        {
+          "enum": [
+            "DEADLINE_EXCEEDED",
+            "CANCELLED",
+            "GATE_DROPPED",
+            "GATE_ERROR",
+            "INFERENCE_ERROR",
+            "INVALID_REQUEST",
+            "PAYLOAD_UNAVAILABLE",
+            "",
+            null
+          ]
+        },
+        { "type": "string" }
+      ]
+    },
+    "error_message": { "type": ["string", "null"] }
+  }
+}
