@@ -9,6 +9,7 @@ import (
 	"log"
 	"maps"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	asyncapi "github.com/llm-d/llm-d-async/api"
+	"golang.org/x/net/http2"
 )
 
 func TestSendRequest_success(t *testing.T) {
@@ -231,6 +233,61 @@ func hangingServerURL(t *testing.T) string {
 	return srv.URL
 }
 
+// goAwayServerURL serves HTTP/2 without TLS. It accepts one request, then
+// announces a shutdown and closes the connection without answering, like a
+// gateway whose drain period ended.
+func goAwayServerURL(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
+			t.Errorf("read client preface: %v", err)
+			return
+		}
+		framer := http2.NewFramer(conn, conn)
+		if err := framer.WriteSettings(); err != nil {
+			t.Errorf("write settings: %v", err)
+			return
+		}
+		var streamID uint32
+		settingsAcked := false
+		for streamID == 0 || !settingsAcked {
+			frame, err := framer.ReadFrame()
+			if err != nil {
+				t.Errorf("read frame: %v", err)
+				return
+			}
+			switch f := frame.(type) {
+			case *http2.DataFrame:
+				if f.StreamEnded() {
+					streamID = f.StreamID
+				}
+			case *http2.SettingsFrame:
+				settingsAcked = settingsAcked || f.IsAck()
+			}
+		}
+		if err := framer.WriteGoAway(streamID, http2.ErrCodeNo, nil); err != nil {
+			t.Errorf("write goaway: %v", err)
+		}
+	}()
+	return "http://" + ln.Addr().String()
+}
+
+func http2Client() *http.Client {
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	return &http.Client{Transport: &http.Transport{Protocols: protocols}}
+}
+
 func untrustedTLSServerURL(t *testing.T) string {
 	t.Helper()
 	srv := httptest.NewTLSServer(http.NotFoundHandler())
@@ -248,6 +305,7 @@ func TestSendRequest_transportErrorCategory(t *testing.T) {
 	}{
 		{name: "connection refused", url: closedServerURL, client: &http.Client{}, want: asyncapi.ErrCategoryServer},
 		{name: "connection closed before response", url: droppedConnectionURL, client: &http.Client{}, want: asyncapi.ErrCategoryServer},
+		{name: "HTTP/2 connection closed after GOAWAY", url: goAwayServerURL, client: http2Client(), want: asyncapi.ErrCategoryServer},
 		{name: "client timeout", url: hangingServerURL, client: &http.Client{Timeout: 50 * time.Millisecond}, want: asyncapi.ErrCategoryServer},
 		{name: "unsupported scheme", url: func(*testing.T) string { return "ftp://127.0.0.1/v1/completions" }, client: &http.Client{}, want: asyncapi.ErrCategoryUnknown},
 		{name: "missing host", url: func(*testing.T) string { return "http:///v1/completions" }, client: &http.Client{}, want: asyncapi.ErrCategoryUnknown},
