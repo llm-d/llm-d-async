@@ -25,7 +25,8 @@ type LocalConcurrencyGate struct {
 	limit      int
 	inFlight   int
 	gatingMode GatingMode
-	sem        chan struct{}
+	changed    chan struct{}
+	previous   func() (int, <-chan struct{})
 }
 
 // NewLocalConcurrencyGate creates a new LocalConcurrencyGate with the specified limit.
@@ -41,77 +42,75 @@ func (g *LocalConcurrencyGate) WithGatingMode(mode GatingMode) *LocalConcurrency
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.gatingMode = mode
-	if mode == GatingModeBlocking && g.limit > 0 {
-		g.sem = make(chan struct{}, g.limit)
-	}
 	return g
 }
 
-// Budget implements pipeline.Gate.
-// Returns the fraction of available capacity in [0.0, 1.0].
+// SetPreviousInFlight connects a newly built gate to requests admitted under
+// earlier configurations. The snapshot and its change signal are atomic.
+func (g *LocalConcurrencyGate) SetPreviousInFlight(previous func() (int, <-chan struct{})) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.previous = previous
+}
+
+func (g *LocalConcurrencyGate) availableLocked() (int, <-chan struct{}) {
+	var prior int
+	var changed <-chan struct{}
+	if g.previous != nil {
+		prior, changed = g.previous()
+	}
+	return g.limit - g.inFlight - prior, changed
+}
+
+// Budget returns the fraction of available capacity in [0.0, 1.0].
 func (g *LocalConcurrencyGate) Budget(ctx context.Context) float64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-
-	if g.limit <= 0 {
-		return 0.0
+	free, _ := g.availableLocked()
+	if free <= 0 {
+		return 0
 	}
-	if g.inFlight >= g.limit {
-		return 0.0
-	}
-	return float64(g.limit-g.inFlight) / float64(g.limit)
+	return float64(free) / float64(g.limit)
 }
 
-// Apply implements pipeline.Gate.
-// Returns VerdictContinue if request fits in budget, VerdictRefuse with redeliver otherwise.
+// Apply uses the same capacity check in both modes, including when a lower
+// limit leaves more outstanding requests than slots.
 func (g *LocalConcurrencyGate) Apply(ctx context.Context, msg *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
-	g.mu.Lock()
-
-	if g.limit <= 0 {
-		g.mu.Unlock()
-		return pipeline.Refuse(), nil
-	}
-
-	if g.gatingMode == GatingModeBlocking {
-		sem := g.sem
-		g.mu.Unlock()
-
-		select {
-		case sem <- struct{}{}:
-			g.mu.Lock()
+	for {
+		g.mu.Lock()
+		free, previousChanged := g.availableLocked()
+		if free > 0 {
 			g.inFlight++
 			g.mu.Unlock()
-
 			if releases != nil {
-				*releases = append(*releases, func() {
-					<-sem
-					g.mu.Lock()
-					g.inFlight--
-					g.mu.Unlock()
-				})
+				*releases = append(*releases, sync.OnceFunc(g.release))
 			}
 			return pipeline.Continue(), nil
+		}
+		if g.limit <= 0 || g.gatingMode != GatingModeBlocking {
+			g.mu.Unlock()
+			return pipeline.Refuse(), nil
+		}
+		if g.changed == nil {
+			g.changed = make(chan struct{})
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		select {
+		case <-changed:
+		case <-previousChanged:
 		case <-ctx.Done():
 			return pipeline.Verdict{}, fmt.Errorf("context canceled: %w", ctx.Err())
 		}
 	}
+}
 
-	// Classifying/non-blocking mode
-	if g.inFlight >= g.limit {
-		g.mu.Unlock()
-		return pipeline.Refuse(), nil
+func (g *LocalConcurrencyGate) release() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.inFlight--
+	if g.changed != nil {
+		close(g.changed)
+		g.changed = nil
 	}
-
-	g.inFlight++
-	g.mu.Unlock()
-
-	if releases != nil {
-		*releases = append(*releases, func() {
-			g.mu.Lock()
-			g.inFlight--
-			g.mu.Unlock()
-		})
-	}
-
-	return pipeline.Continue(), nil
 }

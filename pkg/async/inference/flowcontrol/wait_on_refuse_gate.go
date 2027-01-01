@@ -27,6 +27,9 @@ func NewWaitOnRefuseGate(inner pipeline.Gate) *WaitOnRefuseGate {
 	return &WaitOnRefuseGate{inner: inner}
 }
 
+// VisitChildren lets a queue bind reload state to the wrapped gate.
+func (w *WaitOnRefuseGate) VisitChildren(visit func(pipeline.Gate)) { visit(w.inner) }
+
 func (w *WaitOnRefuseGate) RetireGateMetrics() {
 	metrics.RetireGateMetrics(w.inner)
 }

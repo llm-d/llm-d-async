@@ -422,8 +422,8 @@ func (f *GateFactory) buildGate(cfg pipeline.GateConfig, index string) (pipeline
 		if addr == "" {
 			return nil, fmt.Errorf("redis-leased-rate gate requires an 'address' in gate_params")
 		}
-		poolID := paramString(params, "pool_id", cfg.Owner.WorkerPoolID)
-		if poolID == "" {
+		poolID := paramString(params, "pool_id", "")
+		if poolID == "" && cfg.Owner.WorkerPoolID == "" {
 			return nil, fmt.Errorf("redis-leased-rate gate requires a 'pool_id' in gate_params or a worker-pool owner")
 		}
 		controlKey := paramString(params, "control_key", "")
@@ -438,6 +438,9 @@ func (f *GateFactory) buildGate(cfg pipeline.GateConfig, index string) (pipeline
 			return nil, fmt.Errorf("redis-leased-rate burst_seconds must be finite and positive, got %g", burstSeconds)
 		}
 		stateKey := paramString(params, "state_key", "")
+		if poolID == "" {
+			return redisgate.NewRedisLeasedRateGateForOwner(f.redisClient(addr), controlKey, stateKey, cfg.Owner, burstSeconds), nil
+		}
 		return redisgate.NewRedisLeasedRateGate(f.redisClient(addr), controlKey, stateKey, poolID, burstSeconds), nil
 
 	case "redis-quota":
