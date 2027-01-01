@@ -161,6 +161,11 @@ func (h *HTTPInferenceClient) SendRequest(ctx context.Context, url string, heade
 	return resp, nil
 }
 
+// http2GoAwayClosed is the text of the error net/http returns when a server
+// closes an HTTP/2 connection after GOAWAY without answering a request on it, as
+// a gateway does when its drain period ends. The error type is not exported.
+const http2GoAwayClosed = "http2: server sent GOAWAY and closed the connection"
+
 // transportErrorCategory classifies an http.Client.Do failure. Timeouts and
 // connections that were refused, reset, or closed before a response are
 // ErrCategoryServer. Everything else is ErrCategoryUnknown.
@@ -174,7 +179,8 @@ func transportErrorCategory(err error) asyncapi.ErrorCategory {
 		errors.Is(err, syscall.ECONNRESET),
 		errors.Is(err, syscall.ECONNABORTED),
 		errors.Is(err, syscall.EPIPE),
-		errors.Is(err, syscall.EHOSTUNREACH):
+		errors.Is(err, syscall.EHOSTUNREACH),
+		strings.Contains(err.Error(), http2GoAwayClosed):
 		return asyncapi.ErrCategoryServer
 	default:
 		return asyncapi.ErrCategoryUnknown
