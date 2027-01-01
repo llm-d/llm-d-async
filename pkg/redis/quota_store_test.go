@@ -83,6 +83,48 @@ func TestQuotaStoreSlotsTTLRefresh(t *testing.T) {
 	require.False(t, ok, "counter reset mid-flight → over-admission (TTL not refreshed)")
 }
 
+// A request can hold the last slot for longer than the TTL. Every other acquire
+// is refused then and refreshes nothing, so the holder has to.
+func TestQuotaStoreHeldSlotOutlivesTheTTL(t *testing.T) {
+	const key = "quota:userid:user1"
+	const ttl = time.Second
+	store, s := newQuotaStore(t, ttl)
+	ctx := context.Background()
+
+	release, ok, err := store.AcquireSlot(ctx, key, 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	for range 3 {
+		s.FastForward(ttl * 3 / 4)
+		require.Eventually(t, func() bool { return s.TTL(key) == ttl }, 5*time.Second, 10*time.Millisecond,
+			"the holder refreshes the counter")
+		_, ok, err = store.AcquireSlot(ctx, key, 1)
+		require.NoError(t, err)
+		require.False(t, ok, "the slot is still held")
+	}
+
+	release()
+	s.FastForward(ttl / 2)
+	require.Never(t, func() bool { return s.TTL(key) > ttl/2 }, ttl*2/3, 10*time.Millisecond,
+		"nobody holds a slot any more")
+}
+
+// The slots of a crashed dispatcher are free after the TTL, also when refused
+// acquires keep coming (#336).
+func TestQuotaStoreRefusedAcquireKeepsTheTTL(t *testing.T) {
+	const key = "quota:userid:user1"
+	store, s := newQuotaStore(t, 10*time.Second)
+	require.NoError(t, s.Set(key, "1"))
+	s.SetTTL(key, 10*time.Second)
+
+	for _, admitted := range []bool{false, false, true} {
+		s.FastForward(4 * time.Second)
+		_, ok, err := store.AcquireSlot(context.Background(), key, 1)
+		require.NoError(t, err)
+		require.Equal(t, admitted, ok)
+	}
+}
+
 func TestQuotaStoreAdmit(t *testing.T) {
 	store, _ := newQuotaStore(t, 0)
 	ctx := context.Background()

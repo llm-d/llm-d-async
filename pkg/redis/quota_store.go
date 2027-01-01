@@ -11,8 +11,8 @@ import (
 )
 
 // QuotaStore keeps quota counters in Redis. A concurrency counter expires
-// after slotTTL without an acquire or release, which frees slots a crashed
-// dispatcher never returned.
+// after slotTTL without an acquire, a release or a refresh by a dispatcher that
+// holds a slot, which frees slots a crashed dispatcher never returned.
 type QuotaStore struct {
 	rdb     redis.UniversalClient
 	slotTTL time.Duration
@@ -94,7 +94,9 @@ func (s *QuotaStore) AcquireSlot(ctx context.Context, key string, limit int) (fu
 		return nil, false, nil
 	}
 
+	stopRefresh := s.refreshWhileHeld(key, time.Duration(ttl)*time.Second)
 	release := func() {
+		stopRefresh()
 		// Use a background context for release to ensure it runs even if the request context is canceled
 		remaining, err := s.releaseSlot(context.Background(), key, ttl)
 		switch {
@@ -109,6 +111,29 @@ func (s *QuotaStore) AcquireSlot(ctx context.Context, key string, limit int) (fu
 		}
 	}
 	return release, true, nil
+}
+
+// refreshWhileHeld refreshes key's TTL every third of it until stop is called,
+// so the counter outlives a slot held for longer than the TTL while every other
+// acquire is refused. A refused acquire does not refresh the TTL: the slots of a
+// crashed dispatcher would stay counted for as long as requests keep coming.
+func (s *QuotaStore) refreshWhileHeld(key string, ttl time.Duration) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		ticker := time.NewTicker(ttl / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := s.rdb.Expire(ctx, key, ttl).Err(); err != nil && ctx.Err() == nil {
+					log.Log.Error(err, "Failed to refresh concurrency quota", "key", key)
+				}
+			}
+		}
+	}()
+	return cancel
 }
 
 // rollbackAcquire reuses the acquire guard to undo its grant at most once.
