@@ -515,7 +515,7 @@ func (f *Flow) dispatchPolled(ctx context.Context, q *queueRuntime, e polled, ba
 		return true
 	}
 	switch out.verdict.Action {
-	case pipeline.ActionRefuse:
+	case pipeline.ActionRefuse, pipeline.ActionWait:
 		reason := out.verdict.Reason
 		if reason == "" {
 			reason = metrics.ReasonGateClosed
