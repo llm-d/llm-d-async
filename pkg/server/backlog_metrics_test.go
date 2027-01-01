@@ -80,7 +80,7 @@ func TestPollBacklogPublishesDeadlineRequiredReplicas(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	reporter := scalingBacklogReporter{
 		oneShotBacklogReporter: oneShotBacklogReporter{cancel: cancel, stats: []pipeline.QueueBacklogStat{
-			{QueueID: "q-scale", QueueName: "queue-scale", PoolName: "pool-scale", Depth: 240, SourceAvailable: true, ExpiringCounts: expiring(240)},
+			{QueueID: "q-scale", QueueName: "queue-scale", PoolName: "pool-scale", Depth: 90, SourceAvailable: true, ExpiringCounts: expiring(90)},
 			{QueueID: "q-plain", QueueName: "queue-plain", PoolName: "pool-scale", Depth: 240, SourceAvailable: true, ExpiringCounts: expiring(240)},
 			{QueueID: "q-pubsub", QueueName: "queue-pubsub", PoolName: "pool-scale", Depth: 240, SourceAvailable: true},
 		}},
@@ -93,9 +93,9 @@ func TestPollBacklogPublishesDeadlineRequiredReplicas(t *testing.T) {
 
 	pollBacklog(ctx, reporter, time.Hour, nil)
 
-	// 240 items due within 2m, 2 per second per replica after a 60s cold start: 2 replicas.
-	if got := testutil.ToFloat64(metrics.DeadlineRequiredReplicas.WithLabelValues("q-scale", "queue-scale")); got != 2 {
-		t.Fatalf("required replicas = %v, want 2", got)
+	// 90 items due within 2m, 2 per second per replica after a 60s cold start: 3/4 of a replica.
+	if got := testutil.ToFloat64(metrics.DeadlineRequiredReplicas.WithLabelValues("q-scale", "queue-scale")); got != 0.75 {
+		t.Fatalf("required replicas = %v, want 0.75", got)
 	}
 	for _, queue := range [][2]string{{"q-plain", "queue-plain"}, {"q-pubsub", "queue-pubsub"}} {
 		if metrics.DeadlineRequiredReplicas.DeleteLabelValues(queue[0], queue[1]) {
@@ -138,7 +138,7 @@ func TestPollBacklogPublishesPoolDeadlineRequiredReplicas(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	reporter := scalingBacklogReporter{
 		oneShotBacklogReporter: oneShotBacklogReporter{cancel: cancel, stats: []pipeline.QueueBacklogStat{
-			{QueueID: "q-pool", QueueName: "queue-pool", PoolName: "pool-shared", SourceAvailable: true, ExpiringCounts: expiring(60)},
+			{QueueID: "q-pool", QueueName: "queue-pool", PoolName: "pool-shared", SourceAvailable: true, ExpiringCounts: expiring(30)},
 			{QueueID: "q-own", QueueName: "queue-own", PoolName: "pool-shared", SourceAvailable: true, ExpiringCounts: expiring(120)},
 			{QueueID: "q-other", QueueName: "queue-other", PoolName: "pool-unscaled", SourceAvailable: true, ExpiringCounts: expiring(240)},
 		}},
@@ -148,10 +148,10 @@ func TestPollBacklogPublishesPoolDeadlineRequiredReplicas(t *testing.T) {
 
 	pollBacklog(ctx, reporter, time.Hour, pools)
 
-	// Due within 2m, after a 60s cold start: 60 items at the pool's 2 rps plus
-	// 120 at q-own's 4 rps are 60 replica-seconds -> 1. Each queue alone needs 1.
-	if got := testutil.ToFloat64(metrics.PoolDeadlineRequiredReplicas.WithLabelValues("pool-shared")); got != 1 {
-		t.Fatalf("pool required replicas = %v, want 1", got)
+	// Due within 2m, after a 60s cold start: 30 items at the pool's 2 rps plus
+	// 120 at q-own's 4 rps are 45 replica-seconds, 3/4 of a replica.
+	if got := testutil.ToFloat64(metrics.PoolDeadlineRequiredReplicas.WithLabelValues("pool-shared")); got != 0.75 {
+		t.Fatalf("pool required replicas = %v, want 0.75", got)
 	}
 	if metrics.PoolDeadlineRequiredReplicas.DeleteLabelValues("pool-unscaled") {
 		t.Fatal("a pool without deadline_scaling has a required-replicas series")

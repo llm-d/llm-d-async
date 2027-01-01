@@ -53,11 +53,12 @@ func AddWork(work []float64, boundaries []time.Duration, cumulative []int64, rps
 }
 
 // RequiredReplicas is the maximum, over the horizons t > 0 with work due in
-// them, of W(t) / ((t - C) * SafetyFactor), rounded up and capped at
-// MaxReplicas, where W(t) is the work due within t (see AddWork). Work that
-// may be due within C, in a bucket that starts before C, returns MaxReplicas;
-// no work needs 0.
-func (c Config) RequiredReplicas(boundaries []time.Duration, work []float64) int {
+// them, of W(t) / ((t - C) * SafetyFactor), capped at MaxReplicas, where W(t)
+// is the work due within t (see AddWork). It is not rounded: a value below 1
+// tells an autoscaler that one replica started now would finish early, so it
+// can wait. Work that may be due within C, in a bucket that starts before C,
+// returns MaxReplicas; no work needs 0.
+func (c Config) RequiredReplicas(boundaries []time.Duration, work []float64) float64 {
 	safety := c.SafetyFactor
 	if safety == 0 {
 		safety = 1
@@ -77,21 +78,12 @@ func (c Config) RequiredReplicas(boundaries []time.Duration, work []float64) int
 		// due after it, so new work in a bucket that starts before C counts
 		// as due within C.
 		if work[i] > prevWork && prev < coldStart {
-			return c.MaxReplicas
+			return float64(c.MaxReplicas)
 		}
 		if work[i] > 0 {
 			need = math.Max(need, work[i]/((horizon-coldStart).Seconds()*safety))
 		}
 		prev, prevWork = horizon, work[i]
 	}
-	if need == 0 {
-		return 0
-	}
-	// Cap before converting: need can exceed the int range or be +Inf.
-	if need >= float64(c.MaxReplicas) {
-		return c.MaxReplicas
-	}
-	// Absorb float error so that exactly n replicas' worth is not rounded to
-	// n+1, but keep one replica while there are items to finish.
-	return max(int(math.Ceil(need-1e-9)), 1)
+	return math.Min(need, float64(c.MaxReplicas))
 }

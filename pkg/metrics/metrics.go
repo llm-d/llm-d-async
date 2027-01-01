@@ -133,7 +133,7 @@ var (
 	}, queueLabels)
 	DeadlineRequiredReplicas = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_deadline_required_replicas",
-		Help: "Experimental. Replicas needed to finish the queue's queued items before their deadlines, from the latest deadline-proximity snapshot and the queue's deadline_scaling settings: the maximum over horizons t of B(t) / (throughput_rps * (t - cold_start_seconds) * safety_factor), where B(t) leaves out expired items, rounded up and capped at max_replicas. Only set for queues with deadline_scaling, on brokers that expose per-item deadlines, and not after a failed deadline read.",
+		Help: "Experimental. Replicas needed to finish the queue's queued items before their deadlines, from the latest deadline-proximity snapshot and the queue's deadline_scaling settings: the maximum over horizons t of B(t) / (throughput_rps * (t - cold_start_seconds) * safety_factor), where B(t) leaves out expired items, capped at max_replicas and not rounded: below 1, one replica started now would finish early. Only set for queues with deadline_scaling, on brokers that expose per-item deadlines, and not after a failed deadline read.",
 	}, queueOnlyLabels)
 	BrokerBacklogSourceAvailable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Subsystem: SchedulerSubsystem, Name: "async_broker_backlog_source_available",
@@ -497,8 +497,8 @@ func SetBrokerBacklog(queueID, queueName, poolName string, n float64) {
 }
 
 // SetDeadlineRequiredReplicas sets the replicas a queue needs to meet its deadlines.
-func SetDeadlineRequiredReplicas(queueID, queueName string, replicas int) {
-	DeadlineRequiredReplicas.WithLabelValues(queueID, queueName).Set(float64(replicas))
+func SetDeadlineRequiredReplicas(queueID, queueName string, replicas float64) {
+	DeadlineRequiredReplicas.WithLabelValues(queueID, queueName).Set(replicas)
 }
 
 // RemoveDeadlineRequiredReplicas deletes the series of a queue whose
@@ -539,8 +539,8 @@ func SetPoolWorkerLimit(poolName string, n float64) {
 
 // SetPoolDeadlineRequiredReplicas sets the replicas a pool needs to meet its
 // queues' deadlines.
-func SetPoolDeadlineRequiredReplicas(poolName string, replicas int) {
-	PoolDeadlineRequiredReplicas.WithLabelValues(poolName).Set(float64(replicas))
+func SetPoolDeadlineRequiredReplicas(poolName string, replicas float64) {
+	PoolDeadlineRequiredReplicas.WithLabelValues(poolName).Set(replicas)
 }
 
 // RemovePoolDeadlineRequiredReplicas deletes a pool's series.
