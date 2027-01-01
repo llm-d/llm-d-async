@@ -446,6 +446,16 @@ func TestSubmitRequest_Validation(t *testing.T) {
 			},
 			wantErr: "deadline has already expired",
 		},
+		{
+			name: "deadline in milliseconds",
+			req: &api.RequestMessage{
+				ID:       "test",
+				Created:  time.Now().Unix(),
+				Deadline: time.Now().Add(time.Hour).UnixMilli(),
+				Payload:  testPayload(map[string]interface{}{}),
+			},
+			wantErr: "is it in milliseconds?",
+		},
 	}
 
 	for _, tt := range tests {
