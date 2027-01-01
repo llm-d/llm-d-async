@@ -196,6 +196,27 @@ func TestRoundTrip_DeliveryTokenNotPersisted(t *testing.T) {
 	}
 }
 
+func TestRoundTrip_RedisClaimTokenNotPersisted(t *testing.T) {
+	const secret = "secret-claim-tok"
+	rt := InternalRouting{RequestQueueName: "rq", RequestToken: "gen-1", RedisClaimToken: secret}
+	ir := NewInternalRequest(rt, &RedisRequest{RequestMessage: RequestMessage{ID: "r-1"}})
+	res := InternalResult{ResultMessage: ResultMessage{ID: "r-1", Payload: `{"ok":true}`, Routing: rt}, RequestToken: rt.RequestToken}
+	for _, val := range []any{ir, res} {
+		b, err := json.Marshal(val)
+		wire := string(b)
+		if err != nil || strings.Contains(wire, secret) || strings.Contains(wire, "redis_claim_token") || strings.Contains(wire, "RedisClaimToken") {
+			t.Fatalf("unexpected %T wire format %s: %v", val, wire, err)
+		}
+		if _, ok := val.(*InternalRequest); ok {
+			var got InternalRequest
+			if err := json.Unmarshal(b, &got); err != nil || got.RedisClaimToken != "" ||
+				got.RequestToken != rt.RequestToken || got.RequestQueueName != rt.RequestQueueName {
+				t.Errorf("unexpected routing after round trip: %+v, err=%v", got.InternalRouting, err)
+			}
+		}
+	}
+}
+
 func TestUnmarshal_MissingRequestKind(t *testing.T) {
 	raw := `{"internal":{},"data":{"id":"x"}}`
 	var ir InternalRequest

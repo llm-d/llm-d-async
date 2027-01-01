@@ -235,19 +235,63 @@ func claimKey(requestID, requestToken string) string {
 	return requestID + "\x00" + requestToken
 }
 
-// claimHandle is what this instance tracks per in-flight request: the
-// ownership proof plus everything the heartbeater needs to renew the claim
-// without re-reading Redis state.
+// claimHandle is what this instance tracks per in-flight claim attempt: the
+// ownership proof plus everything the heartbeater and ack paths need without
+// re-reading Redis state.
 type claimHandle struct {
 	token        string
 	queue        string
 	deadline     float64
 	requestID    string
 	requestToken string
+	claimID      string
 	// retryMember is the retry set member the retry worker parked this request
 	// as, empty if it is not parked. Only that worker sets it; Shutdown reads it
 	// after the worker has exited.
 	retryMember string
+}
+
+func (h *claimHandle) redisClaimID() string {
+	if h.claimID != "" {
+		return h.claimID
+	}
+	return claimKey(h.requestID, h.requestToken)
+}
+
+// loadClaimHandle resolves an in-flight claim handle strictly by its
+// per-attempt token and verifies that its origin queue and request
+// generation match. Missing, unknown, or mismatched tokens return nil —
+// never falling back to a generation-only lookup.
+func (r *RedisSortedSetFlow) loadClaimHandle(claimToken, queueName, requestID, requestToken string) *claimHandle {
+	if claimToken == "" {
+		return nil
+	}
+	v, ok := r.claimTokens.Load(claimToken)
+	if !ok {
+		return nil
+	}
+	h, ok := v.(*claimHandle)
+	if !ok || h == nil || h.token != claimToken {
+		return nil
+	}
+	if h.requestID != requestID || h.requestToken != requestToken {
+		return nil
+	}
+	if h.queue != queueName {
+		return nil
+	}
+	if h.claimID != "" && h.claimID != claimKey(requestID, requestToken) {
+		return nil
+	}
+	return h
+}
+
+// retireClaimToken deletes only the handle matching the given attempt token,
+// queue, and request generation.
+func (r *RedisSortedSetFlow) retireClaimToken(claimToken, queueName, requestID, requestToken string) {
+	if h := r.loadClaimHandle(claimToken, queueName, requestID, requestToken); h != nil {
+		r.claimTokens.CompareAndDelete(h.token, h)
+	}
 }
 
 // claimExpiry computes the lease deadline for a request claimed now: the
@@ -285,18 +329,24 @@ func (r *RedisSortedSetFlow) claimRequest(ctx context.Context, queueName string,
 	if res == 0 {
 		return "", false, nil
 	}
-	r.claimTokens.Store(claimID, &claimHandle{
+	r.claimTokens.Store(token, &claimHandle{
 		token:        token,
 		queue:        queueName,
 		deadline:     deadline,
 		requestID:    reqID,
 		requestToken: reqToken,
+		claimID:      claimID,
 	})
+	ir.RedisClaimToken = token
 	return token, true, nil
 }
 
 // releaseClaim returns a claimed request to pending during graceful shutdown.
 func (r *RedisSortedSetFlow) releaseClaim(ctx context.Context, queueName string, requestID string, requestToken string, member string, score float64, token string) error {
+	if token == "" {
+		return nil
+	}
+	h := r.loadClaimHandle(token, queueName, requestID, requestToken)
 	keys := newClaimKeys(queueName, r.clusterKeys)
 	claimID := claimKey(requestID, requestToken)
 	err := releaseClaimScript.Run(ctx, r.rdb, []string{
@@ -305,25 +355,17 @@ func (r *RedisSortedSetFlow) releaseClaim(ctx context.Context, queueName string,
 	if err != nil {
 		return fmt.Errorf("release claim for %q on queue %q: %w", requestID, queueName, err)
 	}
-	r.claimTokens.Delete(claimID)
+	if h != nil {
+		r.claimTokens.CompareAndDelete(h.token, h)
+	}
 	return nil
 }
 
-// ackResult records a terminal result (idempotently) and drops this flow's
-// claim. claimQueueName hosts the claim bookkeeping; resultList is the
-// resolved destination. pushed=false means a stale owner was fenced.
-func (r *RedisSortedSetFlow) ackResult(ctx context.Context, claimQueueName string, resultList string, requestID string, requestToken string, payloadRef string, resultJSON string, listTTL time.Duration) (pushed bool, err error) {
-	// Peek the token rather than consuming it: if the script errors the
-	// caller may retry this ack, and the ownership proof must survive.
-	claimID := claimKey(requestID, requestToken)
-	var token string
-	var deadline float64
-	if v, ok := r.claimTokens.Load(claimID); ok {
-		if h, ok := v.(*claimHandle); ok {
-			token = h.token
-			deadline = h.deadline
-		}
-	}
+// ackClaimHandle records a terminal result using a pinned claimHandle so
+// retries keep the original attempt identity and never borrow another attempt's
+// ownership token.
+func (r *RedisSortedSetFlow) ackClaimHandle(ctx context.Context, h *claimHandle, claimQueueName string, resultList string, payloadRef string, resultJSON string, listTTL time.Duration) (pushed bool, err error) {
+	claimID := h.redisClaimID()
 	keys := newClaimKeys(claimQueueName, r.clusterKeys)
 	listTTLSec := int64(0)
 	if listTTL > 0 {
@@ -332,11 +374,11 @@ func (r *RedisSortedSetFlow) ackResult(ctx context.Context, claimQueueName strin
 	if r.clusterKeys {
 		// The payload key is keyed by request, never by queue, so no script
 		// may touch it alongside the claim keys; it is dropped afterwards.
-		pushed, err := r.ackResultCluster(ctx, keys, resultList, claimID, requestID, deadline, token, resultJSON, listTTLSec)
+		pushed, err := r.ackResultCluster(ctx, h, keys, resultList, claimID, resultJSON, listTTLSec)
 		if err == nil && pushed && payloadRef != "" {
 			if derr := r.rdb.Del(ctx, payloadRef).Err(); derr != nil {
 				// The payload expires with the request on its own.
-				log.FromContext(ctx).V(logutil.DEFAULT).Error(derr, "Result acked but payload key not deleted; it expires on its own", "id", requestID)
+				log.FromContext(ctx).V(logutil.DEFAULT).Error(derr, "Result acked but payload key not deleted; it expires on its own", "id", h.requestID)
 			}
 		}
 		return pushed, err
@@ -345,15 +387,12 @@ func (r *RedisSortedSetFlow) ackResult(ctx context.Context, claimQueueName strin
 	if payloadRef != "" {
 		scriptKeys = append(scriptKeys, payloadRef)
 	}
-	res, err := ackResultScript.Run(ctx, r.rdb, scriptKeys, claimID, resultJSON, token, listTTLSec).Int()
+	res, err := ackResultScript.Run(ctx, r.rdb, scriptKeys, claimID, resultJSON, h.token, listTTLSec).Int()
 	if err != nil {
-		return false, fmt.Errorf("ack result for %q: %w", requestID, err)
+		return false, fmt.Errorf("ack result for %q: %w", h.requestID, err)
 	}
-	r.claimTokens.Delete(claimID)
-	if res == 0 {
-		return false, nil
-	}
-	return true, nil
+	r.claimTokens.CompareAndDelete(h.token, h)
+	return res == 1, nil
 }
 
 // ackResultCluster is the cluster-mode ack. When the result list shares the
@@ -363,34 +402,34 @@ func (r *RedisSortedSetFlow) ackResult(ctx context.Context, claimQueueName strin
 // push and drop leaves the claim to lapse and be redelivered, so a consumer
 // can see the record twice; that is the at-least-once contract the transport
 // already documents, and durable result delivery de-duplicates by generation.
-func (r *RedisSortedSetFlow) ackResultCluster(ctx context.Context, keys claimKeys, resultList, claimID, requestID string, deadline float64, token, resultJSON string, listTTLSec int64) (bool, error) {
+func (r *RedisSortedSetFlow) ackResultCluster(ctx context.Context, h *claimHandle, keys claimKeys, resultList, claimID, resultJSON string, listTTLSec int64) (bool, error) {
 	if sameHashSlot(keys.owners, resultList) {
 		res, err := ackResultScript.Run(ctx, r.rdb, []string{keys.claimed, keys.owners, keys.idx, resultList},
-			claimID, resultJSON, token, listTTLSec).Int()
+			claimID, resultJSON, h.token, listTTLSec).Int()
 		if err != nil {
-			return false, fmt.Errorf("ack result for %q: %w", requestID, err)
+			return false, fmt.Errorf("ack result for %q: %w", h.requestID, err)
 		}
-		r.claimTokens.Delete(claimID)
+		r.claimTokens.CompareAndDelete(h.token, h)
 		return res == 1, nil
 	}
 	res, err := renewClaimScript.Run(ctx, r.rdb, []string{keys.claimed, keys.idx, keys.owners},
-		claimID, r.claimExpiry(deadline), token).Int()
+		claimID, r.claimExpiry(h.deadline), h.token).Int()
 	if err != nil {
-		return false, fmt.Errorf("fence claim for %q: %w", requestID, err)
+		return false, fmt.Errorf("fence claim for %q: %w", h.requestID, err)
 	}
 	if res != 1 {
-		r.claimTokens.Delete(claimID)
+		r.claimTokens.CompareAndDelete(h.token, h)
 		return false, nil
 	}
 	if err := pushResultScript.Run(ctx, r.rdb, []string{resultList}, resultJSON, listTTLSec).Err(); err != nil {
-		return false, fmt.Errorf("push result for %q: %w", requestID, err)
+		return false, fmt.Errorf("push result for %q: %w", h.requestID, err)
 	}
-	r.claimTokens.Delete(claimID)
-	if err := dropClaimScript.Run(ctx, r.rdb, []string{keys.claimed, keys.owners, keys.idx}, claimID, token).Err(); err != nil {
+	r.claimTokens.CompareAndDelete(h.token, h)
+	if err := dropClaimScript.Run(ctx, r.rdb, []string{keys.claimed, keys.owners, keys.idx}, claimID, h.token).Err(); err != nil {
 		// The record is delivered. Without its handle the claim lapses and
 		// the reclaimer redelivers it, so the consumer de-duplicates rather
 		// than the caller retrying a push that already succeeded.
-		log.FromContext(ctx).V(logutil.DEFAULT).Error(err, "Result pushed but claim drop failed; claim left to expire", "id", requestID)
+		log.FromContext(ctx).V(logutil.DEFAULT).Error(err, "Result pushed but claim drop failed; claim left to expire", "id", h.requestID)
 	}
 	return true, nil
 }
@@ -500,22 +539,18 @@ func (r *RedisSortedSetFlow) heartbeatInterval() time.Duration {
 func (r *RedisSortedSetFlow) heartbeatClaims(ctx context.Context) {
 	logger := log.FromContext(ctx)
 	r.claimTokens.Range(func(key, value any) bool {
-		id, _ := key.(string)
+		mapKey, _ := key.(string)
 		h, ok := value.(*claimHandle)
-		if !ok || h == nil || id == "" {
+		if !ok || h == nil || mapKey == "" || h.requestID == "" || h.token == "" {
 			return true
 		}
-		reqID := h.requestID
-		if reqID == "" {
-			reqID = id
-		}
-		res, err := r.renewClaim(ctx, h.queue, reqID, h.requestToken, h.deadline, h.token)
+		res, err := r.renewClaim(ctx, h.queue, h.requestID, h.requestToken, h.deadline, h.token)
 		if err != nil {
-			logger.V(logutil.DEBUG).Error(err, "Failed to renew claim lease", "id", id)
+			logger.V(logutil.DEBUG).Error(err, "Failed to renew claim lease", "id", h.requestID)
 			return true
 		}
 		if res != 1 {
-			r.claimTokens.CompareAndDelete(id, h)
+			r.claimTokens.CompareAndDelete(mapKey, h)
 		}
 		return true
 	})
@@ -542,15 +577,20 @@ func (r *RedisSortedSetFlow) startHeartbeat(ctx context.Context) {
 // whose retry is in neither sorted set is kept and lapses (dropParkedClaimScript).
 func (r *RedisSortedSetFlow) dropParkedClaims(ctx context.Context) {
 	type parkedClaim struct {
-		id   string
-		h    *claimHandle
-		keys []string
+		mapKey  string
+		claimID string
+		h       *claimHandle
+		keys    []string
 	}
 	var parked []parkedClaim
 	r.claimTokens.Range(func(key, value any) bool {
-		id, _ := key.(string)
+		mapKey, _ := key.(string)
 		h, ok := value.(*claimHandle)
-		if !ok || h == nil || h.retryMember == "" {
+		if !ok || h == nil || mapKey == "" || h.token == "" || h.retryMember == "" {
+			return true
+		}
+		claimID := h.redisClaimID()
+		if claimID == "" {
 			return true
 		}
 		keys := newClaimKeys(h.queue, r.clusterKeys)
@@ -560,7 +600,7 @@ func (r *RedisSortedSetFlow) dropParkedClaims(ctx context.Context) {
 		if !r.clusterKeys || sameHashSlot(keys.owners, r.retryQueue()) {
 			scriptKeys = append(scriptKeys, r.retryQueue())
 		}
-		parked = append(parked, parkedClaim{id: id, h: h, keys: scriptKeys})
+		parked = append(parked, parkedClaim{mapKey: mapKey, claimID: claimID, h: h, keys: scriptKeys})
 		return true
 	})
 	if len(parked) == 0 {
@@ -577,7 +617,7 @@ func (r *RedisSortedSetFlow) dropParkedClaims(ctx context.Context) {
 		pipe := r.rdb.Pipeline()
 		for i, p := range parked {
 			// EVAL, not EVALSHA: a pipelined script cannot fall back on NOSCRIPT.
-			res[i] = dropParkedClaimScript.Eval(ctx, pipe, p.keys, p.id, p.h.token, p.h.retryMember)
+			res[i] = dropParkedClaimScript.Eval(ctx, pipe, p.keys, p.claimID, p.h.token, p.h.retryMember)
 		}
 		if _, err := pipe.Exec(ctx); err != nil {
 			return fmt.Errorf("drop %d parked claims: %w", len(parked), err)
@@ -592,6 +632,6 @@ func (r *RedisSortedSetFlow) dropParkedClaims(ctx context.Context) {
 		if n, _ := res[i].Int(); n == -1 {
 			logger.V(logutil.DEFAULT).Info("Kept the claim of a parked retry that is in neither sorted set; it lapses and is redelivered", "id", p.h.requestID)
 		}
-		r.claimTokens.Delete(p.id)
+		r.claimTokens.CompareAndDelete(p.mapKey, p.h)
 	}
 }

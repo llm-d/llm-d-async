@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/llm-d/llm-d-async/pkg/metrics"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
 )
 
 // noopGate returns a gate that always returns full budget (1.0)
@@ -57,7 +59,7 @@ func envelopeJSON(rm api.RequestMessage) string {
 	return string(b)
 }
 
-func registerTestClaim(ctx context.Context, flow *RedisSortedSetFlow, queueName, reqID, reqToken string) {
+func registerTestClaim(ctx context.Context, flow *RedisSortedSetFlow, queueName, reqID, reqToken string) string {
 	token := "token-" + reqID
 	if reqToken != "" {
 		token += "-" + reqToken
@@ -77,12 +79,14 @@ func registerTestClaim(ctx context.Context, flow *RedisSortedSetFlow, queueName,
 	flow.rdb.HSet(ctx, keys.claimed, claimID, string(payloadBytes))
 	flow.rdb.HSet(ctx, keys.owners, claimID, token)
 	flow.rdb.ZAdd(ctx, keys.idx, redis.Z{Score: float64(time.Now().Add(time.Hour).Unix()), Member: claimID})
-	flow.claimTokens.Store(claimID, &claimHandle{
+	flow.claimTokens.Store(token, &claimHandle{
 		token:        token,
 		queue:        queueName,
 		requestID:    reqID,
 		requestToken: reqToken,
+		claimID:      claimID,
 	})
+	return token
 }
 
 // mkWorkerRuntime wraps a bare channel and queue identity into the runtime
@@ -528,6 +532,43 @@ func TestSortedSetFlow_MalformedMessages(t *testing.T) {
 	}
 }
 
+type dropFuncGate struct{ result *api.ResultMessage }
+
+func (dropFuncGate) Budget(context.Context) float64 { return 1 }
+func (g dropFuncGate) Apply(context.Context, *api.InternalRequest, *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	return pipeline.Drop(g.result), nil
+}
+
+func TestSortedSetFlow_QueueActionDropMergesRoutingAndAcks(t *testing.T) {
+	cfg := SortedSetQueueConfig{ResultQueueName: "ordinary", ResultTTLSeconds: 15, Labels: map[string]string{"tier": "async"}}
+	forged := api.InternalRouting{RequestQueueName: "bad-q", RequestToken: "bad-gen", RedisClaimToken: "bad-tok",
+		ResultQueueName: "gate-out", ResultTTLSeconds: 77, ResultRoutingResolved: true, Labels: map[string]string{"gate": "q"}}
+	run := func(name, list string, cfg SortedSetQueueConfig, drop *api.ResultMessage) {
+		t.Run(name, func(t *testing.T) {
+			s, rdb, ctx, flow := newClaimTestFlow(t)
+			flow.defaultResultQueueName, flow.resultChannel = "results", make(chan api.ResultMessage, 1)
+			ir := queuePointerRequest(t, ctx, rdb, "q", "drop", `{"prompt":"work"}`)
+			flow.processMessagesWithConfig(ctx, make(chan *api.InternalRequest, 1), "q", "q", dropFuncGate{drop}, logr.Discard(), cfg)
+			require.Len(t, flow.resultChannel, 1)
+			res := <-flow.resultChannel
+			rt := res.Routing
+			require.True(t, rt.RedisClaimToken != "" && rt.RequestQueueName == "q" && rt.RequestToken == ir.RequestToken)
+			require.True(t, cfg.Labels == nil || rt.Labels["tier"] == "async" && rt.Labels["gate"] == "q")
+			flow.flushResultBatch(ctx, []api.ResultMessage{res})
+			var got api.InternalResult
+			require.NoError(t, json.Unmarshal([]byte(rdb.LIndex(ctx, list, 0).Val()), &got))
+			require.True(t, drop != nil || got.ErrorCode == api.ErrCodeGateDropped, "default drop: %+v", got)
+			require.True(t, drop == nil || got.StatusCode == http.StatusTooManyRequests, "custom drop: %+v", got)
+			require.True(t, drop == nil || s.TTL(list) == time.Duration(drop.Routing.ResultTTLSeconds)*time.Second, "TTL: %v", s.TTL(list))
+			_, held := flow.claimTokens.Load(rt.RedisClaimToken)
+			require.False(t, held || s.Exists("ordinary") || s.Exists(newClaimKeys("q", false).claimed))
+		})
+	}
+	run("default", "results", SortedSetQueueConfig{}, nil)
+	run("custom-ttl", "results", SortedSetQueueConfig{}, &api.ResultMessage{ID: "drop", StatusCode: 429, Routing: api.InternalRouting{ResultTTLSeconds: 45}})
+	run("overrides-block-forged", "gate-out", cfg, &api.ResultMessage{ID: "drop", StatusCode: 429, Routing: forged})
+}
+
 func TestSortedSetFlow_RetryBackoff(t *testing.T) {
 	s, rdb, ctx, cancel := setupTest(t)
 	defer s.Close()
@@ -542,7 +583,7 @@ func TestSortedSetFlow_RetryBackoff(t *testing.T) {
 		batchSize:    10,
 		gate:         noopGate(),
 	}
-	registerTestClaim(ctx, flow, queue, "retry-1", "")
+	tok := registerTestClaim(ctx, flow, queue, "retry-1", "")
 
 	go flow.retryWorker(ctx)
 
@@ -550,7 +591,7 @@ func TestSortedSetFlow_RetryBackoff(t *testing.T) {
 	retryMsg := pipeline.RetryMessage{
 		EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{
 			InternalRequest: api.NewInternalRequest(
-				api.InternalRouting{RetryCount: 1, RequestQueueName: queue, EnqueueSeq: 5},
+				api.InternalRouting{RetryCount: 1, RequestQueueName: queue, EnqueueSeq: 5, RedisClaimToken: tok},
 				&api.RequestMessage{
 					ID:       "retry-1",
 					Created:  time.Now().Unix(),
@@ -676,10 +717,8 @@ func TestSortedSetFlow_ResultFIFO(t *testing.T) {
 
 	go flow.resultWorker(ctx)
 
-	registerTestClaim(ctx, flow, queue, "first", "")
-	registerTestClaim(ctx, flow, queue, "second", "")
-	flow.resultChannel <- api.ResultMessage{ID: "first", Payload: "result1"}
-	flow.resultChannel <- api.ResultMessage{ID: "second", Payload: "result2"}
+	flow.resultChannel <- api.ResultMessage{ID: "first", Payload: "result1", Routing: api.InternalRouting{RedisClaimToken: registerTestClaim(ctx, flow, queue, "first", "")}}
+	flow.resultChannel <- api.ResultMessage{ID: "second", Payload: "result2", Routing: api.InternalRouting{RedisClaimToken: registerTestClaim(ctx, flow, queue, "second", "")}}
 	time.Sleep(100 * time.Millisecond)
 
 	// RPOP should get FIFO order
@@ -720,7 +759,7 @@ func TestSortedSetFlow_ResultStructuredFields(t *testing.T) {
 		api.NewGateDroppedResult(&api.RequestMessage{ID: "gate-drop"}, api.InternalRouting{RequestToken: "gate-drop-token"}),
 	}
 	for _, m := range messages {
-		registerTestClaim(ctx, flow, queue, m.ID, m.Routing.RequestToken)
+		m.Routing.RedisClaimToken = registerTestClaim(ctx, flow, queue, m.ID, m.Routing.RequestToken)
 		flow.resultChannel <- m
 	}
 
@@ -791,9 +830,9 @@ func TestSortedSetFlow_ResultBatchClearsCancellationMarkers(t *testing.T) {
 		gate:                   noopGate(),
 	}
 
-	registerTestClaim(ctx, flow, queue, cancelledID, requestToken)
+	tok := registerTestClaim(ctx, flow, queue, cancelledID, requestToken)
 	go flow.resultWorker(ctx)
-	flow.resultChannel <- api.NewCancelledResult(&api.RequestMessage{ID: cancelledID}, api.InternalRouting{RequestToken: requestToken})
+	flow.resultChannel <- api.NewCancelledResult(&api.RequestMessage{ID: cancelledID}, api.InternalRouting{RequestToken: requestToken, RedisClaimToken: tok})
 
 	timeout := time.After(2 * time.Second)
 	for {
@@ -848,9 +887,9 @@ func TestSortedSetFlow_OldResultDoesNotClearNewGenerationCancellation(t *testing
 		gate:                   noopGate(),
 	}
 
-	registerTestClaim(ctx, flow, queue, requestID, oldToken)
+	tok := registerTestClaim(ctx, flow, queue, requestID, oldToken)
 	go flow.resultWorker(ctx)
-	flow.resultChannel <- api.NewCancelledResult(&api.RequestMessage{ID: requestID}, api.InternalRouting{RequestToken: oldToken})
+	flow.resultChannel <- api.NewCancelledResult(&api.RequestMessage{ID: requestID}, api.InternalRouting{RequestToken: oldToken, RedisClaimToken: tok})
 
 	timeout := time.After(2 * time.Second)
 	for {
@@ -894,10 +933,10 @@ func TestSortedSetFlow_ResultBatch(t *testing.T) {
 	numMessages := 10
 	for i := 0; i < numMessages; i++ {
 		id := "batch-" + strconv.Itoa(i)
-		registerTestClaim(ctx, flow, queue, id, "")
 		flow.resultChannel <- api.ResultMessage{
 			ID:      id,
 			Payload: "data-" + strconv.Itoa(i),
+			Routing: api.InternalRouting{RedisClaimToken: registerTestClaim(ctx, flow, queue, id, "")},
 		}
 	}
 
@@ -946,21 +985,19 @@ func TestSortedSetFlow_ResultTTL(t *testing.T) {
 
 	go flow.resultWorker(ctx)
 
-	registerTestClaim(ctx, flow, "results:req:ttl-1", "ttl-1", "")
-	registerTestClaim(ctx, flow, "belt-results", "plain-1", "")
 	// Per-message result key routing from a queue with result_ttl_seconds:
 	// the destination key gets an expiry.
 	flow.resultChannel <- api.ResultMessage{
 		ID:      "ttl-1",
 		Payload: "data",
-		Routing: api.InternalRouting{QueueID: "ttl-queue", ResultQueueName: "results:req:ttl-1"},
+		Routing: api.InternalRouting{QueueID: "ttl-queue", ResultQueueName: "results:req:ttl-1", RedisClaimToken: registerTestClaim(ctx, flow, "results:req:ttl-1", "ttl-1", "")},
 	}
 	// Same flow from a queue without TTL configured: no expiry (unchanged
 	// belt behavior).
 	flow.resultChannel <- api.ResultMessage{
 		ID:      "plain-1",
 		Payload: "data",
-		Routing: api.InternalRouting{QueueID: "no-ttl", ResultQueueName: "belt-results"},
+		Routing: api.InternalRouting{QueueID: "no-ttl", ResultQueueName: "belt-results", RedisClaimToken: registerTestClaim(ctx, flow, "belt-results", "plain-1", "")},
 	}
 	time.Sleep(200 * time.Millisecond)
 
@@ -1001,14 +1038,10 @@ func TestSortedSetFlow_ResultBatchMultiQueue(t *testing.T) {
 		},
 	}
 
-	registerTestClaim(ctx, flow, "request:queue-a", "a-1", "")
-	registerTestClaim(ctx, flow, "request:queue-b", "b-1", "")
-	registerTestClaim(ctx, flow, "request:queue-a", "a-2", "")
-	registerTestClaim(ctx, flow, defaultQueue, "no-id", "")
-	flow.resultChannel <- api.ResultMessage{ID: "a-1", Payload: "d1", Routing: api.InternalRouting{QueueID: "queue-a"}}
-	flow.resultChannel <- api.ResultMessage{ID: "b-1", Payload: "c1", Routing: api.InternalRouting{QueueID: "queue-b"}}
-	flow.resultChannel <- api.ResultMessage{ID: "a-2", Payload: "d2", Routing: api.InternalRouting{QueueID: "queue-a"}}
-	flow.resultChannel <- api.ResultMessage{ID: "no-id", Payload: "fallback"}
+	flow.resultChannel <- api.ResultMessage{ID: "a-1", Payload: "d1", Routing: api.InternalRouting{QueueID: "queue-a", RedisClaimToken: registerTestClaim(ctx, flow, "request:queue-a", "a-1", "")}}
+	flow.resultChannel <- api.ResultMessage{ID: "b-1", Payload: "c1", Routing: api.InternalRouting{QueueID: "queue-b", RedisClaimToken: registerTestClaim(ctx, flow, "request:queue-b", "b-1", "")}}
+	flow.resultChannel <- api.ResultMessage{ID: "a-2", Payload: "d2", Routing: api.InternalRouting{QueueID: "queue-a", RedisClaimToken: registerTestClaim(ctx, flow, "request:queue-a", "a-2", "")}}
+	flow.resultChannel <- api.ResultMessage{ID: "no-id", Payload: "fallback", Routing: api.InternalRouting{RedisClaimToken: registerTestClaim(ctx, flow, defaultQueue, "no-id", "")}}
 
 	go flow.resultWorker(ctx)
 	time.Sleep(200 * time.Millisecond)
@@ -1298,14 +1331,14 @@ func TestSortedSetFlow_ResultRetryAfterFailure(t *testing.T) {
 		gate:                   noopGate(),
 	}
 
-	registerTestClaim(ctx, flow, queue, "retry-msg", "")
+	tok := registerTestClaim(ctx, flow, queue, "retry-msg", "")
 
 	// Inject an error so the first Exec fails.
 	s.SetError("READONLY simulated failure")
 
 	go flow.resultWorker(ctx)
 
-	flow.resultChannel <- api.ResultMessage{ID: "retry-msg", Payload: "data"}
+	flow.resultChannel <- api.ResultMessage{ID: "retry-msg", Payload: "data", Routing: api.InternalRouting{RedisClaimToken: tok}}
 
 	// Wait long enough for the first attempt to fail.
 	time.Sleep(150 * time.Millisecond)
@@ -1351,8 +1384,9 @@ func TestSortedSetFlow_RetryWorkerDrainsOnShutdown(t *testing.T) {
 		gate:         noopGate(),
 	}
 
+	toks := make([]string, totalMessages)
 	for i := 0; i < totalMessages; i++ {
-		registerTestClaim(ctx, flow, queue, "drain-"+strconv.Itoa(i), "")
+		toks[i] = registerTestClaim(ctx, flow, queue, "drain-"+strconv.Itoa(i), "")
 	}
 
 	workerCtx, workerCancel := context.WithCancel(ctx)
@@ -1368,7 +1402,7 @@ func TestSortedSetFlow_RetryWorkerDrainsOnShutdown(t *testing.T) {
 		flow.retryChannel <- pipeline.RetryMessage{
 			EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{
 				InternalRequest: api.NewInternalRequest(
-					api.InternalRouting{RequestQueueName: queue},
+					api.InternalRouting{RequestQueueName: queue, RedisClaimToken: toks[i]},
 					&api.RequestMessage{
 						ID:       "drain-" + strconv.Itoa(i),
 						Created:  time.Now().Unix(),
@@ -1411,7 +1445,7 @@ func TestSortedSetFlow_RetryBatchAfterFailure(t *testing.T) {
 		gate:         noopGate(),
 	}
 
-	registerTestClaim(ctx, flow, queue, "retry-batch-msg", "")
+	tok := registerTestClaim(ctx, flow, queue, "retry-batch-msg", "")
 
 	// Inject an error so the first attempt to park the retry fails.
 	s.SetError("READONLY simulated failure")
@@ -1420,7 +1454,7 @@ func TestSortedSetFlow_RetryBatchAfterFailure(t *testing.T) {
 	flow.retryChannel <- pipeline.RetryMessage{
 		EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{
 			InternalRequest: api.NewInternalRequest(
-				api.InternalRouting{RequestQueueName: queue},
+				api.InternalRouting{RequestQueueName: queue, RedisClaimToken: tok},
 				&api.RequestMessage{
 					ID:       "retry-batch-msg",
 					Created:  time.Now().Unix(),
@@ -1468,20 +1502,20 @@ func TestSortedSetFlow_ResultSustainedOutage_DropsClaimHandle(t *testing.T) {
 		queueOrder: []string{queue},
 	}
 
-	registerTestClaim(ctx, flow, queue, "sustained-msg", "")
+	tok := registerTestClaim(ctx, flow, queue, "sustained-msg", "")
 
 	// Inject permanent error so retries are completely exhausted.
 	s.SetError("READONLY simulated permanent failure")
 
 	go flow.resultWorker(ctx)
 
-	flow.resultChannel <- api.ResultMessage{ID: "sustained-msg", Payload: "data"}
+	flow.resultChannel <- api.ResultMessage{ID: "sustained-msg", Payload: "data", Routing: api.InternalRouting{RedisClaimToken: tok}}
 
 	// Wait for retryRedisOp to exhaust retries and verify claim handle is removed.
 	deadline := time.Now().Add(5 * time.Second)
 	handleDropped := false
 	for time.Now().Before(deadline) {
-		if _, ok := flow.claimTokens.Load(claimKey("sustained-msg", "")); !ok {
+		if _, ok := flow.claimTokens.Load(tok); !ok {
 			handleDropped = true
 			break
 		}
@@ -1539,7 +1573,7 @@ func TestSortedSetFlow_RetrySustainedOutage_DropsClaimHandle(t *testing.T) {
 		queueOrder: []string{queue},
 	}
 
-	registerTestClaim(ctx, flow, queue, "sustained-retry-msg", "token-1")
+	tok := registerTestClaim(ctx, flow, queue, "sustained-retry-msg", "token-1")
 
 	// Inject permanent error so retries are completely exhausted.
 	s.SetError("READONLY simulated permanent failure")
@@ -1549,7 +1583,7 @@ func TestSortedSetFlow_RetrySustainedOutage_DropsClaimHandle(t *testing.T) {
 	flow.retryChannel <- pipeline.RetryMessage{
 		EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{
 			InternalRequest: api.NewInternalRequest(
-				api.InternalRouting{RequestQueueName: queue, RequestToken: "token-1"},
+				api.InternalRouting{RequestQueueName: queue, RequestToken: "token-1", RedisClaimToken: tok},
 				&api.RequestMessage{
 					ID:       "sustained-retry-msg",
 					Created:  time.Now().Unix(),
@@ -1564,7 +1598,7 @@ func TestSortedSetFlow_RetrySustainedOutage_DropsClaimHandle(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	handleDropped := false
 	for time.Now().Before(deadline) {
-		if _, ok := flow.claimTokens.Load(claimKey("sustained-retry-msg", "token-1")); !ok {
+		if _, ok := flow.claimTokens.Load(tok); !ok {
 			handleDropped = true
 			break
 		}
@@ -1670,7 +1704,7 @@ func TestSortedSetFlow_RetryParkedOnlyByTheClaimOwner(t *testing.T) {
 			}
 			if tc.heartbeatFirst {
 				a.heartbeatClaims(ctx)
-				if _, held := a.claimTokens.Load(claimID); held {
+				if _, held := a.claimTokens.Load(sent.RedisClaimToken); held {
 					t.Fatal("A's heartbeat kept the handle of a claim B owns")
 				}
 			}
@@ -1680,7 +1714,7 @@ func TestSortedSetFlow_RetryParkedOnlyByTheClaimOwner(t *testing.T) {
 			if parked, _ := rdb.ZCard(ctx, a.retryQueue()).Result(); parked != tc.wantParked {
 				t.Errorf("parked retries = %d, want %d", parked, tc.wantParked)
 			}
-			if _, held := a.claimTokens.Load(claimID); held != (tc.wantParked == 1) {
+			if _, held := a.claimTokens.Load(sent.RedisClaimToken); held != (tc.wantParked == 1) {
 				t.Errorf("handle held = %t, want it only with a parked retry", held)
 			}
 
@@ -1731,7 +1765,7 @@ func TestSortedSetFlow_RetryBatchParksOnlyOwnedRequests(t *testing.T) {
 			}
 			for _, msg := range []pipeline.RetryMessage{owned, lost, last} {
 				id := msg.PublicRequest.ReqID()
-				if _, held := flow.claimTokens.Load(claimKey(id, msg.RequestToken)); held != (id != "lost") {
+				if _, held := flow.claimTokens.Load(msg.RedisClaimToken); held != (id != "lost") {
 					t.Errorf("handle of %q held = %t", id, held)
 				}
 			}
@@ -1796,14 +1830,16 @@ func TestClusterKeys_RefusedRetryKeepsTheHandleOfANewClaim(t *testing.T) {
 		flow.flushRetryBatch(ctx, []pipeline.RetryMessage{msg})
 	}()
 	<-hook.entered
-	retryFor(t, flow, "c1")
+	newMsg := retryFor(t, flow, "c1")
 	close(hook.release)
 	<-done
 
 	if parked, _ := rdb.ZCard(ctx, flow.retryQueue()).Result(); parked != 0 {
 		t.Errorf("parked retries = %d, want 0", parked)
 	}
-	if _, held := flow.claimTokens.Load(claimKey("c1", msg.RequestToken)); !held {
+	_, stale := flow.claimTokens.Load(msg.RedisClaimToken)
+	require.False(t, stale, "the refused retry kept the handle of the old claim")
+	if _, held := flow.claimTokens.Load(newMsg.RedisClaimToken); !held {
 		t.Error("the refused retry deleted the handle of the new claim")
 	}
 }
@@ -2079,11 +2115,10 @@ func TestSortedSetFlow_ResultQueueIgnoresMessagePayload(t *testing.T) {
 		},
 	}
 
-	registerTestClaim(ctx, flow, configResult, "test-1", "")
 	flow.resultChannel <- api.ResultMessage{
 		ID:      "test-1",
 		Payload: "data",
-		Routing: api.InternalRouting{QueueID: "my-queue", ResultQueueName: messageResult},
+		Routing: api.InternalRouting{QueueID: "my-queue", ResultQueueName: messageResult, RedisClaimToken: registerTestClaim(ctx, flow, configResult, "test-1", "")},
 	}
 
 	go flow.resultWorker(ctx)
@@ -2121,18 +2156,16 @@ func TestSortedSetFlow_ResultQueueFallsBackToMessageLevel(t *testing.T) {
 	}
 
 	// Config exists but has no ResultQueueName → should fall back to message-level
-	registerTestClaim(ctx, flow, "req", "fallback-1", "")
 	flow.resultChannel <- api.ResultMessage{
 		ID:      "fallback-1",
 		Payload: "data",
-		Routing: api.InternalRouting{QueueID: "no-result-cfg", ResultQueueName: messageResult},
+		Routing: api.InternalRouting{QueueID: "no-result-cfg", ResultQueueName: messageResult, RedisClaimToken: registerTestClaim(ctx, flow, "req", "fallback-1", "")},
 	}
 	// No config match and no message-level → should fall back to global default
-	registerTestClaim(ctx, flow, "global-default", "global-1", "")
 	flow.resultChannel <- api.ResultMessage{
 		ID:      "global-1",
 		Payload: "data",
-		Routing: api.InternalRouting{},
+		Routing: api.InternalRouting{RedisClaimToken: registerTestClaim(ctx, flow, "global-default", "global-1", "")},
 	}
 
 	go flow.resultWorker(ctx)
@@ -2286,7 +2319,7 @@ func TestNewRedisSortedSetFlow_RetryFallsBackToFirstQueue(t *testing.T) {
 		},
 		BackoffDurationSeconds: 0,
 	}
-	registerTestClaim(context.Background(), flow, primaryQueue, "retry-no-queue", "")
+	retryMsg.RedisClaimToken = registerTestClaim(context.Background(), flow, primaryQueue, "retry-no-queue", "")
 
 	flow.flushRetryBatch(context.Background(), []pipeline.RetryMessage{retryMsg})
 

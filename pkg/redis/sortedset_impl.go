@@ -146,7 +146,7 @@ type RedisSortedSetFlow struct {
 	enableTracing           bool
 
 	// Durable-dequeue state and tuning knobs.
-	claimTokens          sync.Map // ownership token per in-flight request
+	claimTokens          sync.Map // per-attempt claim token -> *claimHandle
 	claimLeaseTTL        time.Duration
 	claimReclaimInterval time.Duration
 }
@@ -917,6 +917,7 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			if err := retryRedisOp(context.Background(), func(ctx context.Context) error {
 				return r.releaseClaim(ctx, queueName, reqID, requestToken, member, ir.QueueScore(), token)
 			}); err != nil {
+				r.retireClaimToken(token, queueName, reqID, requestToken)
 				logger.V(logutil.DEFAULT).Error(err, "Failed to release claim on shutdown", "id", reqID)
 			}
 		}
@@ -1024,13 +1025,6 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 
 		if verdict.Action == pipeline.ActionDrop {
 			metrics.RecordGateDecision(metrics.ReasonDropped, queueID, queueName, poolName)
-			var resultMsg api.ResultMessage
-			if verdict.Result != nil {
-				resultMsg = *verdict.Result
-				resultMsg.Routing = ir.InternalRouting
-			} else {
-				resultMsg = api.NewGateDroppedResult(rview, ir.InternalRouting)
-			}
 			token, claimed, claimErr := r.claimRequest(ctx, queueName, ir, member, deadline)
 			if claimErr != nil {
 				logger.V(logutil.DEFAULT).Error(claimErr, "Failed to claim dropped request", "id", reqID)
@@ -1038,6 +1032,13 @@ func (r *RedisSortedSetFlow) processMessagesWithConfig(ctx context.Context, msgC
 			}
 			if !claimed {
 				continue
+			}
+			var resultMsg api.ResultMessage
+			if verdict.Result != nil {
+				resultMsg = *verdict.Result
+				resultMsg.Routing = mergeDropRouting(ir.InternalRouting, resultMsg.Routing)
+			} else {
+				resultMsg = api.NewGateDroppedResult(rview, ir.InternalRouting)
 			}
 			select {
 			case r.resultChannel <- resultMsg:
@@ -1217,6 +1218,7 @@ func (r *RedisSortedSetFlow) releaseClaimed(queueName string, claimed []claimedR
 		if err := retryRedisOp(context.Background(), func(ctx context.Context) error {
 			return r.releaseClaim(ctx, queueName, reqID, c.ir.RequestToken, c.member, c.ir.QueueScore(), c.token)
 		}); err != nil {
+			r.retireClaimToken(c.token, queueName, reqID, c.ir.RequestToken)
 			logger.V(logutil.DEFAULT).Error(err, "Failed to release claim", "id", reqID)
 		}
 		pipeline.ReleaseGateReleases(c.releases)
@@ -1370,18 +1372,18 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 			continue
 		}
 		requestID := msg.PublicRequest.ReqID()
-		claimID := claimKey(requestID, msg.RequestToken)
-		v, _ := r.claimTokens.Load(claimID)
-		h, _ := v.(*claimHandle)
-		if h == nil || h.token == "" {
+		// Preserve the origin queue in the envelope so the retry mover can
+		// re-enter the message into the right queue once it is due.
+		queueName := msg.RequestQueueName
+		if queueName == "" {
+			queueName = r.fallbackRequestQueue()
+		}
+		h := r.loadClaimHandle(msg.RedisClaimToken, queueName, requestID, msg.RequestToken)
+		if h == nil {
 			logger.V(logutil.DEFAULT).Info("Retry dropped: no claim held for the request", "id", requestID)
 			continue
 		}
-		// Preserve the origin queue in the envelope so the retry mover can
-		// re-enter the message into the right queue once it is due.
-		if msg.RequestQueueName == "" {
-			msg.RequestQueueName = r.fallbackRequestQueue()
-		}
+		msg.RequestQueueName = queueName
 		bytes, err := encodeRequest(msg.InternalRequest)
 		if err != nil {
 			logger.V(logutil.DEFAULT).Error(err, "Failed to marshal retry")
@@ -1396,7 +1398,7 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 		// since now+backoff sorts below any realistic deadline).
 		retryScore := float64(time.Now().Unix()) + msg.BackoffDurationSeconds
 		entry := retryEntry{
-			claimID: claimID,
+			claimID: h.redisClaimID(),
 			h:       h,
 			keys:    newClaimKeys(h.queue, r.clusterKeys),
 			value:   redis.Z{Score: retryScore, Member: string(bytes)},
@@ -1424,7 +1426,7 @@ func (r *RedisSortedSetFlow) flushRetryBatch(ctx context.Context, batch []pipeli
 			numParked++
 			return
 		}
-		r.claimTokens.CompareAndDelete(entry.claimID, entry.h)
+		r.claimTokens.CompareAndDelete(entry.h.token, entry.h)
 	}
 
 	if len(sameSlot) > 0 {
@@ -1552,18 +1554,22 @@ func (r *RedisSortedSetFlow) flushResultBatch(ctx context.Context, batch []api.R
 			claimQueue = resultQueue
 		}
 
+		h := r.loadClaimHandle(result.Routing.RedisClaimToken, claimQueue, result.ID, result.Routing.RequestToken)
+		if h == nil {
+			continue
+		}
 		// Ack atomically pushes the record and drops this instance's claim
 		// only if it still owns the lease; stale owners are fenced.
 		var ok bool
 		err := retryRedisOp(ctx, func(ctx context.Context) error {
 			var aerr error
-			ok, aerr = r.ackResult(ctx, claimQueue, resultQueue, result.ID, result.Routing.RequestToken, result.Routing.PayloadRef, r.marshalResult(result), listTTL)
+			ok, aerr = r.ackClaimHandle(ctx, h, claimQueue, resultQueue, result.Routing.PayloadRef, r.marshalResult(result), listTTL)
 			return aerr
 		})
 		if err != nil {
-			// Redis down after retries — drop handle so lease expires and
-			// request is redelivered, instead of heartbeating forever.
-			r.claimTokens.Delete(claimKey(result.ID, result.Routing.RequestToken))
+			// Redis down after retries — stop heartbeating only this attempt so
+			// its lease expires and the request is redelivered.
+			r.claimTokens.CompareAndDelete(h.token, h)
 			logger.V(logutil.DEFAULT).Error(err, "Failed to flush result, claim released for redelivery", "id", result.ID)
 			continue
 		}
@@ -1600,6 +1606,34 @@ func (r *RedisSortedSetFlow) cleanupRequestStateByIDAndToken(ctx context.Context
 	return err
 }
 
+// mergeDropRouting preserves authoritative dispatch, ownership, and request
+// identity fields from base while honoring explicit gate-chosen result-delivery
+// overrides (ResultQueueName, ResultTTLSeconds, ResultRoutingResolved, Labels).
+func mergeDropRouting(base, override api.InternalRouting) api.InternalRouting {
+	merged := base
+	if override.ResultQueueName != "" {
+		merged.ResultQueueName = override.ResultQueueName
+	}
+	if override.ResultRoutingResolved {
+		merged.ResultRoutingResolved = true
+		merged.ResultTTLSeconds = override.ResultTTLSeconds
+	} else if override.ResultTTLSeconds > 0 {
+		merged.ResultTTLSeconds = override.ResultTTLSeconds
+	}
+	if len(override.Labels) > 0 {
+		labels := make(map[string]string, len(base.Labels)+len(override.Labels))
+		for k, v := range base.Labels {
+			labels[k] = v
+		}
+		for k, v := range override.Labels {
+			labels[k] = v
+		}
+		merged.Labels = labels
+	}
+	return merged
+}
+
+// marshalResult encodes a ResultMessage using the internal wire envelope.
 func (r *RedisSortedSetFlow) marshalResult(msg api.ResultMessage) string {
 	if bytes, err := marshalInternalResult(msg); err == nil {
 		return string(bytes)
