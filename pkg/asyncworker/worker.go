@@ -101,18 +101,25 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 			}
 
 			processMessage := func() {
-				if msg.RetryCount == 0 {
-					metrics.RecordAsyncReq(queueID, queueName, msg.WorkerPoolID)
+				// A request that the pool gate returns to the queue keeps
+				// RetryCount 0, so count it only once it is admitted or ends.
+				counted := msg.RetryCount > 0
+				countRequest := func() {
+					if !counted {
+						counted = true
+						metrics.RecordAsyncReq(queueID, queueName, msg.WorkerPoolID)
+					}
 				}
 
 				var nextCancellationCheck time.Time
 
-				if emitCancelledResultIfNeeded(requestCtx, logger, retryChannel, resultChannel, msg, &nextCancellationCheck) {
+				if emitCancelledResultIfNeeded(requestCtx, logger, retryChannel, resultChannel, msg, &nextCancellationCheck, countRequest) {
 					return
 				}
 
 				payloadBytes := validateAndMarshal(requestCtx, resultChannel, msg, transforms)
 				if payloadBytes == nil {
+					countRequest()
 					return
 				}
 
@@ -153,6 +160,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 						// timeout are recoverable. Only the request's public deadline
 						// is a terminal condition.
 						if requestCtx.Err() == nil && requestDeadlineReached(msg.PublicRequest, time.Now()) {
+							countRequest()
 							metrics.RecordExceededDeadlineReq(queueID, queueName, msg.WorkerPoolID)
 							select {
 							case resultChannel <- asyncapi.NewDeadlineExceededResult(msg.PublicRequest, msg.InternalRouting):
@@ -183,7 +191,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 					var waitRecorded bool
 					gateWaitBackoff := gateWaitInitialBackoff
 					for {
-						if emitCancelledResultIfNeeded(requestCtx, logger, retryChannel, resultChannel, msg, &nextCancellationCheck) {
+						if emitCancelledResultIfNeeded(requestCtx, logger, retryChannel, resultChannel, msg, &nextCancellationCheck, countRequest) {
 							return
 						}
 
@@ -193,6 +201,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 								finishGateContext()
 								return
 							}
+							countRequest()
 							metrics.RecordGateDecision(metrics.ReasonError, "", "", msg.WorkerPoolID)
 							select {
 							case resultChannel <- asyncapi.NewErrorResult(msg.PublicRequest, msg.InternalRouting, asyncapi.ErrCodeGateError, fmt.Sprintf("Pool gating error: %s", err.Error())):
@@ -210,6 +219,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 						}
 
 						if verdict.Action == pipeline.ActionDrop {
+							countRequest()
 							metrics.RecordGateDecision(metrics.ReasonDropped, "", "", msg.WorkerPoolID)
 							var resultMsg asyncapi.ResultMessage
 							if verdict.Result != nil {
@@ -264,10 +274,11 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 					}
 				}
 
-				if emitCancelledResultIfNeeded(requestCtx, logger, retryChannel, resultChannel, msg, &nextCancellationCheck) {
+				if emitCancelledResultIfNeeded(requestCtx, logger, retryChannel, resultChannel, msg, &nextCancellationCheck, countRequest) {
 					return
 				}
 
+				countRequest()
 				metrics.IncInflight(queueID, queueName, msg.WorkerPoolID)
 				defer metrics.DecInflight(queueID, queueName, msg.WorkerPoolID)
 
@@ -414,7 +425,7 @@ func WorkerWithGateTimeout(consumeCtx, requestCtx context.Context, characteristi
 						sendHeaders = headersWithContentType(msg.HttpHeaders, contentType)
 					}
 
-					if emitCancelledResultIfNeeded(requestCtx, logger, retryChannel, resultChannel, msg, &nextCancellationCheck) {
+					if emitCancelledResultIfNeeded(requestCtx, logger, retryChannel, resultChannel, msg, &nextCancellationCheck, countRequest) {
 						return
 					}
 
@@ -781,6 +792,7 @@ func emitCancelledResultIfNeeded(
 	resultChannel chan asyncapi.ResultMessage,
 	msg pipeline.EmbelishedRequestMessage,
 	nextCheck *time.Time,
+	countRequest func(),
 ) bool {
 	if msg.PublicRequest == nil {
 		return false
@@ -820,6 +832,7 @@ func emitCancelledResultIfNeeded(
 	if !cancelled {
 		return false
 	}
+	countRequest()
 	select {
 	case resultChannel <- asyncapi.NewCancelledResult(msg.PublicRequest, msg.InternalRouting):
 	case <-ctx.Done():

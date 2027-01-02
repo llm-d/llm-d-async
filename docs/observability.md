@@ -14,7 +14,7 @@ observations such as backlog must be deduplicated.
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `llm_d_async_async_request_total` | Counter | New async requests (first attempt only) |
+| `llm_d_async_async_request_total` | Counter | New async requests, counted once when the pool gate admits the request or when it ends before that. Requeues by the gate and retries are not counted. |
 | `llm_d_async_async_dispatched_requests_total` | Counter | Downstream inference dispatch attempts, including retries. Apply `rate()` to observe actual admitted request rate. |
 | `llm_d_async_async_successful_requests_total` | Counter | Requests that received a successful inference response |
 | `llm_d_async_async_tokens_total` | Counter | Tokens processed by successfully-dispatched requests, by `direction`: `input` (prompt_tokens) and `output` (completion_tokens). Parsed best-effort from the OpenAI `usage` object in 2xx response bodies; no-op when usage is absent or the body is not parseable (e.g. streaming responses). Non-OpenAI gateways undercount by design. |
