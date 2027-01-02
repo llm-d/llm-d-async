@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
@@ -526,6 +527,41 @@ func TestSortedSetFlow_MalformedMessages(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("Timeout - malformed messages might be blocking")
 	}
+}
+
+func TestSortedSetFlow_RetryPreservesFractionalStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Start three quarters into a second. Truncating the start would
+		// make the retry eligible after only 750 ms of its 1.5 s backoff.
+		time.Sleep(750 * time.Millisecond)
+		_, rdb, ctx, cancel := setupTest(t)
+		defer rdb.Close() // nolint:errcheck
+		defer cancel()
+
+		flow := &RedisSortedSetFlow{rdb: rdb}
+		msg := pipeline.RetryMessage{
+			EmbelishedRequestMessage: pipeline.EmbelishedRequestMessage{
+				InternalRequest: api.NewInternalRequest(
+					api.InternalRouting{RequestQueueName: "requests"},
+					&api.RequestMessage{ID: "retry", Deadline: time.Now().Add(time.Minute).Unix()},
+				),
+			},
+			BackoffDurationSeconds: 1.5,
+		}
+		want := float64(time.Now().Unix()) + 2.25
+		flow.flushRetryBatch(ctx, []pipeline.RetryMessage{msg})
+
+		parked, err := rdb.ZRangeWithScores(ctx, flow.retryQueue(), 0, -1).Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(parked) != 1 {
+			t.Fatalf("got %d parked retries, want 1", len(parked))
+		}
+		if got := parked[0].Score; got != want {
+			t.Errorf("retry due time = %f, want %f", got, want)
+		}
+	})
 }
 
 func TestSortedSetFlow_RetryBackoff(t *testing.T) {
