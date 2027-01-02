@@ -551,6 +551,115 @@ func TestWorker_PoolGateWaitTimeoutReenqueues(t *testing.T) {
 	}
 }
 
+// refusingPoolGate refuses the first refusals requests and then admits.
+type refusingPoolGate struct{ refusals int }
+
+func (g *refusingPoolGate) Budget(context.Context) float64 { return 1 }
+
+func (g *refusingPoolGate) Apply(context.Context, *asyncapi.InternalRequest, *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	if g.refusals > 0 {
+		g.refusals--
+		return pipeline.Refuse(), nil
+	}
+	return pipeline.Continue(), nil
+}
+
+func TestWorker_CountsARequestOnceAcrossPoolGateRequeues(t *testing.T) {
+	inferenceClient := NewHTTPInferenceClient(NewTestClient(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(nil)), Header: make(http.Header)}, nil
+	}))
+	requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+	retryChannel := make(chan pipeline.RetryMessage, 1)
+	resultChannel := make(chan asyncapi.ResultMessage, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	go WorkerWithGate(ctx, ctx, pipeline.Characteristics{}, inferenceClient, requestChannel, retryChannel, resultChannel,
+		defaultRequestTimeout, nil, &refusingPoolGate{refusals: 3})
+
+	msg := newEmb(asyncapi.RequestMessage{
+		ID:       "count-once",
+		Created:  time.Now().Unix(),
+		Deadline: time.Now().Add(30 * time.Second).Unix(),
+		Payload:  testPayload(map[string]any{"model": "test", "prompt": "hi"}),
+	}, "http://localhost:30800/v1/completions", nil)
+	msg.QueueID = "count-once-q"
+	msg.RequestQueueName = "count-once-queue"
+	before := counterValue(metrics.AsyncReqs, msg.QueueID, msg.RequestQueueName)
+	requestChannel <- msg
+
+	requeues := 0
+	for done := false; !done; {
+		select {
+		case retry := <-retryChannel:
+			requeues++
+			requestChannel <- retry.EmbelishedRequestMessage
+		case <-resultChannel:
+			done = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("timeout waiting for the result")
+		}
+	}
+
+	if requeues != 3 {
+		t.Fatalf("requeues = %d, want 3", requeues)
+	}
+	if got := counterValue(metrics.AsyncReqs, msg.QueueID, msg.RequestQueueName) - before; got != 1 {
+		t.Errorf("request counted %v times, want 1", got)
+	}
+}
+
+type droppingPoolGate struct{}
+
+func (droppingPoolGate) Budget(context.Context) float64 { return 1 }
+
+func (droppingPoolGate) Apply(context.Context, *asyncapi.InternalRequest, *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	return pipeline.Drop(nil), nil
+}
+
+func TestWorker_CountsARequestThatEndsBeforeAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		deadline int64
+		gate     pipeline.Gate
+	}{
+		{name: "dropped-by-gate", deadline: time.Now().Add(30 * time.Second).Unix(), gate: droppingPoolGate{}},
+		{name: "deadline-passed-before-gate", deadline: time.Now().Add(-time.Minute).Unix(), gate: &refusingPoolGate{}},
+		{name: "deadline-passed-at-gate", deadline: time.Now().Unix() + 1, gate: &waitingPoolGate{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requestChannel := make(chan pipeline.EmbelishedRequestMessage, 1)
+			retryChannel := make(chan pipeline.RetryMessage, 1)
+			resultChannel := make(chan asyncapi.ResultMessage, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+
+			go WorkerWithGate(ctx, ctx, pipeline.Characteristics{}, nil, requestChannel, retryChannel, resultChannel,
+				defaultRequestTimeout, nil, tc.gate)
+
+			msg := newEmb(asyncapi.RequestMessage{
+				ID:       tc.name,
+				Created:  time.Now().Unix(),
+				Deadline: tc.deadline,
+				Payload:  testPayload(map[string]any{"model": "test", "prompt": "hi"}),
+			}, "http://localhost:30800/v1/completions", nil)
+			msg.QueueID = tc.name
+			msg.RequestQueueName = tc.name
+			before := counterValue(metrics.AsyncReqs, tc.name, tc.name)
+			requestChannel <- msg
+
+			select {
+			case <-resultChannel:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timeout waiting for the result")
+			}
+			if got := counterValue(metrics.AsyncReqs, tc.name, tc.name) - before; got != 1 {
+				t.Errorf("request counted %v times, want 1", got)
+			}
+		})
+	}
+}
+
 func TestWorker_PoolGatePublicDeadlineDoesNotCountWaitTimeout(t *testing.T) {
 	inferenceClient := NewHTTPInferenceClient(NewTestClient(func(req *http.Request) (*http.Response, error) {
 		t.Fatal("inference must not be called while the gate stays closed")
