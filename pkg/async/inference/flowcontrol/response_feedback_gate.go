@@ -172,17 +172,29 @@ func (g *ResponseFeedbackGate) Budget(_ context.Context) float64 {
 }
 
 // Apply admits a request if its band is unpaused and below its current window.
-func (g *ResponseFeedbackGate) Apply(_ context.Context, msg *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+func (g *ResponseFeedbackGate) Apply(ctx context.Context, msg *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, error) {
+	verdict, _, err := g.ApplyWithPauseDeadline(ctx, msg, releases)
+	return verdict, err
+}
+
+// ApplyWithPauseDeadline reports the band pause deadline when admission is refused
+// due to a pause. The deadline and verdict are read under the same lock.
+func (g *ResponseFeedbackGate) ApplyWithPauseDeadline(_ context.Context, msg *api.InternalRequest, releases *[]pipeline.GateReleaseFunc) (pipeline.Verdict, time.Time, error) {
 	key := g.BandKey(msg)
 	now := time.Now()
 
 	g.mu.Lock()
 	b := g.bandLocked(key)
 
-	if now.Before(b.pausedUntil) || b.inFlight >= g.windowLimit(b.window) {
+	paused := now.Before(b.pausedUntil)
+	if paused || b.inFlight >= g.windowLimit(b.window) {
+		var deadline time.Time
+		if paused {
+			deadline = b.pausedUntil
+		}
 		g.recordBandMetricsLocked(key, b, now)
 		g.mu.Unlock()
-		return pipeline.Refuse().WithReason(metrics.ReasonGateClosed), nil
+		return pipeline.Refuse().WithReason(metrics.ReasonGateClosed), deadline, nil
 	}
 
 	if releases != nil {
@@ -204,7 +216,7 @@ func (g *ResponseFeedbackGate) Apply(_ context.Context, msg *api.InternalRequest
 		}
 		*releases = append(*releases, release)
 	}
-	return pipeline.Continue(), nil
+	return pipeline.Continue(), time.Time{}, nil
 }
 
 // IsPaused reports whether msg's band is currently inside a backoff pause. It
