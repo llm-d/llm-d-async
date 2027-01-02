@@ -655,11 +655,19 @@ tests:
             name: transport-url
           any: true
 
-  - it: should default the image to the published repo with the appVersion tag
+  - it: should default the checked-in chart to the published main image
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: ghcr.io/llm-d/llm-d-async:0.7.0
+          value: ghcr.io/llm-d/llm-d-async:main
+
+  - it: should default the image to the published repo with the appVersion tag
+    chart:
+      appVersion: "v9.8.7"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/llm-d/llm-d-async:v9.8.7
 
   - it: should honor an explicit image tag override
     set:
